@@ -1,0 +1,14 @@
+name: caipu-assistant
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - PySide6
+      - numpy
+      - pandas
+      - scipy
+      - matplotlib
+      - openpyxl
+      - pythonnet
