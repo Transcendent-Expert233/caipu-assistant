@@ -1,0 +1,16 @@
+{
+  "lightfield_root": "C:\\Program Files\\Princeton Instruments\\LightField",
+  "kinesis_root": "C:\\Program Files\\Thorlabs\\Kinesis",
+  "default_data_root": "",
+  "kinesis_serial_number": "",
+  "default_lightfield_experiment": "",
+  "current_grating_display": "",
+  "default_experiment_type_name": "",
+  "experiment_type_names": {},
+  "default_polarization": "",
+  "default_sample": "",
+  "default_ir_power_location": "",
+  "default_nir_power_location": "",
+  "waveplate_default_custom_angles": "",
+  "waveplate_type_token": ""
+}

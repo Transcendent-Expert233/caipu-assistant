@@ -1,0 +1,188 @@
+# -*- coding: utf-8 -*-
+
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QThread, Signal
+
+from utils.output_paths import unique_output_file
+
+from utils.acquisition_metadata import (
+    append_manifest,
+    discard_backups,
+    move_aborted_file,
+    restore_backups,
+    utc_local_timestamp,
+    write_json_atomic,
+)
+
+
+class NumberedAcquisitionThread(QThread):
+    log_message = Signal(str)
+    result_ready = Signal(dict)
+
+    def __init__(self, lightfield_controller, request, parent=None):
+        super().__init__(parent)
+        self.lightfield_controller = lightfield_controller
+        self.request = dict(request)
+
+    def _log(self, message):
+        self.log_message.emit(str(message))
+
+    def run(self):
+        output_folder = Path(self.request["output_directory"])
+        base_name = str(self.request["base_name"])
+        backup_map = dict(self.request.get("backup_map", {}))
+        metadata = dict(self.request.get("metadata", {}))
+
+        try:
+            result = self.lightfield_controller.acquire_numbered_spectrum(
+                self.request,
+                log_callback=self._log,
+            )
+        except Exception as exc:
+            result = {
+                "status": "error",
+                "message": (
+                    "采谱线程发生未处理异常："
+                    f"{type(exc).__name__}: {exc}"
+                ),
+                "actual_file": "",
+            }
+
+        status = str(result.get("status", "error"))
+        message = str(result.get("message", ""))
+        actual_file_text = str(result.get("actual_file", "") or "")
+
+        metadata.update(
+            {
+                "timestamp": utc_local_timestamp(),
+                "status": status,
+                "message": message,
+                "requested_base_name": base_name,
+                "requested_output_directory": str(output_folder),
+                "spe_file": actual_file_text,
+                "metadata_file": "",
+            }
+        )
+
+        try:
+            if status == "success":
+                if not actual_file_text:
+                    raise RuntimeError(
+                        "LightField 返回采谱成功，但没有提供实际 SPE 文件路径"
+                    )
+
+                actual_file = Path(actual_file_text)
+                if not actual_file.exists():
+                    raise FileNotFoundError(
+                        f"LightField 返回的 SPE 文件不存在：{actual_file}"
+                    )
+
+                expected_file = output_folder / f"{base_name}.spe"
+                metadata_path = actual_file.with_suffix(".json")
+                metadata["metadata_file"] = str(metadata_path)
+                write_json_atomic(metadata_path, metadata)
+                self._log(f"已保存采谱元数据：{metadata_path.name}")
+
+                manifest = append_manifest(output_folder, metadata)
+                self._log(f"已更新采谱清单：{manifest.name}")
+
+                # 覆盖事务在实际文件名命中预期名称后提交备份清理；
+                # 其他保存名称进入回滚路径，恢复采集前文件集合。
+                if backup_map and actual_file.resolve() != expected_file.resolve():
+                    self._log(
+                        "LightField 实际保存名称与预期名称不同，"
+                        "为保护旧数据，将恢复覆盖前的原文件。"
+                    )
+                    for restore_message in restore_backups(
+                        backup_map,
+                        remove_new_files=False,
+                    ):
+                        self._log(restore_message)
+                else:
+                    for backup_message in discard_backups(backup_map):
+                        self._log(backup_message)
+
+            elif status == "aborted":
+                moved_file = None
+                if actual_file_text:
+                    moved_file = move_aborted_file(
+                        actual_file_text,
+                        output_folder,
+                    )
+                    if moved_file is not None:
+                        metadata["spe_file"] = str(moved_file)
+                        self._log(
+                            "中止采谱留下的文件已移动到 aborted："
+                            f"{moved_file.name}"
+                        )
+
+                for restore_message in restore_backups(backup_map):
+                    self._log(restore_message)
+
+                aborted_folder = output_folder / "aborted"
+                aborted_folder.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                metadata_path = unique_output_file(
+                    aborted_folder,
+                    f"{base_name}-aborted-{stamp}",
+                    ".json",
+                )
+                metadata["metadata_file"] = str(metadata_path)
+                write_json_atomic(metadata_path, metadata)
+                append_manifest(output_folder, metadata)
+
+            else:
+                expected_file = output_folder / f"{base_name}.spe"
+                if expected_file.exists() and not backup_map:
+                    moved_file = move_aborted_file(expected_file, output_folder)
+                    if moved_file is not None:
+                        metadata["spe_file"] = str(moved_file)
+                        self._log(
+                            "失败采谱留下的文件已移动到 aborted："
+                            f"{moved_file.name}"
+                        )
+
+                for restore_message in restore_backups(backup_map):
+                    self._log(restore_message)
+
+                append_manifest(output_folder, metadata)
+
+        except Exception as exc:
+            cleanup_message = (
+                "采谱结束后的文件/元数据处理失败："
+                f"{type(exc).__name__}: {exc}"
+            )
+            self._log(cleanup_message)
+            result["status"] = "error"
+            result["message"] = f"{message}；{cleanup_message}"
+            metadata["status"] = "error"
+            metadata["message"] = result["message"]
+
+            try:
+                for restore_message in restore_backups(backup_map):
+                    self._log(restore_message)
+            except Exception:
+                pass
+
+        result["metadata"] = metadata
+        self.result_ready.emit(result)
+
+
+class StopAcquisitionThread(QThread):
+    result_ready = Signal(bool, str)
+
+    def __init__(self, lightfield_controller, parent=None):
+        super().__init__(parent)
+        self.lightfield_controller = lightfield_controller
+
+    def run(self):
+        try:
+            ok, message = self.lightfield_controller.stop_acquisition()
+            self.result_ready.emit(bool(ok), str(message))
+        except Exception as exc:
+            self.result_ready.emit(
+                False,
+                f"发送 STOP 时发生异常：{type(exc).__name__}: {exc}",
+            )
