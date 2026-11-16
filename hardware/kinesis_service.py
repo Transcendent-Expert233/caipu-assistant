@@ -50,6 +50,10 @@ class KinesisService:
     def serial_number(self):
         return str(self._controller.serial_number)
 
+    @property
+    def motion_state(self):
+        return str(self._controller.motion_state)
+
     def _worker_loop(self):
         self._worker_ident = threading.get_ident()
         while True:
@@ -98,11 +102,17 @@ class KinesisService:
             timeout_seconds=timeout_seconds,
         )
 
-    def move_to(self, angle_deg, timeout_seconds=120.0):
+    def move_to(
+        self,
+        angle_deg,
+        timeout_seconds=120.0,
+        preserve_logical_path=False,
+    ):
         return self.call_sync(
             self._controller.move_to,
             angle_deg,
             timeout_seconds=timeout_seconds,
+            preserve_logical_path=preserve_logical_path,
         )
 
     def get_position(self):
@@ -111,9 +121,10 @@ class KinesisService:
     def disconnect(self):
         return self.call_sync(self._controller.disconnect)
 
-    def stop_motion(self):
-        # 停止命令独立于任务队列发送，使正在执行的运动等待能够立即收到停止状态。
-        return self._controller.stop_motion()
+    def stop_motion(self, timeout_seconds=8.0):
+        # STOP 独立于普通任务队列发送，使正在执行的异步运动能够立即收到
+        # 停止请求；控制器内部还会继续等待并确认机械已经真正静止。
+        return self._controller.stop_motion(timeout_seconds=timeout_seconds)
 
     def shutdown(self, wait=True, timeout=3.0):
         with self._shutdown_lock:
