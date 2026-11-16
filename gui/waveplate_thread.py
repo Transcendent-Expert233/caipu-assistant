@@ -92,6 +92,24 @@ class StopLinkedAcquisitionThread(QThread):
         messages = []
         success = True
 
+        # 机械 STOP 优先：Kinesis 的停止请求不进入普通运动任务队列，
+        # 从而可以立即打断正在等待的异步 Home/MoveTo。即使内部状态尚未来得及
+        # 标记为 moving，也让控制器自己检查真实运动状态，避免漏掉 STOP。
+        try:
+            if self.kinesis_controller.is_connected:
+                ok, message = self.kinesis_controller.stop_motion(
+                    timeout_seconds=8.0
+                )
+                messages.append(str(message))
+                success = success and bool(ok)
+            else:
+                messages.append("Kinesis 当前未连接，无需发送运动 STOP")
+        except Exception as exc:
+            success = False
+            messages.append(
+                f"停止 Kinesis 时发生异常：{type(exc).__name__}: {exc}"
+            )
+
         try:
             if self.lightfield_controller.is_acquiring:
                 ok, message = self.lightfield_controller.stop_acquisition()
@@ -103,19 +121,6 @@ class StopLinkedAcquisitionThread(QThread):
             success = False
             messages.append(
                 f"停止 LightField 时发生异常：{type(exc).__name__}: {exc}"
-            )
-
-        try:
-            if self.kinesis_controller.is_moving:
-                ok, message = self.kinesis_controller.stop_motion()
-                messages.append(str(message))
-                success = success and bool(ok)
-            else:
-                messages.append("Kinesis 当前未在运动，无需发送运动 STOP")
-        except Exception as exc:
-            success = False
-            messages.append(
-                f"停止 Kinesis 时发生异常：{type(exc).__name__}: {exc}"
             )
 
         self.result_ready.emit(success, "；".join(messages))
@@ -375,8 +380,17 @@ class WaveplateScanThread(QThread):
             return
 
         try:
+            if self._stop_event.is_set():
+                aborted = True
+                final_message = "用户在 Homing 开始前终止了联动采谱"
+                raise RuntimeError(final_message)
+
             self.phase_changed.emit("正在执行联动采谱前 Homing...")
             self._log("开始联动采谱前 Homing...")
+            if self._stop_event.is_set():
+                aborted = True
+                final_message = "用户在 Homing 开始前终止了联动采谱"
+                raise RuntimeError(final_message)
             ok, message = self.kinesis_controller.home(
                 timeout_seconds=self.request.get("home_timeout_seconds", 120.0)
             )
@@ -466,9 +480,17 @@ class WaveplateScanThread(QThread):
                 self._log(
                     f"正在移动到 {angle_deg:.3f}°（第 {sequence_index}/{total} 个角度）..."
                 )
+                if self._stop_event.is_set():
+                    for item in restore_backups(backup_map):
+                        self._log(item)
+                    active_backup_map = {}
+                    aborted = True
+                    final_message = "用户在波片架移动开始前终止了联动采谱"
+                    break
                 ok, move_message = self.kinesis_controller.move_to(
                     angle_deg,
                     timeout_seconds=self.request.get("move_timeout_seconds", 120.0),
+                    preserve_logical_path=True,
                 )
                 self._log(move_message)
                 if not ok or self._stop_event.is_set():
@@ -529,8 +551,13 @@ class WaveplateScanThread(QThread):
                         "angle_sequence_deg": angles,
                         "sequence_index": sequence_index,
                         "sequence_total": total,
+                        # target_angle_deg 保持用户输入的连续逻辑角，兼容旧分析流程。
+                        # Kinesis RotationalRange 的实际位置则记录为 0~360° 物理角。
                         "target_angle_deg": float(angle_deg),
+                        "target_logical_angle_deg": float(angle_deg),
+                        "target_physical_angle_deg": float(angle_deg) % 360.0,
                         "actual_angle_deg": actual_angle,
+                        "actual_physical_angle_deg": actual_angle,
                         "settling_time_seconds": settle_seconds,
                     }
                 )

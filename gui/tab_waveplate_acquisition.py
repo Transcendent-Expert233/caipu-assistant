@@ -126,10 +126,10 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.manual_move_angle_spin.setSingleStep(1.0)
         self.manual_move_angle_spin.setSuffix(" deg")
         self.manual_move_angle_spin.setFixedWidth(120)
-        self.manual_move_angle_spin.setToolTip("填写希望波片架转动到的目标角度。")
+        self.manual_move_angle_spin.setToolTip("手动移动按 Kinesis 当前 Quickest 策略转到等效物理角；跨整圈的连续逻辑角由联动采谱在 Homing 后自动处理。")
 
         self.manual_move_button = QPushButton("转动到指定角度")
-        self.manual_move_button.setToolTip("将波片架转动到左侧填写的目标角度。")
+        self.manual_move_button.setToolTip("手动移动使用等效物理角和 Kinesis Quickest 路径；联动采谱才会保留跨 360° 的连续逻辑路径。")
 
         self.range_mode_radio = QRadioButton("起始点、终点与步长")
         self.sequence_mode_radio = QRadioButton("自定义角度序列")
@@ -334,13 +334,16 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
 
         multi_turn_note = QLabel(
             "跨一整圈可将终止角写成起始角 + 360°，例如 150° → 510°；"
-            "程序会保留大于 360° 的机械角用于文件名、元数据和后续椭圆分析。"
+            "联动采谱会保留连续逻辑角，并把 360° 映射为等效物理角 0°，"
+            "同时自动分段保证跨圈方向。"
         )
         multi_turn_note.setWordWrap(True)
         multi_turn_note.setStyleSheet("color:#8a4b08;")
         multi_turn_note.setToolTip(
-            "PRM1Z8 为连续旋转机构，可跨越多个 360° 周期。"
-            "程序按输入的连续机械角发送目标位置；大于 360° 的机械角会完整保留到文件名、元数据和后续分析中。"
+            "诊断确认当前 KDC101 + PRM1-Z8 使用 RotationalRange + Quickest。"
+            "联动采谱在 Homing 后维护连续逻辑角；硬件目标会映射到 0~360°，"
+            "跨圈时自动拆成小于 180° 的中间段，避免 0° 与 360° 被误判。"
+            "文件名、元数据和后续分析仍保留原始连续逻辑角。"
         )
         angle_range_layout.addSpacing(18)
         angle_range_layout.addWidget(multi_turn_note, 1)

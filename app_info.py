@@ -3,7 +3,7 @@
 """采谱小助手的正式应用信息。"""
 
 APP_NAME = "采谱小助手"
-APP_VERSION = "v1.0"
+APP_VERSION = "v1.0.4"
 
 # Windows 使用稳定的应用标识来保持任务栏图标与窗口分组一致。
 WINDOWS_APP_ID = "EXPERT233.CaipuAssistant"

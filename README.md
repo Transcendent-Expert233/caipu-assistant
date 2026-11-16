@@ -1,4 +1,4 @@
-# 采谱小助手 v1.0
+# 采谱小助手 v1.0.4
 
 **采谱小助手**是一款基于 Python / PySide6 的实验室光谱采集与分析桌面程序，面向 Princeton Instruments LightField 工作流，并提供可选的 Thorlabs Kinesis 电动波片架控制能力。
 
