@@ -9,8 +9,11 @@ import math
 import numpy as np
 from matplotlib.backend_bases import MouseButton
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from gui.widgets.button_styles import style_primary_action_button
+from gui.widgets.table_layout import configure_scrollable_table, configure_table_height_policy
 from gui.widgets.matplotlib_toolbar import SvgPreferredNavigationToolbar as NavigationToolbar
 from matplotlib.figure import Figure
+from matplotlib.patches import Rectangle
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -61,6 +64,39 @@ def _display_indices(values: np.ndarray, max_points: int) -> np.ndarray:
         kept.add(start + int(finite_positions[int(np.argmin(finite_values))]))
         kept.add(start + int(finite_positions[int(np.argmax(finite_values))]))
     return np.asarray(sorted(kept), dtype=int)
+
+
+def _add_outer_selection_frame(axis, pad_points: float = 4.0, linewidth: float = 2.4):
+    """在坐标轴外侧绘制闭合的选中框，避免四条外移 spine 在角点断开。
+
+    pad_points 使用物理点数定义，再按当前 Axes 的实际英寸尺寸换算为
+    axes fraction，因此四条边由同一个 Rectangle patch 构成，四角连续。
+    """
+    position = axis.get_position()
+    figure = axis.figure
+    axes_width_inches = float(position.width) * float(figure.get_figwidth())
+    axes_height_inches = float(position.height) * float(figure.get_figheight())
+    if axes_width_inches <= 0 or axes_height_inches <= 0:
+        return None
+
+    pad_inches = float(pad_points) / 72.0
+    pad_x = pad_inches / axes_width_inches
+    pad_y = pad_inches / axes_height_inches
+
+    frame = Rectangle(
+        (-pad_x, -pad_y),
+        1.0 + 2.0 * pad_x,
+        1.0 + 2.0 * pad_y,
+        transform=axis.transAxes,
+        fill=False,
+        edgecolor="black",
+        linewidth=float(linewidth),
+        clip_on=False,
+        zorder=12,
+        joinstyle="miter",
+    )
+    axis.add_patch(frame)
+    return frame
 
 
 class CosmicReviewDialog(QDialog):
@@ -121,13 +157,10 @@ class CosmicReviewDialog(QDialog):
         self.selection_label = QLabel()
         self.selection_label.setWordWrap(True)
         self.help_label = QLabel(
-            "操作方法：下方大图左键增加待去除点，右键删除红点附近的点；"
-            "也可以在右侧输入单个数据点索引，或输入起始与终止索引整段增删；"
-            "需要保留当前 Frame 的全部原始数据时，可点击“全部取消”清空全部待去除点；"
-            "需要重新采用程序对当前 Frame 的自动判定时，可点击“恢复自动判定”。"
-            "数据点索引从 0 开始，对应谱线数组中的实际点号。"
-            "若某个 Frame 整体失效，可点击“弃用当前 Frame”，它将不进入后续时间归一化和帧平均；"
-            "再次点击可恢复。图中只显示修复后的预览谱线和准备去除的原始红点。"
+            "在大图中左键添加待去除点，右键删除红点附近的点；也可输入单个索引或起止索引批量增删（索引从 0 开始）。"
+            "“全部取消”清空当前 Frame 的待去除点，“恢复自动判定”重新载入自动结果。"
+            "若 Frame 整体失效，可点击“弃用当前 Frame”将其排除出后续时间归一化和帧平均；再次点击可恢复。"
+            "图中曲线为修复预览，红点为待去除的原始数据点。"
         )
         self.help_label.setWordWrap(True)
 
@@ -147,8 +180,7 @@ class CosmicReviewDialog(QDialog):
         self.next_button.setToolTip("查看后一页待核验光谱。")
         self.exclude_frame_button = QPushButton("弃用当前 Frame")
         self.exclude_frame_button.setToolTip(
-            "将当前 Frame 标记为整体不可用。该 Frame 不会进入宇宙射线修复后的数据、"
-            "时间归一化或最终帧平均；再次点击可恢复。原始 SPE 文件不会被修改。"
+            "将当前 Frame 排除出后续处理；再次点击可恢复。原始 SPE 文件不会被修改。"
         )
         self.axis_mode_combo = QComboBox()
         self.axis_mode_combo.addItem("红外波数 / cm⁻¹", "ir_wavenumber_cm")
@@ -171,6 +203,7 @@ class CosmicReviewDialog(QDialog):
             "适合在强宇宙射线峰已经标记后检查剩余肩部是否清除完整。过高的红点可能暂时超出显示范围。"
         )
         self.accept_button = QPushButton("接受当前核验结果")
+        style_primary_action_button(self.accept_button)
         self.accept_button.setToolTip(
             "保存当前红点选择，并据此进行宇宙射线插值修复。"
         )
@@ -189,10 +222,11 @@ class CosmicReviewDialog(QDialog):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self.point_table.verticalHeader().setVisible(False)
-        header = self.point_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        configure_scrollable_table(
+            self.point_table,
+            {0: 110, 1: 190, 2: 190},
+        )
+        configure_table_height_policy(self.point_table, populated_min_height=150)
         self.point_table.setToolTip(
             "列出当前 Frame 中准备去除的全部数据点。第一列就是谱线实际数据索引，"
             "不会因增删其他点而重新编号。"
@@ -299,6 +333,7 @@ class CosmicReviewDialog(QDialog):
         point_action_layout.addWidget(self.delete_selected_button)
         point_action_layout.addWidget(self.clear_all_points_button)
         point_action_layout.addWidget(self.restore_current_frame_button)
+        point_action_layout.addStretch(1)
         point_panel_layout.addLayout(point_action_layout)
 
         detail_panel = QWidget()
@@ -568,12 +603,36 @@ class CosmicReviewDialog(QDialog):
             axis.invert_xaxis()
         if self.zoom_corrected_y_checkbox.isChecked():
             self._set_corrected_ylim(axis, x, corrected, display_limits)
+        # 红框表示该 Frame 存在待去除点；黑框表示当前选中项。
+        # 两种状态同时存在时，红色 spines 保留在坐标轴边缘；黑色选中框
+        # 使用单个向外扩展的 Rectangle patch 绘制，四边共享同一闭合路径，
+        # 避免分别外移四条 spine 时在角点产生断口。
+        has_cosmic_removal = bool(np.any(mask))
+        is_selected = flat_index == self.selected_flat_index
         for spine in axis.spines.values():
-            spine.set_linewidth(2.4 if flat_index == self.selected_flat_index else 0.8)
+            # 每次重绘都将 spines 恢复到坐标轴边缘，避免遗留旧位置。
+            spine.set_position(("outward", 0))
+            if has_cosmic_removal:
+                spine.set_color("#d00000")
+                spine.set_linewidth(3.0)
+            else:
+                spine.set_color("black")
+                spine.set_linewidth(2.4 if is_selected else 0.8)
+
+        if has_cosmic_removal and is_selected:
+            _add_outer_selection_frame(axis, pad_points=4.0, linewidth=2.4)
 
     def _draw_page(self):
         self.grid_figure.clear()
         axes = self.grid_figure.subplots(self.rows, self.columns, squeeze=False)
+        self.grid_figure.subplots_adjust(
+            left=0.045,
+            right=0.992,
+            bottom=0.09,
+            top=0.90,
+            hspace=0.92,
+            wspace=0.34,
+        )
         page_entries = self._current_page_entries()
         axis_to_flat = {}
         flat_to_axis = {}
@@ -590,14 +649,6 @@ class CosmicReviewDialog(QDialog):
 
         self._axis_to_flat = axis_to_flat
         self._flat_to_axis = flat_to_axis
-        self.grid_figure.subplots_adjust(
-            left=0.045,
-            right=0.992,
-            bottom=0.09,
-            top=0.90,
-            hspace=0.92,
-            wspace=0.34,
-        )
         self.grid_canvas.draw_idle()
         self.page_label.setText(
             f"第 {self.page_index + 1}/{self._page_count()} 页"
@@ -730,6 +781,12 @@ class CosmicReviewDialog(QDialog):
         if self.zoom_corrected_y_checkbox.isChecked():
             self._set_corrected_ylim(axis, x, corrected, display_limits)
         self._draw_data_index_axis(axis, x)
+
+        # 详细核验图也同步显示红框，避免只在缩略图中提示去除状态。
+        has_cosmic_removal = bool(np.any(mask))
+        for spine in axis.spines.values():
+            spine.set_color("#d00000" if has_cosmic_removal else "black")
+            spine.set_linewidth(3.0 if has_cosmic_removal else 0.8)
 
         self._detail_axis = axis
         comparison_text = (

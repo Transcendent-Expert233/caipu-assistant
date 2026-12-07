@@ -15,7 +15,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
-    QFileDialog,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -31,9 +30,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.widgets.button_styles import (
+    style_primary_action_button,
+    style_workflow_export_button,
+    style_workflow_end_button,
+)
+
+from gui.widgets.scroll_layout import configure_page_scroll_area
+
+from gui.widgets.file_dialogs import get_open_file_names, get_existing_directory
+
 from gui.spectrum_analysis.analysis_worker import start_analysis_task
 from gui.spectrum_analysis.common_widgets import (
     ExperimentTypeQuickSelector,
+    stage_display_name,
     ImageExportSizeWidget,
     PlotRangeWidget,
     RecordListWidget,
@@ -45,10 +55,18 @@ from gui.spectrum_analysis.common_widgets import (
     distinct_parent_directories,
     set_uniform_button_width,
     workflow_source_text,
-    style_export_button,
     session_revision,
     session_stage_is_ready,
     accept_analysis_result_for_revision,
+)
+from gui.widgets.table_layout import configure_scrollable_table, configure_table_height_policy
+from gui.widgets.ui_layouts import (
+    add_export_option_rows,
+    add_labeled_widget_row,
+    add_output_action_row,
+    add_workflow_action_row,
+    apply_group_box_style,
+    create_export_settings_layout,
 )
 from gui.widgets.log_panel import LogPanel
 from gui.widgets.no_wheel_spinbox import NoWheelComboBox
@@ -112,10 +130,12 @@ def _peak_search_task(records, definitions, default_nir, calculate_half_area=Fal
                 "round_number": record.metadata.get("round_number", ""),
                 "target_angle_deg": record.metadata.get("target_angle_deg", ""),
                 "actual_angle_deg": record.metadata.get("actual_angle_deg", ""),
+                "actual_angle_source": record.metadata.get("actual_angle_source", ""),
                 "waveplate_type": record.metadata.get("waveplate_type", ""),
                 "polarization": record.metadata.get("polarization", ""),
                 "sample": record.metadata.get("sample", ""),
                 "nir_wavelength_nm": nir,
+                "nir_wavelength_source": record.metadata.get("nir_wavelength_source", ""),
                 "rotation_direction": record.metadata.get("rotation_direction", record.metadata.get("mechanical_direction", "")),
                 "fixed_polarizer_angle_deg": record.metadata.get(
                     "fixed_polarizer_angle_deg",
@@ -220,8 +240,8 @@ def _export_peak_task(
     peak_columns.extend([
         "at_boundary", "processing_stage", "message", "source_file",
         "experiment_type_number", "round_number", "target_angle_deg",
-        "actual_angle_deg", "waveplate_type", "polarization", "sample",
-        "nir_wavelength_nm", "rotation_direction", "fixed_polarizer_angle_deg",
+        "actual_angle_deg", "actual_angle_source", "waveplate_type", "polarization", "sample",
+        "nir_wavelength_nm", "nir_wavelength_source", "rotation_direction", "fixed_polarizer_angle_deg",
         "hwp_fast_axis_relative_deg",
     ])
     dataframe = pd.DataFrame(peak_rows)
@@ -293,10 +313,7 @@ class PeakPage(QWidget):
 
     @staticmethod
     def _style_group(group):
-        group.setStyleSheet(
-            "QGroupBox{font-size:12pt;font-weight:bold;}"
-            "QGroupBox *{font-size:9.75pt;font-weight:normal;}"
-        )
+        apply_group_box_style(group)
 
     def _build_ui(self):
         outer = QVBoxLayout(self)
@@ -310,15 +327,15 @@ class PeakPage(QWidget):
         outer.addWidget(note)
 
         scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        configure_page_scroll_area(scroll)
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         source_group = QGroupBox("A. 选择数据来源")
         self._style_group(source_group)
-        source_layout = QGridLayout(source_group)
+        source_layout = QVBoxLayout(source_group)
+        source_layout.setSpacing(6)
         self.refresh_button = QPushButton("载入当前流程结果")
         self.import_button = QPushButton("读取处理结果 Excel")
         self.clear_button = QPushButton("清空本页数据")
@@ -327,29 +344,32 @@ class PeakPage(QWidget):
         self.import_button.setToolTip("读取前面阶段导出的处理结果 Excel。读取在后台执行；同一 Excel 不会重复追加。")
         self.clear_button.setToolTip("清空本页已载入数据和本页生成的结果，不影响上一步数据。")
         self.source_label = QLabel("尚未载入数据")
-        source_layout.addWidget(self.refresh_button, 0, 0)
-        source_layout.addWidget(self.import_button, 0, 1)
-        source_layout.addWidget(self.clear_button, 0, 2)
-        source_layout.addWidget(self.source_label, 0, 3)
+        source_action_row = QHBoxLayout()
+        source_action_row.addWidget(self.refresh_button)
+        source_action_row.addWidget(self.import_button)
+        source_action_row.addWidget(self.clear_button)
+        source_action_row.addWidget(self.source_label, 1)
+        source_layout.addLayout(source_action_row)
 
         self.sample_list = RecordListWidget()
+        self.sample_list.setMinimumHeight(150)
         self.sample_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.sample_list.setToolTip("逐项勾选需要执行区间寻峰的光谱。默认全部勾选。")
         sample_title_row = QHBoxLayout()
         sample_title_row.addWidget(QLabel("待区间寻峰光谱："))
-        sample_title_row.addStretch()
         self.select_all_button = QPushButton("全选")
         self.select_none_button = QPushButton("取消全选")
         self.select_all_button.setToolTip("勾选全部待区间寻峰光谱。")
         self.select_none_button.setToolTip("取消勾选全部待区间寻峰光谱。")
         sample_title_row.addWidget(self.select_all_button)
         sample_title_row.addWidget(self.select_none_button)
-        source_layout.addLayout(sample_title_row, 1, 0, 1, 4)
+        sample_title_row.addStretch(1)
+        source_layout.addLayout(sample_title_row)
         self.experiment_type_selector = ExperimentTypeQuickSelector()
-        source_layout.addWidget(self.experiment_type_selector, 2, 0, 1, 4)
-        source_layout.addWidget(self.sample_list, 3, 0, 1, 4)
-        source_layout.setRowMinimumHeight(3, 150)
-        source_layout.setColumnStretch(3, 1)
+        source_layout.addWidget(self.experiment_type_selector)
+        source_layout.addWidget(self.sample_list)
+        # source_layout 是纵向布局，不存在列伸缩设置；横向剩余空间已由
+        # source_action_row.addWidget(self.source_label, 1) 统一分配。
         layout.addWidget(source_group)
 
         range_group = QGroupBox("B. 设置寻峰区间")
@@ -357,19 +377,11 @@ class PeakPage(QWidget):
         range_layout = QVBoxLayout(range_group)
         self.range_table = QTableWidget(0, 4)
         self.range_table.setHorizontalHeaderLabels(["范围名称", "下限", "上限", "输入单位"])
-        self.range_table.setWordWrap(False)
-        self.range_table.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.range_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        range_header = self.range_table.horizontalHeader()
-        range_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        range_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        range_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        range_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        self.range_table.setColumnWidth(0, 180)
-        self.range_table.setColumnWidth(1, 115)
-        self.range_table.setColumnWidth(2, 115)
-        self.range_table.setColumnWidth(3, 170)
-        self.range_table.setMinimumHeight(190)
+        configure_scrollable_table(
+            self.range_table,
+            {0: 180, 1: 115, 2: 115, 3: 170},
+        )
+        configure_table_height_policy(self.range_table, populated_min_height=190)
         self.range_table.setToolTip(
             "每一行定义一个独立寻峰范围，可直接编辑名称和上下限。表格可横向滚动浏览各列设置。"
         )
@@ -385,24 +397,19 @@ class PeakPage(QWidget):
 
         process_group = QGroupBox("C. 执行区间寻峰")
         self._style_group(process_group)
-        process_layout = QHBoxLayout(process_group)
-        self.process_button = QPushButton("执行区间寻峰")
-        self.process_button.setStyleSheet(
-            "QPushButton{background:#2e7d32;color:white;font-weight:bold;padding:8px 14px;}"
-        )
-        self.process_button.setToolTip("在后台逐张光谱、逐区间寻找最高峰。")
-        process_layout.addWidget(self.process_button)
+        process_layout = QVBoxLayout(process_group)
         self.half_area_check = QCheckBox("计算半峰面积（FWHM 区间）")
         self.half_area_check.setChecked(False)
         self.half_area_check.setToolTip(
-            "默认不计算。勾选后，以寻峰区间左右端点连线作为局部基线，寻找峰顶两侧最近的半高交点，"
-            "并积分两个半高点之间（FWHM 区间）的基线以上面积。结果同时输出："
-            "强度×红外波数（Intensity·cm⁻¹）和强度×SFG 波长（Intensity·nm）。"
-            "若当前寻峰区间没有同时包含左右半高点，则面积输出 NaN，并提示扩大区间。"
-            "导出处理后谱图时，会填色显示实际积分区域；标注单位跟随该寻峰区间的输入单位。"
+            "勾选后，以寻峰区间两端连线为局部基线，积分峰顶两侧最近半高点之间的基线以上面积（FWHM 区间）。"
+            "结果分别给出红外波数域（Intensity·cm⁻¹）和 SFG 波长域（Intensity·nm）的积分值。"
+            "若区间未同时包含两个半高点，面积记为 NaN，并提示扩大区间。"
         )
         process_layout.addWidget(self.half_area_check)
-        process_layout.addStretch()
+        self.process_button = QPushButton("执行区间寻峰")
+        style_primary_action_button(self.process_button)
+        self.process_button.setToolTip("在后台逐张光谱、逐区间寻找最高峰。")
+        add_output_action_row(process_layout, [self.process_button])
         layout.addWidget(process_group)
 
         result_group = QGroupBox("D. 寻峰结果")
@@ -415,67 +422,54 @@ class PeakPage(QWidget):
         self.result_state_label = QLabel("当前结果：尚未执行区间寻峰")
         self.result_state_label.setStyleSheet("color:#555555;")
         result_layout.addWidget(self.result_state_label)
-        self.result_table.setWordWrap(False)
-        self.result_table.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.result_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        result_header = self.result_table.horizontalHeader()
-        result_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        result_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        for column, width in ((2, 105), (3, 105), (4, 120), (5, 120), (6, 115), (7, 85)):
-            result_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
-            self.result_table.setColumnWidth(column, width)
-        result_header.setSectionResizeMode(8, QHeaderView.ResizeMode.ResizeToContents)
-        self.result_table.setColumnWidth(0, 260)
-        self.result_table.setColumnWidth(1, 150)
-        self.result_table.setMinimumHeight(240)
+        configure_scrollable_table(
+            self.result_table,
+            {0: 260, 1: 150, 2: 105, 3: 105, 4: 120, 5: 120, 6: 115, 7: 85, 8: 150},
+            content_columns=(0, 1, 8),
+            no_elide_columns=(0,),
+        )
+        configure_table_height_policy(self.result_table, populated_min_height=240)
         result_layout.addWidget(self.result_table)
         layout.addWidget(result_group)
 
         output_group = QGroupBox("E. 输出与后续步骤")
         self._style_group(output_group)
-        output_layout = QGridLayout(output_group)
-        output_layout.addWidget(QLabel("导出图横坐标设置："), 0, 0)
+        output_layout = create_export_settings_layout(output_group)
         self.plot_range = PlotRangeWidget()
-        output_layout.addWidget(self.plot_range, 0, 1, 1, 4)
-        output_layout.addWidget(QLabel("导出图片尺寸 / 长宽比："), 1, 0)
+        add_labeled_widget_row(output_layout, "导出图横坐标设置：", self.plot_range)
         self.export_image_size = ImageExportSizeWidget(8.2, 5.2)
-        output_layout.addWidget(self.export_image_size, 1, 1, 1, 4)
+        add_labeled_widget_row(output_layout, "导出图片尺寸 / 长宽比：", self.export_image_size)
 
-        output_layout.addWidget(QLabel("导出内容："), 2, 0)
         self.export_plot_check = QCheckBox("处理后谱图")
         self.export_plot_check.setChecked(True)
         self.export_plot_check.setToolTip(
-            "在 images 子文件夹导出当前进入寻峰步骤的光谱并标出峰位。"
-            "若本次勾选了‘计算半峰面积’，还会用填色显示实际积分的 FWHM 区域，"
-            "并按对应寻峰区间的输入单位标注半峰面积。"
+            "导出进入寻峰步骤的光谱并标出峰位；若启用半峰面积，同时填色标示实际 FWHM 积分区间。"
         )
-        self.auto_export_check = QCheckBox("在原目录导出当前结果")
+        self.auto_export_check = QCheckBox("优先使用输入文件所在目录")
         self.auto_export_check.setChecked(True)
         self.auto_export_check.setToolTip(
-            "勾选后点击“导出”使用输入 Excel 原目录；若输入 Excel 来自多个文件夹会提示并改为手动选择。"
+            "勾选后点击“导出本步骤结果”使用输入 Excel 原目录；若输入 Excel 来自多个文件夹会提示并改为手动选择。"
             "未勾选时直接选择导出位置。"
         )
-        output_layout.addWidget(self.export_plot_check, 2, 1)
-        output_layout.addWidget(self.auto_export_check, 2, 2, 1, 3)
+        add_export_option_rows(
+            output_layout,
+            [self.export_plot_check],
+            location_checkbox=self.auto_export_check,
+        )
 
-        self.export_button = QPushButton("导出")
+        self.export_button = QPushButton("导出本步骤结果")
         self.export_button.setEnabled(False)
-        style_export_button(self.export_button)
+        style_workflow_export_button(self.export_button)
         self.export_button.setToolTip(
-            "始终导出 peak_search_results.xlsx 和处理设置；勾选‘处理后谱图’时额外导出谱图。"
-            "区间寻峰不会生成新的 Frame 数据，因此本页只导出寻峰结果表和处理后谱图。"
+            "导出 peak_search_results.xlsx 和处理设置；勾选“处理后谱图”时，同时导出谱图。本页不生成新的 Frame 数据。"
         )
         self.skip_button = QPushButton("结束分析")
-        action = QHBoxLayout()
-        action.addStretch()
-        action.addWidget(self.export_button)
-        action.addWidget(self.skip_button)
-        output_layout.addLayout(action, 3, 0, 1, 5)
+        style_workflow_end_button(self.skip_button)
+        add_workflow_action_row(output_layout, [self.export_button, self.skip_button])
         layout.addWidget(output_group)
 
         layout.addWidget(QLabel("日志："))
         self.log_panel = LogPanel()
-        self.log_panel.setMinimumHeight(160)
         layout.addWidget(self.log_panel)
         layout.addStretch()
         scroll.setWidget(content)
@@ -535,6 +529,11 @@ class PeakPage(QWidget):
         headers.extend(["边界峰", "处理阶段"])
         self.result_table.setColumnCount(len(headers))
         self.result_table.setHorizontalHeaderLabels(headers)
+        configure_scrollable_table(
+            self.result_table,
+            {i: (320 if i == 0 else 150) for i in range(len(headers))},
+            no_elide_columns=(0,),
+        )
 
     def invalidate_upstream_session_data(self):
         """当前流程更新时重置本页输入与寻峰结果。"""
@@ -611,7 +610,7 @@ class PeakPage(QWidget):
             self.result_state_label.setStyleSheet("color:#555555;")
 
     def _import_excel(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "读取处理结果 Excel", "", "Excel files (*.xlsx *.xlsm)")
+        paths, _ = get_open_file_names(self, "读取处理结果 Excel", "", "Excel files (*.xlsx *.xlsm)")
         if not paths:
             return
         proceed, replace_existing = confirm_switch_to_excel_mode(
@@ -800,7 +799,11 @@ class PeakPage(QWidget):
         for row_index, row in enumerate(self.peak_rows):
             for column, key in enumerate(keys):
                 value = row.get(key, "")
-                if isinstance(value, (float, np.floating)):
+                if key == "processing_stage":
+                    text_value = stage_display_name(value)
+                elif key == "at_boundary":
+                    text_value = "是" if value is True or str(value).lower() == "true" else "否" if value is False or str(value).lower() == "false" else str(value)
+                elif isinstance(value, (float, np.floating)):
                     text_value = "" if not np.isfinite(value) else f"{float(value):.10g}"
                 else:
                     text_value = str(value)
@@ -846,7 +849,7 @@ class PeakPage(QWidget):
             if parent is None:
                 return None
         else:
-            folder = QFileDialog.getExistingDirectory(
+            folder = get_existing_directory(
                 self,
                 "选择寻峰结果导出位置",
                 str(self._default_output_parent()),

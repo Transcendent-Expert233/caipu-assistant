@@ -12,6 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from utils.output_paths import unique_output_file
+from processing.spe_reader import read_spe_laser_line_nm
 
 from utils.acquisition_metadata import (
     append_manifest,
@@ -21,6 +22,7 @@ from utils.acquisition_metadata import (
     restore_backups,
     utc_local_timestamp,
     write_json_atomic,
+    reconcile_acquisition_nir_metadata,
 )
 from utils.acquisition_naming import (
     build_numbered_base_name,
@@ -285,6 +287,25 @@ class WaveplateScanThread(QThread):
                     raise FileNotFoundError(f"实际 SPE 文件不存在：{actual_file}")
 
                 expected_file = output_folder / f"{base_name}.spe"
+                try:
+                    laser_line = read_spe_laser_line_nm(actual_file)
+                    nir_message = reconcile_acquisition_nir_metadata(
+                        metadata,
+                        laser_line,
+                    )
+                    if nir_message:
+                        self._log(nir_message)
+                except Exception as laser_exc:
+                    nir_message = reconcile_acquisition_nir_metadata(
+                        metadata,
+                        None,
+                    )
+                    self._log(
+                        "警告：无法从 SPE 读取 Laser Line："
+                        f"{type(laser_exc).__name__}: {laser_exc}"
+                    )
+                    if nir_message:
+                        self._log(nir_message)
                 metadata_path = actual_file.with_suffix(".json")
                 metadata["metadata_file"] = str(metadata_path)
                 write_json_atomic(metadata_path, metadata)
@@ -510,11 +531,17 @@ class WaveplateScanThread(QThread):
                     )
                     break
 
+                actual_angle_source = "device_readback"
                 try:
                     actual_angle = float(self.kinesis_controller.get_position())
                     self.position_changed.emit(actual_angle)
-                except Exception:
+                except Exception as exc:
                     actual_angle = None
+                    actual_angle_source = "unavailable"
+                    self._log(
+                        f"警告：目标角度 {angle_deg:.3f}° 已通过运动到位检查，"
+                        f"但采集前实际角度读回失败；元数据将记录为空。{type(exc).__name__}: {exc}"
+                    )
 
                 self.phase_changed.emit(
                     f"已到达 {angle_deg:.3f}°，等待稳定 {settle_seconds:.3f} s"
@@ -557,6 +584,7 @@ class WaveplateScanThread(QThread):
                         "target_logical_angle_deg": float(angle_deg),
                         "target_physical_angle_deg": float(angle_deg) % 360.0,
                         "actual_angle_deg": actual_angle,
+                        "actual_angle_source": actual_angle_source,
                         "actual_physical_angle_deg": actual_angle,
                         "settling_time_seconds": settle_seconds,
                     }

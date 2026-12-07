@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QDialog,
-    QFileDialog,
     QGridLayout,
     QGroupBox,
     QHeaderView,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QRadioButton,
     QScrollArea,
     QTableWidget,
@@ -34,19 +34,50 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.widgets.button_styles import (
+    style_primary_action_button,
+    style_workflow_continue_button,
+    style_workflow_export_button,
+)
+
+from gui.widgets.scroll_layout import configure_page_scroll_area
+
+from gui.widgets.file_dialogs import (
+    get_open_file_names,
+    get_existing_directory,
+    get_existing_directories,
+)
+
 from gui.spectrum_analysis.analysis_worker import AnalysisWorker
 from gui.spectrum_analysis.common_widgets import (
     ExperimentTypeQuickSelector,
+    metadata_display_value,
     ImageExportSizeWidget,
     MetadataConflictDialogTable,
     PlotRangeWidget,
+    SpectrumPreviewWidget,
     choose_original_export_parent,
     confirm_clear_loaded_data,
     set_uniform_button_width,
+    create_or_separator,
     session_revision,
     accept_analysis_result_for_revision,
 )
 from gui.spectrum_analysis.cosmic_review_dialog import CosmicReviewDialog
+from gui.widgets.table_layout import (
+    apply_table_column_widths,
+    configure_scrollable_table,
+    configure_table_height_policy,
+)
+from gui.widgets.ui_layouts import (
+    add_export_option_rows,
+    add_labeled_widget_row,
+    add_output_action_row,
+    add_workflow_action_row,
+    apply_group_box_style,
+    apply_subgroup_box_style,
+    create_export_settings_layout,
+)
 from gui.widgets.log_panel import LogPanel
 from gui.widgets.no_wheel_spinbox import (
     NoWheelComboBox,
@@ -58,6 +89,7 @@ from processing.experiment_type import record_experiment_type_number
 from processing.axis_conversion import (
     display_range_to_ir_range,
     ir_limits_to_display_limits,
+    spectrum_display_axis,
 )
 from processing.cosmic_ray import correct_cosmic_rays, detect_cosmic_rays
 from processing.excel_io import export_records_to_excel
@@ -70,6 +102,48 @@ from processing.time_normalization import (
     record_normalization_parameters,
     resolve_normalization_parameters,
 )
+
+
+def _discover_spe_files(folders, recursive=True):
+    """从所选文件夹收集 SPE 文件；统一处理大小写扩展名、去重和访问错误。"""
+    discovered = {}
+    errors = []
+
+    def add_candidate(path):
+        path = Path(path).expanduser()
+        if path.suffix.casefold() != ".spe":
+            return
+        try:
+            if not path.is_file():
+                return
+            key = os.path.normcase(os.path.abspath(os.fspath(path)))
+            discovered.setdefault(key, path)
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+
+    for folder_value in folders:
+        folder = Path(folder_value).expanduser()
+        if recursive:
+            def on_walk_error(error, base_folder=folder):
+                errors.append(f"{base_folder}: {error}")
+
+            for current_root, _directories, filenames in os.walk(
+                folder, onerror=on_walk_error, followlinks=False
+            ):
+                for filename in filenames:
+                    add_candidate(Path(current_root) / filename)
+        else:
+            try:
+                for path in folder.iterdir():
+                    add_candidate(path)
+            except OSError as exc:
+                errors.append(f"{folder}: {exc}")
+
+    ordered = sorted(
+        discovered.values(),
+        key=lambda path: os.path.normcase(os.path.abspath(os.fspath(path))),
+    )
+    return ordered, errors
 
 
 def _detached_record(record):
@@ -246,6 +320,7 @@ def _export_first_stage_bundle(
     export_processed_excel,
     export_plots,
     x_limits,
+    y_limits,
     high_on_left,
     settings_payload,
     error_rows,
@@ -288,6 +363,8 @@ def _export_first_stage_bundle(
             output_folder / "images",
             x_lower=None if x_limits is None else x_limits[0],
             x_upper=None if x_limits is None else x_limits[1],
+            y_lower=None if y_limits is None else y_limits[0],
+            y_upper=None if y_limits is None else y_limits[1],
             x_high_on_left=bool(high_on_left),
             figure_size=figure_size,
             x_axis_mode=x_axis_mode,
@@ -310,6 +387,12 @@ def _export_first_stage_bundle(
     if progress:
         progress(current, total, "第一阶段结果导出完成")
     return str(output_folder)
+
+
+
+def _file_table_status_text(error: str | None) -> str:
+    """保留完整错误文字，由公共表格组件负责显示省略及扩宽。"""
+    return str(error or "").strip() or "正常"
 
 
 class ImportCosmicPage(QWidget):
@@ -342,17 +425,7 @@ class ImportCosmicPage(QWidget):
 
     @staticmethod
     def _style_group(group):
-        group.setStyleSheet(
-            "QGroupBox {font-size: 12pt; font-weight: bold;}"
-            "QGroupBox * {font-size: 9.75pt; font-weight: normal;}"
-        )
-
-    @staticmethod
-    def _style_subgroup(group):
-        group.setStyleSheet(
-            "QGroupBox {font-size: 10.5pt; font-weight: bold;}"
-            "QGroupBox * {font-size: 9.75pt; font-weight: normal;}"
-        )
+        apply_group_box_style(group)
 
     def _build_ui(self):
         outer = QVBoxLayout(self)
@@ -366,68 +439,88 @@ class ImportCosmicPage(QWidget):
         outer.addWidget(note)
 
         scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        configure_page_scroll_area(scroll)
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        # A. 文件选择与读取
-        file_group = QGroupBox("A. 选择并读取 SPE")
+        # A. SPE 导入：文件与文件夹是两个并列入口，选择后均自动读取。
+        file_group = QGroupBox("A. 读取 SPE")
         self._style_group(file_group)
         file_layout = QVBoxLayout(file_group)
         file_buttons = QHBoxLayout()
-        self.select_folder_button = QPushButton("选择 SPE 文件夹")
+        file_buttons.setSpacing(8)
+
+        self.load_files_button = QPushButton("读取 SPE 文件")
+        self.load_folder_button = QPushButton("读取 SPE 文件夹")
+        style_primary_action_button(self.load_files_button)
+        style_primary_action_button(self.load_folder_button)
+        set_uniform_button_width(self.load_files_button, self.load_folder_button)
+        self.read_or_label = create_or_separator()
+
         self.recursive_check = QCheckBox("包含子文件夹")
-        self.select_files_button = QPushButton("选择 SPE 文件")
         self.clear_button = QPushButton("清空本页数据")
-        self.load_button = QPushButton("读取所选 SPE")
-        set_uniform_button_width(
-            self.select_folder_button,
-            self.select_files_button,
-            self.clear_button,
-            self.load_button,
-            width=150,
+        self.clear_button.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
-        self.select_folder_button.setToolTip(
-            "选择一个文件夹，并加入其中的 SPE 文件。是否递归搜索由右侧复选框决定。"
+        self.load_files_button.setToolTip(
+            "选择一个或多个 SPE 文件，确认后自动读取并导入。"
+        )
+        self.load_folder_button.setToolTip(
+            "选择一个或多个文件夹，程序自动搜索其中的 SPE 文件并导入。"
+            "是否搜索子文件夹由紧邻的复选框控制。"
         )
         self.recursive_check.setToolTip(
-            "勾选后，选择文件夹时还会搜索其所有子文件夹中的 SPE 文件。"
+            "勾选后递归搜索所选文件夹的全部子文件夹；不勾选时仅搜索所选文件夹的直接内容。"
         )
-        self.select_files_button.setToolTip("直接选择一张或多张 SPE 文件。")
-        self.clear_button.setToolTip("清空本页文件清单和本阶段生成的结果，不影响原始 SPE 文件。")
-        self.load_button.setToolTip(
-            "读取已选择的 SPE 数据、波长横坐标和采集元数据，并检查外部信息是否冲突。"
+        self.clear_button.setToolTip(
+            "清空本页文件清单和本阶段生成的结果，不影响原始 SPE 文件。"
         )
-        file_buttons.addWidget(self.select_folder_button)
+        file_buttons.addWidget(self.load_files_button)
+        file_buttons.addWidget(self.read_or_label)
+        file_buttons.addWidget(self.load_folder_button)
         file_buttons.addWidget(self.recursive_check)
-        file_buttons.addSpacing(16)
-        file_buttons.addWidget(self.select_files_button)
         file_buttons.addWidget(self.clear_button)
-        file_buttons.addStretch()
+        file_buttons.addStretch(1)
+        file_layout.addLayout(file_buttons)
 
-        self.nir_label = QLabel("默认近红外波长：")
-        self.nir_label.setStyleSheet("color:#c62828;font-weight:bold;")
+        nir_override_row = QHBoxLayout()
+        self.nir_override_check = QCheckBox("手动覆盖文件中的 NIR Laser Line")
+        self.nir_override_check.setChecked(False)
+        self.nir_override_check.setToolTip(
+            "默认逐文件读取 SPE/JSON/manifest 中的 Laser Line。"
+            "如果旧版 SPE 缺少 WavelengthMapping@laserLine 且没有配套元数据，"
+            "请先确认采集时实际使用的 NIR 波长，再勾选此项补充。"
+            "勾选后，本次导入的全部光谱都会统一使用右侧数值，即使文件已有 Laser Line 也会覆盖；"
+            "不会改写原始 SPE 或 JSON 文件。"
+            "已有文件导入后再启用或修改覆盖值，程序会自动重新读取当前文件清单并应用新值；"
+            "如果已经执行宇宙射线处理或后续分析，重新读取会重置这些结果，需要重新处理。"
+        )
+        self.nir_label = QLabel("手动 NIR 波长：")
         self.nir_label.setToolTip(
-            "当文件没有记录近红外波长时，用此值把 SFG 波长换算为红外波数。"
+            "仅在勾选手动覆盖时生效；不会改写原始 SPE 或 JSON。"
         )
         self.nir_spin = NoWheelDoubleSpinBox()
         self.nir_spin.setRange(1.0, 10000.0)
         self.nir_spin.setDecimals(3)
         self.nir_spin.setSingleStep(0.1)
+        self.nir_spin.setKeyboardTracking(False)
         self.nir_spin.setSuffix(" nm")
         self.nir_spin.setValue(
             float(self.config_manager.get("nir_wavelength_nm", 800.0))
         )
         self.nir_spin.setToolTip(
-            "仅在 SPE、同名 JSON 或清单中缺少近红外波长时使用。"
-            "修改此值不会改写原始 SPE。"
+            "勾选手动覆盖后，本次导入的所有光谱均使用此值；"
+            "确认输入或调整数值后会自动重新读取并应用；"
+            "重新读取会重置已有处理结果，原始 SPE 或 JSON 不会被改写。"
         )
-        file_buttons.addWidget(self.nir_label)
-        file_buttons.addWidget(self.nir_spin)
-        file_buttons.addWidget(self.load_button)
-        file_layout.addLayout(file_buttons)
+        self.nir_spin.setEnabled(False)
+        nir_override_row.addWidget(self.nir_override_check)
+        nir_override_row.addSpacing(12)
+        nir_override_row.addWidget(self.nir_label)
+        nir_override_row.addWidget(self.nir_spin)
+        nir_override_row.addStretch(1)
+        file_layout.addLayout(nir_override_row)
 
         self.file_table = QTableWidget(0, 9)
         self.file_table.setHorizontalHeaderLabels(
@@ -447,25 +540,21 @@ class ImportCosmicPage(QWidget):
             QAbstractItemView.SelectionBehavior.SelectRows
         )
         self.file_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.file_table.setMinimumHeight(230)
+        configure_table_height_policy(self.file_table, populated_min_height=230)
         self.file_table.setToolTip(
-            "勾选需要处理的文件。采集参数发生冲突时，最终值优先采用 SPE 直接读取结果。"
-            "将鼠标停在文件名或相关单元格上可查看完整内容，表格可横向滚动浏览各列信息。"
+            "勾选需要处理的文件。文件名保留完整文本，不使用省略号缩写；"
+            "列宽不足时可拖动表头分隔线或横向滚动，并可将鼠标停留在单元格上查看完整内容。"
+            "采集参数发生冲突时，最终值优先采用 SPE 直接读取结果。"
         )
-        self.file_table.setWordWrap(False)
-        self.file_table.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.file_table.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOn
+        configure_scrollable_table(
+            self.file_table,
+            {
+                0: 70, 1: 300, 2: 85, 3: 75, 4: 115,
+                5: 120, 6: 115, 7: 210, 8: 270,
+            },
+            content_columns=(1, 7),
+            no_elide_columns=(1,),
         )
-        table_header = self.file_table.horizontalHeader()
-        table_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        table_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.file_table.setColumnWidth(1, 900)
-        for column in range(2, 8):
-            table_header.setSectionResizeMode(
-                column, QHeaderView.ResizeMode.ResizeToContents
-            )
-        table_header.setSectionResizeMode(8, QHeaderView.ResizeMode.ResizeToContents)
         file_layout.addWidget(self.file_table)
         file_action = QHBoxLayout()
         self.select_all_button = QPushButton("全选")
@@ -493,7 +582,7 @@ class ImportCosmicPage(QWidget):
         cosmic_layout = QVBoxLayout(cosmic_group)
 
         mode_box = QGroupBox("处理模式")
-        self._style_subgroup(mode_box)
+        apply_subgroup_box_style(mode_box)
         mode_layout = QHBoxLayout(mode_box)
         self.auto_radio = QRadioButton("信任程序自动处理")
         self.review_radio = QRadioButton("自动判定后人工核验")
@@ -514,7 +603,7 @@ class ImportCosmicPage(QWidget):
         cosmic_layout.addWidget(mode_box)
 
         parameter_box = QGroupBox("宇宙射线去除参数设置")
-        self._style_subgroup(parameter_box)
+        apply_subgroup_box_style(parameter_box)
         parameter_layout = QGridLayout(parameter_box)
         self.sigma_label = QLabel("检测阈值 / robust σ：")
         self.sigma_spin = NoWheelDoubleSpinBox()
@@ -563,38 +652,42 @@ class ImportCosmicPage(QWidget):
         parameter_layout.setColumnStretch(6, 1)
         cosmic_layout.addWidget(parameter_box)
 
-        cosmic_action = QHBoxLayout()
         self.cosmic_process_button = QPushButton("开始宇宙射线处理")
-        self.cosmic_process_button.setStyleSheet(
-            "QPushButton {background:#2e7d32;color:white;font-size:11.25pt;"
-            "font-weight:bold;padding:8px 14px;border-radius:5px;}"
-        )
+        style_primary_action_button(self.cosmic_process_button)
         self.cosmic_process_button.setToolTip(
             "按当前参数检测宇宙射线。人工核验模式下会先打开核验窗口；"
             "确认后只执行宇宙射线修复，不进行时间归一化。"
         )
-        cosmic_action.addStretch()
-        cosmic_action.addWidget(self.cosmic_process_button)
-        cosmic_layout.addLayout(cosmic_action)
+        add_output_action_row(cosmic_layout, [self.cosmic_process_button])
         layout.addWidget(cosmic_group)
 
         # C. 时间归一化与帧平均
         normalize_group = QGroupBox("C. 时间归一化与帧平均")
         self._style_group(normalize_group)
-        normalize_layout = QGridLayout(normalize_group)
+        # 该区域的参数数量固定，使用紧凑的水平分组行而非六列网格。
+        # 原 QGridLayout 会把列的剩余宽度分配给输入控件，窗口较宽时
+        # 造成标签与输入框之间出现异常空隙、数值框被拉得过长。
+        normalize_layout = QVBoxLayout(normalize_group)
+        normalize_layout.setContentsMargins(10, 12, 10, 10)
+        normalize_layout.setSpacing(5)
         self.target_time_spin = NoWheelDoubleSpinBox()
         self.target_time_spin.setRange(0.001, 86400.0)
         self.target_time_spin.setDecimals(3)
         self.target_time_spin.setValue(1.0)
         self.target_time_spin.setSuffix(" s")
+        self.target_time_spin.setFixedWidth(180)
         self.target_time_spin.setToolTip(
             "将每个 frame 换算为该目标时间对应的探测器计数，然后对同一 SPE 的所有 frame 求平均。"
         )
-        normalize_layout.addWidget(QLabel("目标归一化时间："), 0, 0)
-        normalize_layout.addWidget(self.target_time_spin, 0, 1)
+        target_time_row = QHBoxLayout()
+        target_time_row.setContentsMargins(0, 0, 0, 0)
+        target_time_row.setSpacing(8)
+        target_time_row.addWidget(QLabel("目标归一化时间："))
+        target_time_row.addWidget(self.target_time_spin)
         count_note = QLabel("输出量为探测器 counts / 目标时间，不等同于绝对光子数。")
         count_note.setWordWrap(True)
-        normalize_layout.addWidget(count_note, 0, 2, 1, 4)
+        target_time_row.addWidget(count_note, 1)
+        normalize_layout.addLayout(target_time_row)
 
         self.manual_default_enable_check = QCheckBox("SPE 缺失采集参数时启用人工默认值")
         self.manual_default_enable_check.setChecked(False)
@@ -602,7 +695,7 @@ class ImportCosmicPage(QWidget):
             "勾选后，当文件缺少曝光时间、每帧曝光次数或组合方式时，使用下方人工默认值补充缺失项。"
             "文件中已经读取到的采集参数保持原值。"
         )
-        normalize_layout.addWidget(self.manual_default_enable_check, 1, 0, 1, 6)
+        normalize_layout.addWidget(self.manual_default_enable_check)
 
         self.manual_default_exposure_label = QLabel("曝光时间：")
         self.manual_default_exposure_spin = NoWheelDoubleSpinBox()
@@ -610,6 +703,7 @@ class ImportCosmicPage(QWidget):
         self.manual_default_exposure_spin.setDecimals(3)
         self.manual_default_exposure_spin.setValue(1.0)
         self.manual_default_exposure_spin.setSuffix(" s")
+        self.manual_default_exposure_spin.setFixedWidth(150)
         self.manual_default_exposure_spin.setToolTip(
             "文件缺少曝光时间时使用该值，表示单次曝光时间。"
         )
@@ -618,6 +712,7 @@ class ImportCosmicPage(QWidget):
         self.manual_default_epf_spin = NoWheelSpinBox()
         self.manual_default_epf_spin.setRange(1, 100000)
         self.manual_default_epf_spin.setValue(1)
+        self.manual_default_epf_spin.setFixedWidth(120)
         self.manual_default_epf_spin.setToolTip(
             "每个保存 frame 内包含的曝光次数。设为 1 时无需选择 Average 或 Sum。"
         )
@@ -626,15 +721,24 @@ class ImportCosmicPage(QWidget):
         self.manual_default_mode_combo = NoWheelComboBox()
         self.manual_default_mode_combo.addItem("Average", "average")
         self.manual_default_mode_combo.addItem("Sum", "sum")
+        self.manual_default_mode_combo.setFixedWidth(150)
         self.manual_default_mode_combo.setToolTip(
             "每帧曝光次数大于 1 时请选择组合方式：Average 表示多次曝光取平均，Sum 表示多次曝光求和。"
         )
-        normalize_layout.addWidget(self.manual_default_exposure_label, 2, 0)
-        normalize_layout.addWidget(self.manual_default_exposure_spin, 2, 1)
-        normalize_layout.addWidget(self.manual_default_epf_label, 2, 2)
-        normalize_layout.addWidget(self.manual_default_epf_spin, 2, 3)
-        normalize_layout.addWidget(self.manual_default_mode_label, 2, 4)
-        normalize_layout.addWidget(self.manual_default_mode_combo, 2, 5)
+
+        manual_defaults_row = QHBoxLayout()
+        manual_defaults_row.setContentsMargins(0, 0, 0, 0)
+        manual_defaults_row.setSpacing(8)
+        manual_defaults_row.addWidget(self.manual_default_exposure_label)
+        manual_defaults_row.addWidget(self.manual_default_exposure_spin)
+        manual_defaults_row.addSpacing(12)
+        manual_defaults_row.addWidget(self.manual_default_epf_label)
+        manual_defaults_row.addWidget(self.manual_default_epf_spin)
+        manual_defaults_row.addSpacing(12)
+        manual_defaults_row.addWidget(self.manual_default_mode_label)
+        manual_defaults_row.addWidget(self.manual_default_mode_combo)
+        manual_defaults_row.addStretch(1)
+        normalize_layout.addLayout(manual_defaults_row)
 
         missing_note = QLabel(
             "采集参数来自 SPE、同名 JSON、manifest 或文件名。来源之间存在差异时会显示冲突；"
@@ -642,37 +746,42 @@ class ImportCosmicPage(QWidget):
         )
         missing_note.setWordWrap(True)
         missing_note.setStyleSheet("color: #8a5a00;")
-        normalize_layout.addWidget(missing_note, 3, 0, 1, 6)
+        normalize_layout.addWidget(missing_note)
 
-        normalize_action = QHBoxLayout()
         self.normalize_button = QPushButton("开始时间归一化与帧平均")
-        self.normalize_button.setStyleSheet(
-            "QPushButton {background:#2e7d32;color:white;font-size:11.25pt;"
-            "font-weight:bold;padding:8px 14px;border-radius:5px;}"
-        )
+        style_primary_action_button(self.normalize_button)
         self.normalize_button.setToolTip(
             "对已经完成宇宙射线修复的每个 frame 进行时间归一化，"
             "再把同一 SPE 的所有 frame 求平均为一张最终谱。"
         )
-        normalize_action.addStretch()
-        normalize_action.addWidget(self.normalize_button)
-        normalize_layout.addLayout(normalize_action, 4, 0, 1, 6)
+        add_output_action_row(normalize_layout, [self.normalize_button])
         layout.addWidget(normalize_group)
 
-        # D. 输出与下一阶段
-        output_group = QGroupBox("D. 输出与后续步骤")
+        # D. 时间归一化结果预览
+        preview_group = QGroupBox("D. 时间归一化结果预览")
+        self._style_group(preview_group)
+        preview_layout = QVBoxLayout(preview_group)
+        preview_select_row = QHBoxLayout()
+        preview_select_row.addWidget(QLabel("预览光谱："))
+        self.preview_combo = NoWheelComboBox()
+        self.preview_combo.setToolTip("选择一张已完成时间归一化与帧平均的光谱进行预览。")
+        preview_select_row.addWidget(self.preview_combo, 1)
+        preview_layout.addLayout(preview_select_row)
+        self.preview_widget = SpectrumPreviewWidget()
+        self.preview_widget.set_scroll_area(scroll)
+        preview_layout.addWidget(self.preview_widget)
+        layout.addWidget(preview_group)
+
+        # E. 输出与下一阶段
+        output_group = QGroupBox("E. 输出与后续步骤")
         self._style_group(output_group)
-        output_layout = QGridLayout(output_group)
-        output_layout.addWidget(QLabel("导出图横坐标设置："), 0, 0)
-        self.output_plot_range = PlotRangeWidget()
-        output_layout.addWidget(self.output_plot_range, 0, 1, 1, 5)
-
-        output_layout.addWidget(QLabel("导出图片尺寸 / 长宽比："), 1, 0)
+        output_layout = create_export_settings_layout(output_group)
+        self.output_plot_range = PlotRangeWidget(include_y_range=True)
+        add_labeled_widget_row(output_layout, "导出图坐标范围：", self.output_plot_range)
         self.export_image_size = ImageExportSizeWidget(8.2, 5.2)
-        output_layout.addWidget(self.export_image_size, 1, 1, 1, 5)
+        add_labeled_widget_row(output_layout, "导出图片尺寸 / 长宽比：", self.export_image_size)
 
-        output_content_label = QLabel("导出内容：")
-        self.export_processed_check = QCheckBox("处理结果Excel")
+        self.export_processed_check = QCheckBox("处理结果 Excel")
         self.export_processed_check.setChecked(True)
         self.export_processed_check.setToolTip(
             "导出 processing_results.xlsx，保存本阶段处理结果。文件包含处理后的 Frame 数据，"
@@ -683,40 +792,34 @@ class ImportCosmicPage(QWidget):
         self.export_plot_check.setToolTip(
             "在 images 子文件夹中仅导出每个 SPE 时间归一化并完成有效 Frame 平均后的最终谱图。"
         )
-        self.export_to_source_check = QCheckBox("在原目录导出当前结果")
+        self.export_to_source_check = QCheckBox("优先使用输入文件所在目录")
         self.export_to_source_check.setChecked(True)
         self.export_to_source_check.setToolTip(
-            "勾选后，点击“导出”会在输入文件的原目录新建 cosmic_time_processed_日期时间 文件夹。"
-            "不勾选时，点击“导出”会让你选择导出位置，并在所选位置新建结果文件夹。"
+            "勾选后，点击“导出本步骤结果”会在输入文件的原目录新建 cosmic_time_processed_日期时间 文件夹。"
+            "不勾选时，点击“导出本步骤结果”会让你选择导出位置，并在所选位置新建结果文件夹。"
         )
-        output_layout.addWidget(output_content_label, 2, 0)
-        output_layout.addWidget(self.export_processed_check, 2, 1)
-        output_layout.addWidget(self.export_plot_check, 2, 2)
-        output_layout.addWidget(self.export_to_source_check, 2, 3, 1, 3)
+        add_export_option_rows(
+            output_layout,
+            [self.export_processed_check, self.export_plot_check],
+            location_checkbox=self.export_to_source_check,
+        )
 
-        action = QHBoxLayout()
-        self.export_button = QPushButton("导出")
+        self.export_button = QPushButton("导出本步骤结果")
         self.export_button.setEnabled(False)
-        self.export_button.setStyleSheet(
-            "QPushButton {background:#2e7d32;color:white;font-size:11.25pt;"
-            "font-weight:bold;padding:8px 22px;border-radius:5px;}"
-        )
+        style_workflow_export_button(self.export_button)
         self.export_button.setToolTip(
-            "按上方勾选内容导出。勾选“在原目录导出当前结果”时在原目录新建结果子文件夹；"
+            "按上方勾选内容导出。勾选“优先使用输入文件所在目录”时在原目录新建结果子文件夹；"
             "未勾选时选择导出位置。"
         )
         self.next_button = QPushButton("继续进行背景扣除")
         self.next_button.setEnabled(False)
+        style_workflow_continue_button(self.next_button)
         self.next_button.setToolTip("把当前最终谱传递到第二阶段背景扣除页面。")
-        action.addStretch()
-        action.addWidget(self.export_button)
-        action.addWidget(self.next_button)
-        output_layout.addLayout(action, 3, 0, 1, 6)
+        add_workflow_action_row(output_layout, [self.export_button, self.next_button])
         layout.addWidget(output_group)
 
         layout.addWidget(QLabel("日志："))
         self.log_panel = LogPanel()
-        self.log_panel.setMinimumHeight(170)
         layout.addWidget(self.log_panel)
 
         scroll.setWidget(content)
@@ -726,10 +829,9 @@ class ImportCosmicPage(QWidget):
         outer.addWidget(self.progress)
 
     def _connect_signals(self):
-        self.select_folder_button.clicked.connect(self._select_folder)
-        self.select_files_button.clicked.connect(self._select_files)
+        self.load_files_button.clicked.connect(self._select_files)
+        self.load_folder_button.clicked.connect(self._select_folder)
         self.clear_button.clicked.connect(self._clear)
-        self.load_button.clicked.connect(self._load)
         self.select_all_button.clicked.connect(lambda: self._set_all_checked(True))
         self.select_none_button.clicked.connect(lambda: self._set_all_checked(False))
         self.experiment_type_selector.selection_requested.connect(
@@ -740,9 +842,13 @@ class ImportCosmicPage(QWidget):
         self.normalize_button.clicked.connect(self._start_normalization)
         self.export_button.clicked.connect(self._export_current)
         self.next_button.clicked.connect(lambda _checked=False: self.request_next_page.emit())
+        self.preview_combo.currentIndexChanged.connect(self._update_preview)
+        self.preview_widget.bind_plot_range(self.output_plot_range, self._update_preview)
         self.file_table.itemChanged.connect(self._table_item_changed)
         self.manual_default_enable_check.toggled.connect(self._update_manual_default_controls)
         self.manual_default_epf_spin.valueChanged.connect(self._update_manual_default_controls)
+        self.nir_override_check.toggled.connect(self._on_nir_override_toggled)
+        self.nir_spin.valueChanged.connect(self._on_nir_override_value_changed)
 
         # 参数变更按处理依赖关系重置结果：宇宙射线设置重建第一阶段结果，
         # 时间归一化设置保留 cosmic_cleaned，并从归一化阶段重新计算。
@@ -764,6 +870,7 @@ class ImportCosmicPage(QWidget):
         if not (self.session.cosmic_cleaned_records or self.session.time_normalized_records):
             return
         self.session.set_stage("imported", self.session.imported_records)
+        self._refresh_preview_records()
         self.records_changed.emit()
         self._update_action_states()
         self.log_panel.append(
@@ -779,11 +886,34 @@ class ImportCosmicPage(QWidget):
             self.session.set_stage("cosmic_cleaned", cosmic_records)
         else:
             self.session.set_stage("imported", self.session.imported_records)
+        self._refresh_preview_records()
         self.records_changed.emit()
         self._update_action_states()
         self.log_panel.append(
             "时间归一化参数已修改，当前归一化结果已重置，请重新执行 C 区域。"
         )
+
+    def _on_nir_override_toggled(self, checked):
+        self.nir_spin.setEnabled(bool(checked) and not self._busy)
+        if self._busy or not self.pending_paths:
+            return
+        self.log_panel.append(
+            "手动 NIR Laser Line 覆盖状态已改变，正在按当前设置重新读取 SPE。"
+        )
+        self._load()
+
+    def _on_nir_override_value_changed(self, _value):
+        if (
+            self._busy
+            or not self.nir_override_check.isChecked()
+            or not self.pending_paths
+        ):
+            return
+        self.config_manager.set("nir_wavelength_nm", float(self.nir_spin.value()))
+        self.log_panel.append(
+            f"手动 NIR Laser Line 已更新为 {self.nir_spin.value():g} nm，正在重新读取 SPE。"
+        )
+        self._load()
 
     def _update_manual_default_controls(self):
         if not hasattr(self, "manual_default_enable_check"):
@@ -807,11 +937,88 @@ class ImportCosmicPage(QWidget):
         )
         has_cosmic = bool(self.session.cosmic_cleaned_records)
         has_normalized = bool(self.session.time_normalized_records)
-        self.load_button.setEnabled(not self._busy)
+        self.load_files_button.setEnabled(not self._busy)
+        self.load_folder_button.setEnabled(not self._busy)
         self.cosmic_process_button.setEnabled(not self._busy and has_imported)
         self.normalize_button.setEnabled(not self._busy and has_cosmic)
         self.export_button.setEnabled(not self._busy and has_normalized)
         self.next_button.setEnabled(not self._busy and has_normalized)
+
+    def _refresh_preview_records(self):
+        records = [
+            record for record in self.session.time_normalized_records
+            if record.is_valid and record.spectrum_for_stage() is not None
+        ]
+        previous = self.preview_combo.currentData()
+        previous_key = (
+            None if previous is None
+            else (str(previous.source_path), str(previous.display_name))
+        )
+        was_blocked = self.preview_combo.blockSignals(True)
+        try:
+            self.preview_combo.clear()
+            for record in records:
+                self.preview_combo.addItem(record.display_name, record)
+            selected_index = 0
+            if previous_key is not None:
+                for index in range(self.preview_combo.count()):
+                    record = self.preview_combo.itemData(index)
+                    if (str(record.source_path), str(record.display_name)) == previous_key:
+                        selected_index = index
+                        break
+            if records:
+                self.preview_combo.setCurrentIndex(selected_index)
+            else:
+                self.preview_combo.setCurrentIndex(-1)
+        finally:
+            self.preview_combo.blockSignals(was_blocked)
+        self._update_preview()
+
+    def _update_preview(self, *_args):
+        record = self.preview_combo.currentData()
+        axis_mode, high_left = self.preview_widget.axis_display()
+        if record is None:
+            self.preview_widget.clear("完成时间归一化与帧平均后，可在此预览最终光谱。")
+            return
+        values = record.spectrum_for_stage()
+        if values is None:
+            self.preview_widget.clear("当前光谱没有可用于预览的数据。")
+            return
+        try:
+            x = np.asarray(
+                spectrum_display_axis(
+                    record,
+                    axis_mode,
+                    float(
+                        record.metadata.get("nir_wavelength_nm")
+                        or self.nir_spin.value()
+                    ),
+                ),
+                dtype=float,
+            )
+            y = np.asarray(values, dtype=float)
+        except Exception as exc:
+            self.preview_widget.clear(f"当前光谱无法生成预览：{type(exc).__name__}: {exc}")
+            return
+        data_key = (
+            str(record.source_path), record.display_name,
+            axis_mode, high_left, session_revision(self.session),
+        )
+        self.preview_widget.set_plot_data(
+            x,
+            [{"y": y, "linewidth": 1.0, "label": "时间归一化后光谱"}],
+            xlabel=(
+                "SFG Wavelength / nm"
+                if axis_mode == "wavelength_nm"
+                else r"IR Wavenumber / cm$^{-1}$"
+            ),
+            ylabel="Intensity / target time",
+            status=(
+                f"预览：{record.display_name}；时间归一化目标 {self.target_time_spin.value():g} s。"
+                "坐标范围只控制图像显示，不会截断传递到背景扣除页面的光谱数据。"
+            ),
+            data_key=data_key,
+        )
 
     def _set_busy(self, busy, text=""):
         self._busy = bool(busy)
@@ -820,42 +1027,79 @@ class ImportCosmicPage(QWidget):
             self.progress.setRange(0, 0)
             if text:
                 self.progress.setFormat(text)
-        self.select_folder_button.setEnabled(not busy)
-        self.select_files_button.setEnabled(not busy)
+        self.load_files_button.setEnabled(not busy)
+        self.load_folder_button.setEnabled(not busy)
+        self.recursive_check.setEnabled(not busy)
         self.clear_button.setEnabled(not busy)
         self.file_table.setEnabled(not busy)
         for widget in (
-            self.nir_spin,
+            self.nir_override_check,
             self.auto_radio, self.review_radio,
             self.sigma_spin, self.kernel_spin, self.max_width_spin,
             self.target_time_spin, self.manual_default_enable_check,
             self.manual_default_exposure_spin, self.manual_default_epf_spin, self.manual_default_mode_combo,
         ):
             widget.setEnabled(not busy)
+        self.nir_spin.setEnabled((not busy) and self.nir_override_check.isChecked())
         if not busy:
             self._update_manual_default_controls()
         self._update_action_states()
 
-    def _select_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择包含 SPE 的文件夹")
-        if not folder:
-            return
-        root = Path(folder)
-        iterator = (
-            root.rglob("*.spe")
-            if self.recursive_check.isChecked()
-            else root.glob("*.spe")
-        )
-        self._add_paths(sorted(iterator))
-
     def _select_files(self):
-        paths, _ = QFileDialog.getOpenFileNames(
+        paths, _ = get_open_file_names(
             self,
             "选择 SPE 文件",
             "",
-            "SPE files (*.spe)",
+            "SPE files (*.spe *.SPE)",
         )
-        self._add_paths(paths)
+        if paths:
+            accepted = self._add_paths(paths)
+            if accepted:
+                self._load()
+
+    def _select_folder(self):
+        selected_folders = get_existing_directories(
+            self,
+            "选择一个或多个包含 SPE 的文件夹",
+        )
+        if not selected_folders:
+            return
+
+        folders = [
+            Path(value).expanduser()
+            for value in selected_folders
+            if value
+        ]
+        folders = [folder for folder in folders if folder.is_dir()]
+        if not folders:
+            return
+
+        recursive = self.recursive_check.isChecked()
+        discovered, scan_errors = _discover_spe_files(folders, recursive=recursive)
+        before = len(self.pending_paths)
+        self._add_paths(discovered)
+        added = len(self.pending_paths) - before
+        self.log_panel.append(
+            f"文件夹扫描完成：选择 {len(folders)} 个文件夹，"
+            f"发现 {len(discovered)} 个 SPE，新增 {added} 个（已自动去重）。"
+        )
+        if scan_errors:
+            QMessageBox.warning(
+                self,
+                "部分文件夹无法完整扫描",
+                "以下目录在扫描时遇到访问错误，可能有部分 SPE 未被加入：\n"
+                + "\n".join(scan_errors[:12])
+                + (f"\n……另有 {len(scan_errors)-12} 项" if len(scan_errors) > 12 else ""),
+            )
+        elif not discovered:
+            QMessageBox.information(
+                self, "未发现 SPE 文件",
+                "所选文件夹中没有找到 .spe 文件。"
+                + ("\n当前未启用递归搜索；如需搜索子文件夹，请勾选“包含子文件夹”。"
+                   if not recursive else ""),
+            )
+        if discovered:
+            self._load()
 
     def _add_paths(self, paths):
         # 保留 QFileDialog 返回的路径文本，使网络盘和云占位文件沿用用户实际选择的路径。
@@ -864,18 +1108,22 @@ class ImportCosmicPage(QWidget):
 
         existing = {path_key(path) for path in self.pending_paths}
         missing = []
+        accepted_count = 0
         for value in paths:
             path = Path(value).expanduser()
-            if path.suffix.lower() != ".spe":
+            if path.suffix.casefold() != ".spe":
                 continue
             if not path.is_file():
                 missing.append(str(path))
                 continue
+            accepted_count += 1
             key = path_key(path)
             if key not in existing:
                 self.pending_paths.append(path)
                 existing.add(key)
-        self.file_count_label.setText(f"已选择 {len(self.pending_paths)} 个 SPE，尚未读取")
+        self.file_count_label.setText(
+            f"已选择 {len(self.pending_paths)} 个 SPE，尚未读取"
+        )
         self.log_panel.append(f"当前待读取 SPE：{len(self.pending_paths)} 个")
         if missing:
             QMessageBox.warning(
@@ -885,6 +1133,7 @@ class ImportCosmicPage(QWidget):
                 + "\n".join(missing[:12])
                 + (f"\n……另有 {len(missing)-12} 个" if len(missing) > 12 else ""),
             )
+        return accepted_count
 
     def _clear(self):
         has_data = bool(
@@ -899,6 +1148,7 @@ class ImportCosmicPage(QWidget):
             return
         self.pending_paths = []
         self.session.set_stage("imported", [])
+        self._refresh_preview_records()
         self.records_changed.emit()
         self.file_table.setRowCount(0)
         self.experiment_type_selector.set_records([])
@@ -908,7 +1158,10 @@ class ImportCosmicPage(QWidget):
 
     def _load(self):
         if not self.pending_paths:
-            QMessageBox.warning(self, "没有文件", "请先选择 SPE 文件夹或 SPE 文件。")
+            QMessageBox.warning(
+                self, "没有文件",
+                "请先选择 SPE 文件或包含 SPE 文件的文件夹。",
+            )
             return
         missing = [str(path) for path in self.pending_paths if not Path(path).is_file()]
         if missing:
@@ -921,7 +1174,9 @@ class ImportCosmicPage(QWidget):
                 + "\n\n请点击“清空”后重新选择正确文件。",
             )
             return
-        self.config_manager.set("nir_wavelength_nm", float(self.nir_spin.value()))
+        manual_override = bool(self.nir_override_check.isChecked())
+        if manual_override:
+            self.config_manager.set("nir_wavelength_nm", float(self.nir_spin.value()))
         self._set_busy(True, "正在读取 SPE 文件……")
         self._worker_task = "load"
         self._worker_expected_revision = session_revision(self.session)
@@ -929,8 +1184,9 @@ class ImportCosmicPage(QWidget):
         self.worker = AnalysisWorker(
             load_spe_records,
             self.pending_paths,
-            float(self.nir_spin.value()),
+            float(self.nir_spin.value()) if manual_override else None,
             parent=self,
+            manual_override=manual_override,
         )
         self.worker.progress_changed.connect(self._on_progress)
         self._connect_guarded_worker_result(
@@ -1027,21 +1283,24 @@ class ImportCosmicPage(QWidget):
                 record.point_count or "",
                 metadata.get("exposure_seconds", ""),
                 metadata.get("exposures_per_frame", ""),
-                metadata.get("frame_combination", ""),
-                "冲突" if record.conflicts else "一致/无外部信息",
-                record.error or "正常",
+                metadata_display_value("frame_combination", metadata.get("frame_combination", "")),
+                ("冲突" if record.conflicts else "一致/无外部信息")
+                + (
+                    f"；NIR {metadata.get('nir_wavelength_nm')} nm "
+                    f"({metadata_display_value('nir_wavelength_source', metadata.get('nir_wavelength_source', ''))})"
+                    if metadata.get("nir_wavelength_nm") is not None
+                    else "；NIR 缺失"
+                ),
+                _file_table_status_text(record.error),
             ]
             for column, value in enumerate(values, start=1):
-                self.file_table.setItem(
-                    row, column, QTableWidgetItem(str(value))
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(
+                    str(record.error)
+                    if column == 8 and record.error
+                    else str(value)
                 )
-            # 文件名列按当前批次遇到的最长名称逐步扩宽。这样不需要执行
-            # resizeColumnsToContents 的全表扫描，同时横向滚动后仍能看到完整文件名。
-            name_width = self.file_table.fontMetrics().horizontalAdvance(
-                str(record.display_name)
-            ) + 48
-            if name_width > self.file_table.columnWidth(1):
-                self.file_table.setColumnWidth(1, min(name_width, 3200))
+                self.file_table.setItem(row, column, item)
             record.selected = record.is_valid
 
         self._table_population_index = end
@@ -1056,6 +1315,15 @@ class ImportCosmicPage(QWidget):
         self.file_table.setUpdatesEnabled(True)
         self.file_table.blockSignals(False)
         self.file_table.scrollToTop()
+        apply_table_column_widths(
+            self.file_table,
+            {
+                0: 70, 1: 300, 2: 85, 3: 75, 4: 115,
+                5: 120, 6: 115, 7: 210, 8: 270,
+            },
+            content_columns=(1, 7),
+            unbounded_content_columns=(1,),
+        )
         self._table_population_active = False
         self._table_population_records = []
 
@@ -1134,7 +1402,8 @@ class ImportCosmicPage(QWidget):
         layout = QVBoxLayout(dialog)
         note = QLabel(
             "曝光时间、frame 数、每帧曝光次数和 Sum/Average 不一致时，"
-            "最终值按 SPE 文件直接读取结果优先。"
+            "最终值按 SPE 文件直接读取结果优先；NIR Laser Line 按逐文件 SPE 优先，"
+            "并显示 SPE、JSON、manifest 的来源差异。"
         )
         note.setWordWrap(True)
         table = MetadataConflictDialogTable()
@@ -1408,6 +1677,7 @@ class ImportCosmicPage(QWidget):
             }
         )
         self.session.set_stage("time_normalized", records)
+        self._refresh_preview_records()
         self.records_changed.emit()
         self._update_action_states()
         self._pending_normalization_count = len(records)
@@ -1452,7 +1722,7 @@ class ImportCosmicPage(QWidget):
             if parent is None:
                 return
         else:
-            folder = QFileDialog.getExistingDirectory(
+            folder = get_existing_directory(
                 self,
                 "选择第一阶段导出位置",
                 str(self._default_output_parent()),
@@ -1467,6 +1737,10 @@ class ImportCosmicPage(QWidget):
         limits, high_left = self._plot_limits_for_record(
             records[0], self.output_plot_range, export_axis_mode
         )
+        y_limits = self.output_plot_range.y_values()
+        if export_plots and (y_limits is None or y_limits[0] >= y_limits[1]):
+            QMessageBox.warning(self, "纵坐标范围错误", "请保证导出图 Y 下限小于 Y 上限。")
+            return
         settings_payload = {
             "app_version": APP_VERSION,
             "stage": "cosmic_time_normalized",
@@ -1485,6 +1759,7 @@ class ImportCosmicPage(QWidget):
             "export_high_wavenumber_on_left": bool(
                 export_axis_mode == "ir_wavenumber_cm" and high_left
             ),
+            "export_y_limits": y_limits,
             "manual_defaults_enabled": bool(
                 self.manual_default_enable_check.isChecked()
             ),
@@ -1517,6 +1792,7 @@ class ImportCosmicPage(QWidget):
             export_processed,
             export_plots,
             limits,
+            y_limits,
             bool(high_left),
             settings_payload,
             error_rows,

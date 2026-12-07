@@ -26,7 +26,7 @@ class SpectrumAnalysisTab(QWidget):
         title.setStyleSheet("font-size: 15pt; font-weight: bold;")
         description = QLabel(
             "该模块可独立完成光谱数据处理，无需连接 LightField 或 Kinesis。"
-            "各步骤均可单独导出；背景扣除、光谱平滑、参考样品归一化和区间寻峰均为可选功能。"
+            "各步骤均可单独导出；背景扣除、光谱平滑与缩放、参考样品归一化和区间寻峰均为可选功能。"
         )
         description.setWordWrap(True)
         layout.addWidget(title)
@@ -39,6 +39,37 @@ class SpectrumAnalysisTab(QWidget):
         layout.addWidget(self.workflow_status)
 
         self.steps = QTabWidget()
+        self.steps.setStyleSheet(
+            """
+            QTabWidget::pane {
+                border: 1px solid #b0bec5;
+                top: -1px;
+            }
+            QTabBar::tab {
+                color: #405466;
+                background: #edf1f5;
+                border: 1px solid #cfd8dc;
+                border-bottom: 3px solid #cfd8dc;
+                padding: 8px 13px;
+                min-height: 24px;
+                margin-right: 3px;
+                font-size: 9.75pt;
+                font-weight: 600;
+            }
+            QTabBar::tab:hover:!selected {
+                color: #0d47a1;
+                background: #e3f2fd;
+            }
+            QTabBar::tab:selected {
+                color: white;
+                background: #1565c0;
+                border: 1px solid #0d47a1;
+                border-bottom: 3px solid #0b3d91;
+                font-weight: bold;
+            }
+            """
+        )
+        self.steps.tabBar().setExpanding(False)
         self.import_page = ImportCosmicPage(
             config_manager=self.config_manager,
             session=self.session,
@@ -65,7 +96,7 @@ class SpectrumAnalysisTab(QWidget):
             "1. 宇宙射线去除、时间归一化与帧平均",
         )
         self.steps.addTab(self.background_page, "2. 背景扣除（可选）")
-        self.steps.addTab(self.smoothing_page, "3. 光谱平滑（可选）")
+        self.steps.addTab(self.smoothing_page, "3. 光谱平滑与缩放（可选）")
         self.steps.addTab(self.reference_page, "4. 参考样品归一化（可选）")
         self.steps.addTab(self.peak_page, "5. 区间寻峰（可选）")
         layout.addWidget(self.steps, 1)
@@ -110,7 +141,7 @@ class SpectrumAnalysisTab(QWidget):
         self._open_step(self.background_page, "背景扣除")
 
     def _go_smoothing(self):
-        self._open_step(self.smoothing_page, "光谱平滑")
+        self._open_step(self.smoothing_page, "光谱平滑与缩放")
 
     def _go_reference(self):
         self._open_step(self.reference_page, "参考样品归一化")
@@ -133,7 +164,7 @@ class SpectrumAnalysisTab(QWidget):
         if self.session.background_corrected_records:
             parts.append("背景扣除")
         if self.session.smoothed_records:
-            parts.append("光谱平滑")
+            parts.append("光谱平滑与缩放")
         if self.session.reference_normalized_records:
             parts.append("参考样品归一化")
         if not parts:

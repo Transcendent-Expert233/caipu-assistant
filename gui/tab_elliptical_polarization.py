@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
     QCheckBox,
-    QFileDialog,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -37,7 +36,27 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.widgets.button_styles import style_primary_action_button
+
+from gui.widgets.scroll_layout import (
+    configure_page_scroll_area,
+    configure_table_scrollbars,
+)
+
+from gui.widgets.file_dialogs import get_open_file_names, get_existing_directory
+
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from gui.widgets.table_layout import (
+    configure_scrollable_table,
+    configure_table_height_policy,
+)
+from gui.widgets.ui_layouts import (
+    add_export_option_rows,
+    add_labeled_widget_row,
+    add_output_action_row,
+    apply_group_box_style,
+    create_export_settings_layout,
+)
 from gui.widgets.matplotlib_toolbar import SvgPreferredNavigationToolbar as NavigationToolbar
 from matplotlib.figure import Figure
 from matplotlib.colors import to_hex
@@ -51,6 +70,7 @@ from gui.spectrum_analysis.common_widgets import (
     distinct_parent_directories,
     filter_new_import_paths,
     set_uniform_button_width,
+    style_export_button,
 )
 from gui.widgets.log_panel import LogPanel
 from gui.widgets.no_wheel_spinbox import NoWheelComboBox, NoWheelDoubleSpinBox
@@ -134,10 +154,7 @@ class EllipticalPolarizationTab(QWidget):
 
     @staticmethod
     def _style_group(group):
-        group.setStyleSheet(
-            "QGroupBox{font-size:12pt;font-weight:bold;}"
-            "QGroupBox *{font-size:9.75pt;font-weight:normal;}"
-        )
+        apply_group_box_style(group)
 
     @staticmethod
     def _checked_item(text, checked=True):
@@ -151,10 +168,8 @@ class EllipticalPolarizationTab(QWidget):
         title = QLabel("椭圆偏振光分析")
         title.setStyleSheet("font-size:15pt;font-weight:bold;")
         description = QLabel(
-            "本模块读取“光谱数据分析 → 区间寻峰”导出的 Excel。"
-            "可使用峰高或半峰面积分析直接旋转偏振片，或固定偏振片、旋转半波片得到的角分布，"
-            "输出分析量极坐标图、椭圆偏振参数和理论椭圆；"
-            "还可通过 QWP ±45° 的对应分析量比较判断旋性。整个页面可脱离 LightField 和 Kinesis 独立运行。"
+            "导入“光谱数据分析 → 区间寻峰”结果，分析峰高或半峰面积随偏振角的变化并拟合椭圆偏振参数；"
+            "也可使用 QWP ±45° 数据判断旋性；本页无需连接 LightField 或 Kinesis。"
         )
         description.setWordWrap(True)
         outer.addWidget(title)
@@ -172,8 +187,7 @@ class EllipticalPolarizationTab(QWidget):
         outer.addWidget(convention)
 
         scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        configure_page_scroll_area(scroll)
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -185,6 +199,7 @@ class EllipticalPolarizationTab(QWidget):
         source_actions = QHBoxLayout()
         self.load_peak_button = QPushButton("读取峰值结果 Excel")
         self.clear_peak_button = QPushButton("清空已读取数据")
+        style_primary_action_button(self.load_peak_button)
         set_uniform_button_width(self.load_peak_button, self.clear_peak_button)
         self.load_peak_button.setToolTip(
             "可一次选择一个或多个由“区间寻峰”导出的 peak_search_results.xlsx。"
@@ -219,6 +234,7 @@ class EllipticalPolarizationTab(QWidget):
         self.select_all_button = QPushButton("全选")
         self.select_none_button = QPushButton("取消全选")
         self.apply_selection_button = QPushButton("确认所选数据并生成角度表")
+        style_primary_action_button(self.apply_selection_button)
         self.select_all_button.setToolTip("勾选当前已读取的全部 Excel、来源文件和峰区间。")
         self.select_none_button.setToolTip("取消全部峰数据选择。")
         self.apply_selection_button.setToolTip(
@@ -226,14 +242,15 @@ class EllipticalPolarizationTab(QWidget):
         )
         select_actions.addWidget(self.select_all_button)
         select_actions.addWidget(self.select_none_button)
-        select_actions.addStretch()
-        select_actions.addWidget(self.apply_selection_button)
+        select_actions.addStretch(1)
         select_layout.addLayout(select_actions)
+        add_output_action_row(select_layout, [self.apply_selection_button])
 
         self.peak_experiment_type_selector = ExperimentTypeQuickSelector()
         select_layout.addWidget(self.peak_experiment_type_selector)
 
         self.selection_tree = QTreeWidget()
+        configure_table_scrollbars(self.selection_tree)
         self.selection_tree.setHeaderLabels(["Excel / 来源文件 / 峰区间"])
         self.selection_tree.setMinimumHeight(260)
         self.selection_tree.setToolTip(
@@ -277,12 +294,13 @@ class EllipticalPolarizationTab(QWidget):
         angle_layout.addWidget(self.initial_mechanical_label)
 
         quick_group = QGroupBox("机械角度手动修正与快速填写")
-        quick_layout = QGridLayout(quick_group)
+        quick_layout = QVBoxLayout(quick_group)
+        quick_layout.setSpacing(6)
         self.quick_start_spin = NoWheelDoubleSpinBox()
         self.quick_step_spin = NoWheelDoubleSpinBox()
         for spin in (self.quick_start_spin, self.quick_step_spin):
             spin.setRange(-3600.0, 3600.0)
-            spin.setDecimals(3)
+            spin.setDecimals(1)
             spin.setSuffix("°")
             spin.setFixedWidth(125)
         self.quick_start_spin.setValue(0.0)
@@ -300,29 +318,34 @@ class EllipticalPolarizationTab(QWidget):
         self.reparse_angle_button.setToolTip(
             "放弃当前手动角度，重新从 Excel 元数据和文件名中的 xxdeg 解析机械角度。"
         )
-        quick_layout.addWidget(QLabel("起始点："), 0, 0)
-        quick_layout.addWidget(self.quick_start_spin, 0, 1)
-        quick_layout.addWidget(QLabel("步长："), 0, 2)
-        quick_layout.addWidget(self.quick_step_spin, 0, 3)
-        quick_layout.addWidget(self.quick_fill_button, 0, 4)
-        quick_layout.addWidget(self.reparse_angle_button, 0, 5)
-        quick_layout.setColumnStretch(6, 1)
+        quick_row = QHBoxLayout()
+        quick_row.addWidget(QLabel("起始点："))
+        quick_row.addWidget(self.quick_start_spin)
+        quick_row.addSpacing(12)
+        quick_row.addWidget(QLabel("步长："))
+        quick_row.addWidget(self.quick_step_spin)
+        quick_row.addSpacing(12)
+        quick_row.addWidget(self.quick_fill_button)
+        quick_row.addWidget(self.reparse_angle_button)
+        quick_row.addStretch(1)
+        quick_layout.addLayout(quick_row)
         angle_layout.addWidget(quick_group)
 
         self.angle_table = QTableWidget(0, 5)
         self.angle_table.setHorizontalHeaderLabels(
             ["Excel", "来源文件", "波片类型", "机械角度 / °", "等效检偏角 / °"]
         )
-        self.angle_table.setMinimumHeight(250)
+        configure_table_height_policy(self.angle_table, populated_min_height=250)
         self.angle_table.setToolTip(
             "“机械角度”可直接双击修改；“等效检偏角”由测量方式和上方参数自动计算。"
             "拟合使用等效检偏角，原机械角仍会保存在导出结果中。"
         )
-        self.angle_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.angle_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.angle_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.angle_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.angle_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        configure_scrollable_table(
+            self.angle_table,
+            {0: 100, 1: 320, 2: 130, 3: 150, 4: 160},
+            content_columns=(1,),
+            no_elide_columns=(1,),
+        )
         angle_layout.addWidget(self.angle_table)
         layout.addWidget(angle_group)
 
@@ -333,9 +356,7 @@ class EllipticalPolarizationTab(QWidget):
 
         fit_actions = QHBoxLayout()
         self.run_fit_button = QPushButton("执行椭圆偏振分析")
-        self.run_fit_button.setStyleSheet(
-            "QPushButton{background:#2e7d32;color:white;font-weight:bold;padding:8px 14px;}"
-        )
+        style_primary_action_button(self.run_fit_button)
         self.run_fit_button.setToolTip(
             "按峰区间分组拟合 I(α)。旋转偏振片时直接使用实际检偏角；"
             "HWP 模式先换算成等效检偏角。"
@@ -359,7 +380,6 @@ class EllipticalPolarizationTab(QWidget):
             "拟合得到的 Imin、长轴角和 R² 保持不变。"
         )
 
-        fit_actions.addWidget(self.run_fit_button)
         fit_actions.addWidget(self.normalize_intensity_check)
         fit_actions.addSpacing(18)
         self.imin_setting_label = QLabel("Imin 设置峰区间：")
@@ -368,6 +388,7 @@ class EllipticalPolarizationTab(QWidget):
         fit_actions.addWidget(self.imin_override_check)
         fit_actions.addStretch()
         fit_layout.addLayout(fit_actions)
+        add_output_action_row(fit_layout, [self.run_fit_button])
 
         preview_mode_row = QHBoxLayout()
         self.single_preview_radio = QRadioButton("单峰区间预览")
@@ -383,8 +404,6 @@ class EllipticalPolarizationTab(QWidget):
         preview_mode_row.addStretch()
         fit_layout.addLayout(preview_mode_row)
 
-        overlay_row = QHBoxLayout()
-        overlay_row.addWidget(QLabel("重合显示峰区间："))
         self.overlay_peak_list = QListWidget()
         self.overlay_peak_list.setMaximumHeight(110)
         self.overlay_peak_list.setMinimumWidth(520)
@@ -393,12 +412,12 @@ class EllipticalPolarizationTab(QWidget):
         )
         self.overlay_select_all_button = QPushButton("全选重合峰")
         self.overlay_select_none_button = QPushButton("清空重合峰")
+        add_output_action_row(
+            fit_layout, [self.overlay_select_all_button, self.overlay_select_none_button]
+        )
+        overlay_row = QHBoxLayout()
+        overlay_row.addWidget(QLabel("重合显示峰区间："))
         overlay_row.addWidget(self.overlay_peak_list, 1)
-        overlay_buttons = QVBoxLayout()
-        overlay_buttons.addWidget(self.overlay_select_all_button)
-        overlay_buttons.addWidget(self.overlay_select_none_button)
-        overlay_buttons.addStretch()
-        overlay_row.addLayout(overlay_buttons)
         fit_layout.addLayout(overlay_row)
 
         self.fit_result_table = QTableWidget(0, 11)
@@ -417,9 +436,12 @@ class EllipticalPolarizationTab(QWidget):
                 "说明",
             ]
         )
-        self.fit_result_table.setMinimumHeight(210)
-        self.fit_result_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.fit_result_table.horizontalHeader().setStretchLastSection(True)
+        configure_table_height_policy(self.fit_result_table, populated_min_height=210)
+        configure_scrollable_table(
+            self.fit_result_table,
+            {0: 150, 1: 100, 2: 110, 3: 110, 4: 110, 5: 180, 6: 150, 7: 100, 8: 150, 9: 100, 10: 360},
+            content_columns=(0, 10),
+        )
         self.fit_result_table.setToolTip(
             "当某个峰区间拟合 Imin<0 时，程序会提示。推荐在上方“强度角分布归一化”右侧"
             "选择对应峰区间并勾选“强制 Imin=实测最小值”；表格中的同名勾选项也与其同步。"
@@ -469,12 +491,11 @@ class EllipticalPolarizationTab(QWidget):
         self._style_group(qwp_group)
         qwp_layout = QVBoxLayout(qwp_group)
         self.qwp_note = QLabel(
-            "光路要求：待测椭圆偏振光 → QWP → 固定偏振片 → 探测器。"
-            "以下 +45° / -45° 均指从探测器一侧迎着入射光看，QWP 快轴相对固定偏振片透光轴的角度；"
-            "+45° 为逆时针，-45° 为顺时针。程序定义 "
+            "光路：待测椭圆偏振光 → QWP → 固定偏振片 → 探测器。"
+            "QWP 快轴相对固定偏振片透光轴设为 ±45°，角度方向按页面顶部约定。定义 "
             "<span style=\"font-family:'Times New Roman','Times',serif;\">"
             "C=[I(-45°)-I(+45°)]/[I(-45°)+I(+45°)]"
-            "</span>；按本项目约定 "
+            "</span>；"
             "<span style=\"font-family:'Times New Roman','Times',serif;\">C&gt;0</span> 判为 RCP / 右旋，"
             "<span style=\"font-family:'Times New Roman','Times',serif;\">C&lt;0</span> 判为 LCP / 左旋。"
         )
@@ -487,6 +508,7 @@ class EllipticalPolarizationTab(QWidget):
 
         qwp_actions = QHBoxLayout()
         self.load_qwp_button = QPushButton("读取 QWP 峰值 Excel")
+        style_primary_action_button(self.load_qwp_button)
         self.clear_qwp_button = QPushButton("清空 QWP 数据")
         self.qwp_select_all_button = QPushButton("全选")
         self.qwp_select_none_button = QPushButton("取消全选")
@@ -536,20 +558,19 @@ class EllipticalPolarizationTab(QWidget):
         self.qwp_table.setHorizontalHeaderLabels(
             ["使用", "QWP 位置", "Excel", "来源文件", "峰区间", "峰高"]
         )
-        self.qwp_table.setMinimumHeight(230)
+        configure_table_height_policy(self.qwp_table, populated_min_height=230)
         self.qwp_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.qwp_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.qwp_table.setToolTip(
             "先读取全部 QWP Excel，再在“QWP 位置”列把每条峰数据标记为 +45° 或 -45°。"
             "同一个 Excel 内的不同来源文件可以分别设置成不同方向。"
         )
-        self.qwp_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.qwp_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.qwp_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.qwp_table.setColumnWidth(2, 260)
-        self.qwp_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.qwp_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.qwp_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        configure_scrollable_table(
+            self.qwp_table,
+            {0: 75, 1: 115, 2: 150, 3: 340, 4: 150, 5: 100},
+            content_columns=(2, 3),
+            no_elide_columns=(3,),
+        )
         qwp_layout.addWidget(self.qwp_table)
 
         qwp_run_row = QHBoxLayout()
@@ -568,36 +589,40 @@ class EllipticalPolarizationTab(QWidget):
             "旋性指标 C 的绝对值阈值。数值越大，程序越保守，更多弱旋性结果会标记为不确定。"
         )
         self.run_handedness_button = QPushButton("执行旋性判断")
+        style_primary_action_button(self.run_handedness_button)
         self.run_handedness_button.setToolTip(
             "按相同峰区间匹配 +45° 与 -45° 数据；每一侧有多条数据时先求平均，再计算旋性指标。"
         )
         qwp_run_row.addWidget(self.handedness_threshold_check)
         qwp_run_row.addWidget(self.handedness_threshold_spin)
         qwp_run_row.addStretch()
-        qwp_run_row.addWidget(self.run_handedness_button)
         qwp_layout.addLayout(qwp_run_row)
+        add_output_action_row(qwp_layout, [self.run_handedness_button])
 
         self.handedness_table = QTableWidget(0, 7)
         self.handedness_table.setHorizontalHeaderLabels(
             ["峰区间", "+45° 数量", "-45° 数量", "I(+45°)", "I(-45°)", "C", "判断"]
         )
-        self.handedness_table.setMinimumHeight(180)
-        self.handedness_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.handedness_table.horizontalHeader().setStretchLastSection(True)
+        configure_table_height_policy(self.handedness_table, populated_min_height=180)
+        configure_scrollable_table(
+            self.handedness_table,
+            {0: 150, 1: 100, 2: 100, 3: 130, 4: 130, 5: 110, 6: 190},
+            content_columns=(0, 6),
+        )
         qwp_layout.addWidget(self.handedness_table)
         layout.addWidget(qwp_group)
 
         # F
-        export_group = QGroupBox("F. 导出分析结果")
+        export_group = QGroupBox("F. 输出设置")
         self._style_group(export_group)
-        export_layout = QGridLayout(export_group)
-        self.export_excel_check = QCheckBox("导出分析结果 Excel")
-        self.export_polar_check = QCheckBox("导出分析量极坐标图")
-        self.export_fit_curve_check = QCheckBox("导出拟合曲线图")
-        self.export_ellipse_check = QCheckBox("导出理论椭圆图")
-        self.export_overlay_check = QCheckBox("导出多峰重合图与绘图数据")
-        self.export_handedness_check = QCheckBox("导出旋性判断结果与比较图")
-        self.export_origin_check = QCheckBox("在原目录导出当前结果")
+        export_layout = create_export_settings_layout(export_group)
+        self.export_excel_check = QCheckBox("分析结果 Excel")
+        self.export_polar_check = QCheckBox("分析量极坐标图")
+        self.export_fit_curve_check = QCheckBox("拟合曲线图")
+        self.export_ellipse_check = QCheckBox("理论椭圆图")
+        self.export_overlay_check = QCheckBox("多峰重合图与绘图数据")
+        self.export_handedness_check = QCheckBox("旋性判断结果与比较图")
+        self.export_origin_check = QCheckBox("优先使用输入文件所在目录")
         for check in (
             self.export_excel_check,
             self.export_polar_check,
@@ -617,37 +642,37 @@ class EllipticalPolarizationTab(QWidget):
             "勾选后，输入 Excel 只有一个来源文件夹时在该文件夹中新建 polarization_analysis_时间 目录。"
             "若输入 Excel 来自多个文件夹，会提示并让你选择导出位置；未勾选时直接选择导出位置。"
         )
-        self.export_button = QPushButton("导出")
-        self.export_button.setStyleSheet(
-            "QPushButton{background:#2e7d32;color:white;font-weight:bold;padding:8px 18px;}"
-        )
+        self.export_button = QPushButton("导出结果")
+        style_export_button(self.export_button)
         self.export_button.setToolTip(
-            "按勾选内容导出结果。勾选“在原目录导出当前结果”时使用输入 Excel 所在文件夹；"
+            "按勾选内容导出结果。勾选“优先使用输入文件所在目录”时使用输入 Excel 所在文件夹；"
             "若输入 Excel 来自多个文件夹会提示并让你选择位置。未勾选时直接选择导出位置。"
         )
-        export_layout.addWidget(self.export_excel_check, 0, 0)
-        export_layout.addWidget(self.export_polar_check, 0, 1)
-        export_layout.addWidget(self.export_fit_curve_check, 0, 2)
-        export_layout.addWidget(self.export_ellipse_check, 0, 3)
-        export_layout.addWidget(self.export_overlay_check, 1, 0, 1, 2)
-        export_layout.addWidget(self.export_handedness_check, 1, 2, 1, 2)
-        overlay_note = QLabel("多峰重合图的峰区间请在 D 区域“重合显示峰区间”列表中具体勾选。")
-        overlay_note.setWordWrap(True)
-        overlay_note.setStyleSheet("color:#555555;")
-        export_layout.addWidget(overlay_note, 2, 0, 1, 3)
-        export_layout.addWidget(QLabel("导出图片尺寸 / 长宽比："), 3, 0)
         self.export_image_size = ImageExportSizeWidget(7.6, 5.2)
         self.export_image_size.setToolTip(
             "勾选默认尺寸时，各类图片使用各自的标准宽高；取消后，本次导出的图片统一使用自定义宽度和高度。"
         )
-        export_layout.addWidget(self.export_image_size, 3, 1, 1, 3)
-        export_layout.addWidget(self.export_origin_check, 4, 0, 1, 3)
-        export_layout.addWidget(self.export_button, 4, 3)
+        add_labeled_widget_row(export_layout, "导出图片尺寸 / 长宽比：", self.export_image_size)
+        add_export_option_rows(
+            export_layout,
+            [
+                self.export_excel_check, self.export_polar_check,
+                self.export_fit_curve_check, self.export_ellipse_check,
+            ],
+            additional_checkboxes=[
+                self.export_overlay_check, self.export_handedness_check,
+            ],
+            location_checkbox=self.export_origin_check,
+        )
+        overlay_note = QLabel("多峰重合图的峰区间请在 D 区域“重合显示峰区间”列表中具体勾选。")
+        overlay_note.setWordWrap(True)
+        overlay_note.setStyleSheet("color:#555555;")
+        export_layout.addWidget(overlay_note)
+        add_output_action_row(export_layout, [self.export_button])
         layout.addWidget(export_group)
 
         layout.addWidget(QLabel("日志："))
         self.log_panel = LogPanel()
-        self.log_panel.setMinimumHeight(160)
         layout.addWidget(self.log_panel)
         layout.addStretch()
 
@@ -659,10 +684,11 @@ class EllipticalPolarizationTab(QWidget):
 
     def _build_polarizer_settings(self):
         widget = QWidget()
-        layout = QGridLayout(widget)
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(6)
         self.polarizer_initial_axis_spin = NoWheelDoubleSpinBox()
         self.polarizer_initial_axis_spin.setRange(-3600.0, 3600.0)
-        self.polarizer_initial_axis_spin.setDecimals(3)
+        self.polarizer_initial_axis_spin.setDecimals(1)
         self.polarizer_initial_axis_spin.setSuffix("°")
         self.polarizer_initial_axis_spin.setFixedWidth(125)
         self.polarizer_initial_axis_remember_check = QCheckBox("记住此角度")
@@ -679,17 +705,19 @@ class EllipticalPolarizationTab(QWidget):
         self.polarizer_direction_combo.setToolTip(
             "说明机械台读数增大时偏振片实际向哪个方向旋转。"
         )
-        layout.addWidget(QLabel("初始偏振片透光轴与 s 轴夹角："), 0, 0)
-        layout.addWidget(self.polarizer_initial_axis_spin, 0, 1)
-        layout.addWidget(self.polarizer_initial_axis_remember_check, 0, 2)
-        layout.addWidget(QLabel("机械角度增加方向："), 1, 0)
-        layout.addWidget(self.polarizer_direction_combo, 1, 1, 1, 3)
-        layout.setColumnStretch(4, 1)
+        initial_row = QHBoxLayout()
+        initial_row.addWidget(QLabel("初始偏振片透光轴与 s 轴夹角："))
+        initial_row.addWidget(self.polarizer_initial_axis_spin)
+        initial_row.addWidget(self.polarizer_initial_axis_remember_check)
+        initial_row.addStretch(1)
+        layout.addLayout(initial_row)
+        add_labeled_widget_row(layout, "机械角度增加方向：", self.polarizer_direction_combo)
         return widget
 
     def _build_hwp_settings(self):
         widget = QWidget()
-        layout = QGridLayout(widget)
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(6)
         self.hwp_fixed_analyzer_spin = NoWheelDoubleSpinBox()
         self.hwp_initial_fast_relative_spin = NoWheelDoubleSpinBox()
         for spin in (
@@ -697,7 +725,7 @@ class EllipticalPolarizationTab(QWidget):
             self.hwp_initial_fast_relative_spin,
         ):
             spin.setRange(-3600.0, 3600.0)
-            spin.setDecimals(3)
+            spin.setDecimals(1)
             spin.setSuffix("°")
             spin.setFixedWidth(125)
         self.hwp_fixed_analyzer_remember_check = QCheckBox("记住此角度")
@@ -719,15 +747,20 @@ class EllipticalPolarizationTab(QWidget):
             "第一条 HWP 机械角直接从下方角度表读取，不需要再填写额外的机械参考角。"
         )
         self.hwp_direction_combo.setToolTip("HWP 机械台读数增大时快轴的实际旋转方向。")
-        layout.addWidget(QLabel("固定偏振片透光轴与 s 轴夹角："), 0, 0)
-        layout.addWidget(self.hwp_fixed_analyzer_spin, 0, 1)
-        layout.addWidget(self.hwp_fixed_analyzer_remember_check, 0, 2)
-        layout.addWidget(QLabel("初始 HWP 快轴与偏振片透光轴夹角："), 1, 0)
-        layout.addWidget(self.hwp_initial_fast_relative_spin, 1, 1)
-        layout.addWidget(self.hwp_initial_fast_relative_remember_check, 1, 2)
-        layout.addWidget(QLabel("HWP 机械角度增加方向："), 2, 0)
-        layout.addWidget(self.hwp_direction_combo, 2, 1, 1, 3)
-        layout.setColumnStretch(4, 1)
+        analyzer_row = QHBoxLayout()
+        analyzer_row.addWidget(QLabel("固定偏振片透光轴与 s 轴夹角："))
+        analyzer_row.addWidget(self.hwp_fixed_analyzer_spin)
+        analyzer_row.addWidget(self.hwp_fixed_analyzer_remember_check)
+        analyzer_row.addStretch(1)
+        layout.addLayout(analyzer_row)
+
+        hwp_row = QHBoxLayout()
+        hwp_row.addWidget(QLabel("初始 HWP 快轴与偏振片透光轴夹角："))
+        hwp_row.addWidget(self.hwp_initial_fast_relative_spin)
+        hwp_row.addWidget(self.hwp_initial_fast_relative_remember_check)
+        hwp_row.addStretch(1)
+        layout.addLayout(hwp_row)
+        add_labeled_widget_row(layout, "HWP 机械角度增加方向：", self.hwp_direction_combo)
         return widget
 
     def _connect_signals(self):
@@ -869,12 +902,12 @@ class EllipticalPolarizationTab(QWidget):
             ["峰区间", "+45° 数量", "-45° 数量", f"{symbol}(+45°)", f"{symbol}(-45°)", "C", "判断"]
         )
         self.qwp_note.setText(
-            "光路要求：待测椭圆偏振光 → QWP → 固定偏振片 → 探测器。"
-            "以下 +45° / -45° 均指从探测器一侧迎着入射光看，QWP 快轴相对固定偏振片透光轴的角度；"
-            f"+45° 为逆时针，-45° 为顺时针。当前使用{metric_name}，定义 "
+            "光路：待测椭圆偏振光 → QWP → 固定偏振片 → 探测器。"
+            "QWP 快轴相对固定偏振片透光轴设为 ±45°，角度方向按页面顶部约定。"
+            f"当前使用{metric_name}，定义 "
             "<span style=\"font-family:'Times New Roman','Times',serif;\">"
             f"C=[{symbol}(-45°)-{symbol}(+45°)]/[{symbol}(-45°)+{symbol}(+45°)]"
-            "</span>；按本项目约定 "
+            "</span>；"
             "<span style=\"font-family:'Times New Roman','Times',serif;\">C&gt;0</span> 判为 RCP / 右旋，"
             "<span style=\"font-family:'Times New Roman','Times',serif;\">C&lt;0</span> 判为 LCP / 左旋。"
         )
@@ -895,7 +928,7 @@ class EllipticalPolarizationTab(QWidget):
         self.log_panel.append(f"分析量已切换为：{analysis_metric_label(self._analysis_metric())}。")
 
     def _load_peak_excels(self):
-        paths, _ = QFileDialog.getOpenFileNames(
+        paths, _ = get_open_file_names(
             self,
             "读取区间寻峰结果 Excel",
             "",
@@ -1783,7 +1816,7 @@ class EllipticalPolarizationTab(QWidget):
         )
 
     def _load_qwp_data(self):
-        paths, _ = QFileDialog.getOpenFileNames(
+        paths, _ = get_open_file_names(
             self,
             "读取 QWP 区间寻峰结果 Excel",
             "",
@@ -2044,7 +2077,7 @@ class EllipticalPolarizationTab(QWidget):
         return parents[0] if parents else Path.cwd()
 
     def _choose_manual_output_parent(self):
-        folder = QFileDialog.getExistingDirectory(
+        folder = get_existing_directory(
             self,
             "选择椭圆偏振分析输出目录",
             str(self._default_output_parent()),

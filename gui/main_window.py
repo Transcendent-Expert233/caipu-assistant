@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.tab_home_connection import HomeConnectionTab
+from gui.tab_program_info import ProgramInfoTab
 from gui.tab_numbered_acquisition import NumberedAcquisitionTab
 from gui.tab_waveplate_acquisition import WaveplateAcquisitionTab
 from gui.tab_spectrum_analysis import SpectrumAnalysisTab
@@ -51,6 +52,31 @@ class MainWindow(QMainWindow):
         self.resize(1200, 800)
 
         self.tabs = QTabWidget()
+
+        # 大标签页与子标签页使用相近但有层级差异的字号和尺寸。
+        # 分别设置各自的 QTabBar，避免顶层样式意外覆盖嵌套子标签。
+        self.tabs.tabBar().setStyleSheet(
+            """
+            QTabBar::tab {
+                font-size: 11.5pt;
+                font-weight: 700;
+                color: #34495e;
+                background: #e5ebf1;
+                border: 1px solid #cbd5df;
+                border-bottom: 2px solid #cbd5df;
+                padding: 9px 20px;
+                min-height: 24px;
+                margin-right: 4px;
+            }
+            QTabBar::tab:hover { background: #dce8f2; color: #1f4e73; }
+            QTabBar::tab:selected {
+                color: #174a73;
+                background: #ffffff;
+                border: 1px solid #b7cbdc;
+                border-bottom: 3px solid #2878b9;
+            }
+            """
+        )
 
         # 创建控制器之后，才能把它们传给首页
         self.home_tab = HomeConnectionTab(
@@ -134,14 +160,58 @@ class MainWindow(QMainWindow):
             config_manager=self.config_manager,
         )
 
-        self.tabs.addTab(self.home_tab, "程序信息与连接设置")
-        self.tabs.addTab(self.manual_acquire_tab, "普通采谱（编号采谱）")
-        self.tabs.addTab(self.waveplate_scan_tab, "电动波片架联动采谱")
-        self.tabs.addTab(self.spe_processing_tab, "光谱数据分析")
-        self.tabs.addTab(self.ellipse_analysis_tab, "椭圆偏振光分析")
-        self.tabs.addTab(self.normalization_fit_tab, "非线性极化率计算与峰拟合")
+        # 顶层分为程序说明、采谱功能和数据分析三个大标签页。
+        self.program_info_tab = ProgramInfoTab()
+        self.program_info_tab.safe_exit_requested.connect(
+            self.home_tab.safe_exit
+        )
+
+        self.acquisition_tabs = QTabWidget()
+        self.acquisition_tabs.addTab(self.home_tab, "硬件连接设置")
+        self.acquisition_tabs.addTab(self.manual_acquire_tab, "普通采谱")
+        self.acquisition_tabs.addTab(
+            self.waveplate_scan_tab,
+            "PRM1Z8 电动波片架联动采谱",
+        )
+
+        self.analysis_tabs = QTabWidget()
+        self.analysis_tabs.addTab(self.spe_processing_tab, "光谱数据分析")
+        self.analysis_tabs.addTab(self.ellipse_analysis_tab, "椭圆偏振分析")
+        self.analysis_tabs.addTab(
+            self.normalization_fit_tab,
+            "非线性极化率计算与峰拟合",
+        )
+
+        subtab_style = """
+            QTabBar::tab {
+                font-size: 10.25pt;
+                font-weight: 600;
+                color: #405466;
+                background: #edf1f5;
+                border: 1px solid #d2dae2;
+                border-bottom: 2px solid #d2dae2;
+                padding: 6px 13px;
+                min-height: 20px;
+                margin-right: 3px;
+            }
+            QTabBar::tab:hover { background: #e1eaf2; color: #1f4e73; }
+            QTabBar::tab:selected {
+                color: #244d6b;
+                background: #ffffff;
+                border: 1px solid #c3d1de;
+                border-bottom: 2px solid #6d9fc4;
+            }
+        """
+        self.acquisition_tabs.tabBar().setStyleSheet(subtab_style)
+        self.analysis_tabs.tabBar().setStyleSheet(subtab_style)
+
+        self.tabs.addTab(self.program_info_tab, "程序说明")
+        self.tabs.addTab(self.acquisition_tabs, "采谱功能")
+        self.tabs.addTab(self.analysis_tabs, "数据分析")
 
         self.setCentralWidget(self.tabs)
+        # 保留状态栏供后续短时状态信息使用，不再显示固定滚动提示。
+        self.statusBar().clearMessage()
         if getattr(self.config_manager, "last_warning", ""):
             self.home_tab.log_panel.append("配置文件警告：" + self.config_manager.last_warning)
 

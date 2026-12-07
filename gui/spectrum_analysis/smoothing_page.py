@@ -10,15 +10,26 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-from gui.widgets.matplotlib_toolbar import SvgPreferredNavigationToolbar as NavigationToolbar
-from matplotlib.figure import Figure
-from matplotlib.colors import to_hex
+from gui.widgets.button_styles import (
+    style_primary_action_button,
+    style_workflow_continue_button,
+    style_workflow_export_button,
+)
+
+from gui.widgets.scroll_layout import configure_page_scroll_area
+
+from gui.widgets.ui_layouts import (
+    add_export_option_rows,
+    add_labeled_widget_row,
+    add_output_action_row,
+    add_workflow_action_row,
+    apply_group_box_style,
+    create_export_settings_layout,
+)
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
-    QFileDialog,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -27,17 +38,19 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
+
+from gui.widgets.file_dialogs import get_open_file_names, get_existing_directory
 
 from gui.spectrum_analysis.analysis_worker import start_analysis_task
 from gui.spectrum_analysis.common_widgets import (
     ExperimentTypeQuickSelector,
     ImageExportSizeWidget,
     PlotRangeWidget,
+    SpectrumPreviewWidget,
     RecordListWidget,
     choose_original_export_parent,
     confirm_clear_loaded_data,
@@ -50,7 +63,6 @@ from gui.spectrum_analysis.common_widgets import (
     records_stage,
     workflow_source_text,
     set_skip_button_state,
-    style_export_button,
     session_revision,
     session_stage_is_ready,
     accept_analysis_result_for_revision,
@@ -81,30 +93,6 @@ _METHOD_LABELS = {
 }
 
 
-class SmoothingPreviewToolbar(NavigationToolbar):
-    """预览工具栏：Home 恢复当前光谱的完整视图。"""
-
-    def __init__(self, canvas, parent, reset_callback):
-        self._reset_callback = reset_callback
-        super().__init__(canvas, parent)
-        note = (
-            "预览图工具栏中的曲线颜色会应用到导出图片；"
-            "线宽、线型、数据点、坐标范围、字体、网格和标题使用本页的标准导出设置。"
-        )
-        self.setToolTip(note)
-        for action in self.actions():
-            description = f"{action.text()} {action.toolTip()}".lower()
-            if "customize" in description or ("axis" in description and "curve" in description):
-                action.setToolTip(note + " 当前页导出使用“平滑预览”曲线的颜色。")
-                action.setStatusTip(action.toolTip())
-
-    def home(self, *args):
-        if callable(self._reset_callback):
-            self._reset_callback()
-            return
-        super().home(*args)
-
-
 def _load_smoothing_excels(paths, progress=None):
     loaded = []
     errors = []
@@ -122,28 +110,35 @@ def _load_smoothing_excels(paths, progress=None):
     return loaded, errors
 
 
-def _smooth_records_task(records, method, parameters, progress=None):
+def _smooth_records_task(records, method, parameters, optical_density=0.0, progress=None):
     output = []
+    optical_density = float(optical_density)
+    if not np.isfinite(optical_density) or optical_density < 0:
+        raise ValueError("收集光路 OD 必须是大于或等于 0 的有限数值")
+    scale_factor = 10.0 ** optical_density
     total = len(records)
     for index, record in enumerate(records, start=1):
         if progress:
-            progress(index - 1, total, f"正在平滑：{record.display_name}")
+            progress(index - 1, total, f"正在缩放并平滑：{record.display_name}")
         values = record.spectrum_for_stage()
-        smoothed, used = smooth_spectrum(values, method, **parameters)
+        scaled_values = np.asarray(values, dtype=float) * scale_factor
+        smoothed, used = smooth_spectrum(scaled_values, method, **parameters)
         metadata = {
             "smoothing_method": used.get("method", method),
             "smoothing_parameters": dict(used),
+            "collection_path_od": optical_density,
+            "collection_path_scale_factor": scale_factor,
         }
         output.append(record.copy_with_spectrum(smoothed, "smoothed", metadata))
     if progress:
-        progress(total, total, "光谱平滑完成")
+        progress(total, total, "光谱缩放与平滑完成")
     return output
 
 
 def _export_smoothing_task(
-    records, output, limits, high_left, settings,
+    records, output, limits, y_limits, high_left, settings,
     export_processed_excel=True, export_plots=True, figure_size=None,
-    x_axis_mode="ir_wavenumber_cm", line_color=None, progress=None,
+    x_axis_mode="ir_wavenumber_cm", progress=None,
 ):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -173,10 +168,11 @@ def _export_smoothing_task(
             records, output / "images",
             x_lower=None if limits is None else limits[0],
             x_upper=None if limits is None else limits[1],
+            y_lower=None if y_limits is None else y_limits[0],
+            y_upper=None if y_limits is None else y_limits[1],
             x_high_on_left=high_left,
             figure_size=figure_size,
             x_axis_mode=x_axis_mode,
-            line_color=line_color,
         )
         current += 1
 
@@ -208,38 +204,24 @@ class SmoothingPage(QWidget):
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(120)
-        self._preview_record_key = None
-        self._preview_full_limits = None
-        # 保存用户在预览图工具栏中调整的曲线颜色；其他预览样式不参与正式导出。
-        self._preview_color_overrides = {}
-        self._preview_default_colors = {
-            "平滑前（点线）": to_hex("C0"),
-            "平滑预览": to_hex("C1"),
-        }
         self._loaded_session_revision = None
         self._source_mode = None
         self._result_valid = False
         self._suspend_dirty = False
         self._build_ui()
         self._connect_signals()
-        self._update_preview_axis_controls()
-        # 预览横坐标类型/方向与输出自动同步；完整范围勾选状态独立保持默认值。
-        self._sync_output_axis_from_preview()
 
     @staticmethod
     def _style_group(group):
-        group.setStyleSheet(
-            "QGroupBox{font-size:12pt;font-weight:bold;}"
-            "QGroupBox *{font-size:9.75pt;font-weight:normal;}"
-        )
+        apply_group_box_style(group)
 
     def _build_ui(self):
         configure_matplotlib_chinese()
         outer = QVBoxLayout(self)
-        title = QLabel("3. 光谱平滑（可选）")
+        title = QLabel("3. 光谱平滑与缩放（可选）")
         title.setStyleSheet("font-size:14.25pt;font-weight:bold;")
         note = QLabel(
-            "可选。支持移动平均、Savitzky–Golay 和 FFT 低通；实时预览不改变流程数据，点击“执行光谱平滑”后结果才正式生效。"
+            "可选。支持光谱缩放、移动平均、Savitzky–Golay 和 FFT 低通；实时预览不改变流程数据，点击“执行光谱平滑与缩放”后结果才正式生效。"
         )
         note.setWordWrap(True)
         outer.addWidget(title)
@@ -247,15 +229,15 @@ class SmoothingPage(QWidget):
 
         scroll = QScrollArea()
         self._scroll_area = scroll
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        configure_page_scroll_area(scroll)
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         source_group = QGroupBox("A. 选择数据来源")
         self._style_group(source_group)
-        source_layout = QGridLayout(source_group)
+        source_layout = QVBoxLayout(source_group)
+        source_layout.setSpacing(6)
         self.refresh_button = QPushButton("载入当前流程结果")
         self.import_button = QPushButton("读取处理结果 Excel")
         self.clear_button = QPushButton("清空本页数据")
@@ -264,31 +246,33 @@ class SmoothingPage(QWidget):
         self.import_button.setToolTip("读取前面任一分析阶段导出的结果 Excel。读取在后台执行。")
         self.clear_button.setToolTip("清空本页已载入数据和本页生成的结果，不影响上一步数据。")
         self.source_label = QLabel("尚未载入数据")
-        source_layout.addWidget(self.refresh_button, 0, 0)
-        source_layout.addWidget(self.import_button, 0, 1)
-        source_layout.addWidget(self.clear_button, 0, 2)
-        source_layout.addWidget(self.source_label, 0, 3)
+        source_action_row = QHBoxLayout()
+        source_action_row.addWidget(self.refresh_button)
+        source_action_row.addWidget(self.import_button)
+        source_action_row.addWidget(self.clear_button)
+        source_action_row.addWidget(self.source_label, 1)
+        source_layout.addLayout(source_action_row)
 
         self.sample_list = RecordListWidget()
+        self.sample_list.setMinimumHeight(150)
         self.sample_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.sample_list.setToolTip("勾选需要真正执行光谱平滑的光谱。默认全部勾选；可逐项取消。")
+        self.sample_list.setToolTip("勾选需要真正执行光谱平滑与缩放的光谱。默认全部勾选；可逐项取消。")
         sample_title_row = QHBoxLayout()
         sample_title_row.addWidget(QLabel("待平滑光谱："))
-        sample_title_row.addStretch()
         self.select_all_button = QPushButton("全选")
         self.select_none_button = QPushButton("取消全选")
         self.select_all_button.setToolTip("勾选全部待平滑光谱。")
         self.select_none_button.setToolTip("取消勾选全部待平滑光谱。")
         sample_title_row.addWidget(self.select_all_button)
         sample_title_row.addWidget(self.select_none_button)
-        source_layout.addLayout(sample_title_row, 1, 0, 1, 4)
+        sample_title_row.addStretch(1)
+        source_layout.addLayout(sample_title_row)
         self.experiment_type_selector = ExperimentTypeQuickSelector()
-        source_layout.addWidget(self.experiment_type_selector, 2, 0, 1, 4)
-        source_layout.addWidget(self.sample_list, 3, 0, 1, 4)
-        source_layout.setRowMinimumHeight(3, 150)
+        source_layout.addWidget(self.experiment_type_selector)
+        source_layout.addWidget(self.sample_list)
         layout.addWidget(source_group)
 
-        setting_group = QGroupBox("B. 平滑方法、参数与实时预览")
+        setting_group = QGroupBox("B. 光谱缩放、平滑方法、参数与实时预览")
         self._style_group(setting_group)
         setting_layout = QVBoxLayout(setting_group)
 
@@ -307,26 +291,6 @@ class SmoothingPage(QWidget):
         self.preview_combo = NoWheelComboBox()
         self.preview_combo.setToolTip("选择一张光谱查看原始/当前输入谱与平滑结果的实时叠加预览。")
         method_row.addWidget(self.preview_combo, 1)
-        method_row.addSpacing(12)
-        method_row.addWidget(QLabel("预览横坐标："))
-        self.preview_axis_combo = NoWheelComboBox()
-        self.preview_axis_combo.addItem("红外波数 / cm⁻¹", "ir_wavenumber_cm")
-        self.preview_axis_combo.addItem("SFG 波长 / nm", "wavelength_nm")
-        self.preview_axis_combo.setToolTip("选择实时预览使用红外波数或 SFG 波长作为横坐标；默认红外波数。")
-        method_row.addWidget(self.preview_axis_combo)
-        self.preview_high_left_check = QCheckBox("高波数在左侧")
-        self.preview_high_left_check.setChecked(False)
-        self.preview_high_left_check.setToolTip(
-            "仅在红外波数横坐标下生效。预览中的横坐标类型和方向会自动同步到正式导出区域，"
-            "但不会改变‘使用文件完整横坐标范围’的勾选状态。"
-        )
-        method_row.addWidget(self.preview_high_left_check)
-        self.load_settings_button = QPushButton("加载平滑设置")
-        self.save_settings_button = QPushButton("导出平滑设置")
-        self.load_settings_button.setToolTip("读取已保存的平滑方法和参数 JSON，并立即更新实时预览。")
-        self.save_settings_button.setToolTip("仅导出当前平滑方法和参数为 JSON，不执行光谱处理。")
-        method_row.addWidget(self.load_settings_button)
-        method_row.addWidget(self.save_settings_button)
         setting_layout.addLayout(method_row)
 
         self.parameter_stack = QStackedWidget()
@@ -334,6 +298,29 @@ class SmoothingPage(QWidget):
         self.parameter_stack.addWidget(self._build_savgol_parameters())
         self.parameter_stack.addWidget(self._build_fft_parameters())
         setting_layout.addWidget(self.parameter_stack)
+
+        scaling_row = QHBoxLayout()
+        scaling_row.addWidget(QLabel("光谱缩放："))
+        scaling_row.addWidget(QLabel("收集光路 OD："))
+        self.collection_od_spin = NoWheelDoubleSpinBox()
+        self.collection_od_spin.setRange(0.0, 10.0)
+        self.collection_od_spin.setDecimals(3)
+        self.collection_od_spin.setSingleStep(0.1)
+        self.collection_od_spin.setValue(0.0)
+        self.collection_od_spin.setSuffix(" OD")
+        self.collection_od_spin.setToolTip(
+            "输入收集光路中使用的光密度 OD。程序按真实强度 = 测量强度 × 10^OD "
+            "恢复 counts；OD=0 时不缩放。该缩放会应用于当前输入光谱，并传递到后续流程与导出结果。"
+        )
+        scaling_row.addWidget(self.collection_od_spin)
+        scaling_row.addWidget(QLabel("恢复因子："))
+        self.collection_scale_factor_label = QLabel("1")
+        self.collection_scale_factor_label.setMinimumWidth(100)
+        self.collection_scale_factor_label.setText(f"{10.0 ** self.collection_od_spin.value():.6g}")
+        scaling_row.addWidget(self.collection_scale_factor_label)
+        scaling_row.addWidget(QLabel("真实 counts = 测量 counts × 10^OD"))
+        scaling_row.addStretch()
+        setting_layout.addLayout(scaling_row)
 
         display_row = QHBoxLayout()
         display_row.addWidget(QLabel("预览线宽："))
@@ -355,18 +342,6 @@ class SmoothingPage(QWidget):
         self.preview_markersize_spin.setValue(3.0)
         self.preview_markersize_spin.setToolTip("仅改变实时预览中平滑前数据点的大小，不影响数据和导出结果。")
         display_row.addWidget(self.preview_markersize_spin)
-        display_row.addSpacing(12)
-        display_row.addWidget(QLabel("实时绘图宽高比："))
-        self.preview_aspect_spin = NoWheelDoubleSpinBox()
-        self.preview_aspect_spin.setRange(0.7, 4.0)
-        self.preview_aspect_spin.setDecimals(3)
-        self.preview_aspect_spin.setSingleStep(0.1)
-        self.preview_aspect_spin.setValue(10.0 / 4.4)
-        self.preview_aspect_spin.setToolTip(
-            "调整实时预览画布的宽/高比例。较小的比例会让图更高、峰形视觉上更窄；"
-            "较大的比例会让图更扁更宽。只影响实时预览，不改变数据和导出图片。"
-        )
-        display_row.addWidget(self.preview_aspect_spin)
         display_row.addStretch()
         setting_layout.addLayout(display_row)
 
@@ -378,57 +353,24 @@ class SmoothingPage(QWidget):
         preview_note.setStyleSheet("color:#555555;")
         setting_layout.addWidget(preview_note)
 
-        self.preview_status = QLabel("载入数据后可实时预览。")
-        self.preview_status.setWordWrap(True)
-        self.preview_status.setStyleSheet(
-            "QLabel{background:#eef6ff;border:1px solid #90caf9;padding:6px;}"
-        )
-        setting_layout.addWidget(self.preview_status)
+        self.preview_widget = SpectrumPreviewWidget()
+        self.preview_widget.set_scroll_area(self._scroll_area)
+        setting_layout.addWidget(self.preview_widget)
 
-        self.preview_figure = Figure(figsize=(10, 4.4), dpi=100)
-        self.preview_canvas = FigureCanvas(self.preview_figure)
-        # 预览 Canvas 使用受控的固定像素尺寸，Figure 渲染缓冲区同步跟随
-        # Canvas 的实际宽高。宽屏窗口保持紧凑预览，滚动重绘时沿用同一缓冲尺寸。
-        self.preview_canvas.setSizePolicy(
-            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
-        )
-        self.preview_canvas.setAutoFillBackground(True)
-        self.preview_toolbar = SmoothingPreviewToolbar(
-            self.preview_canvas, self, self._reset_preview_view
-        )
-        self.preview_toolbar.setToolTip(
-            "可使用放大、平移和复位工具局部观察平滑前后的细节。"
-            "工具栏中的曲线颜色调整会应用到导出谱图，其余绘图样式采用本页的标准导出设置。"
-        )
-        self.preview_canvas.setMinimumHeight(280)
-        self._update_preview_aspect()
-        setting_layout.addWidget(self.preview_toolbar)
-        setting_layout.addWidget(
-            self.preview_canvas, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
-        )
-
-        process_row = QHBoxLayout()
-        process_row.addStretch()
-        self.process_button = QPushButton("执行光谱平滑")
-        self.process_button.setToolTip("使用当前方法和参数，对 A 区域中勾选的全部光谱执行平滑。")
-        self.process_button.setStyleSheet(
-            "QPushButton{background:#2e7d32;color:white;font-weight:bold;padding:8px 14px;}"
-        )
-        process_row.addWidget(self.process_button)
-        setting_layout.addLayout(process_row)
+        self.process_button = QPushButton("执行光谱平滑与缩放")
+        self.process_button.setToolTip("先按收集光路 OD 恢复真实 counts，再使用当前方法和参数平滑 A 区域中勾选的光谱。")
+        style_primary_action_button(self.process_button)
+        add_output_action_row(setting_layout, [self.process_button])
         layout.addWidget(setting_group)
 
         output_group = QGroupBox("C. 输出与后续步骤")
         self._style_group(output_group)
-        output_layout = QGridLayout(output_group)
-        output_layout.addWidget(QLabel("导出图横坐标设置："), 0, 0)
-        self.plot_range = PlotRangeWidget()
-        output_layout.addWidget(self.plot_range, 0, 1, 1, 4)
-        output_layout.addWidget(QLabel("导出图片尺寸 / 长宽比："), 1, 0)
+        output_layout = create_export_settings_layout(output_group)
+        self.plot_range = PlotRangeWidget(include_y_range=True)
+        add_labeled_widget_row(output_layout, "导出图坐标范围：", self.plot_range)
         self.export_image_size = ImageExportSizeWidget(8.2, 5.2)
-        output_layout.addWidget(self.export_image_size, 1, 1, 1, 4)
-        output_layout.addWidget(QLabel("导出内容："), 2, 0)
-        self.export_processed_check = QCheckBox("处理结果Excel")
+        add_labeled_widget_row(output_layout, "导出图片尺寸 / 长宽比：", self.export_image_size)
+        self.export_processed_check = QCheckBox("处理结果 Excel")
         self.export_processed_check.setChecked(True)
         self.export_processed_check.setToolTip(
             "导出 processing_results.xlsx，保存本阶段处理结果，并以平滑后的 Final Intensity 作为后续主谱。"
@@ -436,96 +378,44 @@ class SmoothingPage(QWidget):
         self.export_plot_check = QCheckBox("处理后谱图")
         self.export_plot_check.setChecked(True)
         self.export_plot_check.setToolTip("在 images 子文件夹导出本阶段平滑后的谱图。")
-        self.auto_export_check = QCheckBox("在原目录导出当前结果")
+        self.auto_export_check = QCheckBox("优先使用输入文件所在目录")
         self.auto_export_check.setChecked(True)
         self.auto_export_check.setToolTip(
-            "勾选后点击“导出”优先使用输入 Excel 原目录；若来源不唯一会提示选择。未勾选时始终手动选择位置。"
+            "勾选后点击“导出本步骤结果”优先使用输入 Excel 原目录；若来源不唯一会提示选择。未勾选时始终手动选择位置。"
         )
-        output_layout.addWidget(self.export_processed_check, 2, 1)
-        output_layout.addWidget(self.export_plot_check, 2, 2)
-        output_layout.addWidget(self.auto_export_check, 2, 3, 1, 2)
-        self.export_button = QPushButton("导出")
+        add_export_option_rows(
+            output_layout,
+            [self.export_processed_check, self.export_plot_check],
+            location_checkbox=self.auto_export_check,
+        )
+        self.export_button = QPushButton("导出本步骤结果")
         self.export_button.setEnabled(False)
-        style_export_button(self.export_button)
-        self.export_button.setToolTip("按上方勾选内容导出已执行的光谱平滑结果。")
+        style_workflow_export_button(self.export_button)
+        self.export_button.setToolTip("按上方勾选内容导出已完成光谱缩放与平滑的结果。")
         self.skip_button = QPushButton()
-        set_skip_button_state(self.skip_button, "光谱平滑", processed=False, next_name="参考样品归一化")
+        set_skip_button_state(self.skip_button, "光谱平滑与缩放", processed=False, next_name="参考样品归一化")
         self.next_button = QPushButton("继续参考样品归一化")
         self.next_button.setEnabled(False)
-        self.next_button.setToolTip("把已完成平滑的结果传递到下一阶段。")
-        self.result_state_label = QLabel("当前结果：尚未执行光谱平滑")
+        style_workflow_continue_button(self.next_button)
+        self.next_button.setToolTip("把已完成光谱缩放与平滑的结果传递到下一阶段。")
+        self.result_state_label = QLabel("当前结果：尚未执行光谱平滑与缩放")
         self.result_state_label.setStyleSheet("color:#555555;")
-        output_layout.addWidget(self.result_state_label, 3, 0, 1, 5)
-        action = QHBoxLayout()
-        action.addStretch()
-        action.addWidget(self.export_button)
-        action.addWidget(self.skip_button)
-        action.addWidget(self.next_button)
-        output_layout.addLayout(action, 4, 0, 1, 5)
+        output_layout.addWidget(self.result_state_label)
+        add_workflow_action_row(
+            output_layout,
+            [self.export_button, self.skip_button, self.next_button],
+        )
         layout.addWidget(output_group)
 
         layout.addWidget(QLabel("日志："))
         self.log_panel = LogPanel()
-        self.log_panel.setMinimumHeight(160)
         layout.addWidget(self.log_panel)
 
         scroll.setWidget(content)
-        # 滚动只请求现有 Canvas 重绘；光谱计算与滚动事件保持解耦。
-        scroll.verticalScrollBar().valueChanged.connect(self._repaint_preview_after_scroll)
         outer.addWidget(scroll, 1)
         self.progress = QProgressBar()
         self.progress.hide()
         outer.addWidget(self.progress)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        QTimer.singleShot(0, self._update_preview_aspect)
-
-    def _update_preview_aspect(self, *_args):
-        """按用户指定的宽高比调整实时预览画布。
-
-        最大预览宽度为 1000 px；窄窗口按可用宽度等比例缩小。Figure 渲染
-        缓冲区始终同步 Canvas 的真实像素宽高，数据坐标范围保持独立。
-        """
-        if not hasattr(self, "preview_canvas") or not hasattr(self, "preview_aspect_spin"):
-            return
-        ratio = max(0.7, float(self.preview_aspect_spin.value()))
-        viewport_width = 0
-        if hasattr(self, "_scroll_area") and self._scroll_area is not None:
-            try:
-                viewport_width = int(self._scroll_area.viewport().width())
-            except Exception:
-                viewport_width = 0
-
-        available_width = max(560, viewport_width - 70 if viewport_width > 0 else int(self.width()) - 90)
-        # 宽屏时保持原先约 1000 px 的预览宽度；只有窗口本身更窄时才缩小。
-        canvas_width = max(560, min(1000, available_width))
-        height = int(round(canvas_width / ratio))
-        height = max(280, min(900, height))
-
-        self.preview_canvas.setFixedSize(canvas_width, height)
-        self.preview_canvas.updateGeometry()
-        # 等布局真正应用 Canvas 尺寸后，再同步 Figure 的像素缓冲区。
-        QTimer.singleShot(0, self._sync_preview_figure_to_canvas)
-
-    def _sync_preview_figure_to_canvas(self):
-        """让 Matplotlib Figure 缓冲区与 Qt Canvas 当前像素尺寸严格一致。"""
-        if not hasattr(self, "preview_canvas"):
-            return
-        width = max(1, int(self.preview_canvas.width()))
-        height = max(1, int(self.preview_canvas.height()))
-        dpi = float(self.preview_figure.get_dpi() or 100.0)
-        target = (width / dpi, height / dpi)
-        current = tuple(float(v) for v in self.preview_figure.get_size_inches())
-        if abs(current[0] - target[0]) > 1e-6 or abs(current[1] - target[1]) > 1e-6:
-            self.preview_figure.set_size_inches(*target, forward=False)
-        self.preview_canvas.draw_idle()
-        self.preview_canvas.update()
-
-    def _repaint_preview_after_scroll(self, *_args):
-        """滚动时请求重绘现有 Canvas 缓冲区。"""
-        if hasattr(self, "preview_canvas"):
-            self.preview_canvas.update()
 
     def _build_moving_parameters(self):
         widget = QWidget()
@@ -626,46 +516,20 @@ class SmoothingPage(QWidget):
         self.fft_cutoff_spin.valueChanged.connect(self._mark_result_dirty)
         self.fft_transition_spin.valueChanged.connect(self._mark_result_dirty)
         self.preview_combo.currentIndexChanged.connect(self._schedule_preview)
-        self.preview_axis_combo.currentIndexChanged.connect(self._on_preview_axis_changed)
-        self.preview_high_left_check.toggled.connect(self._on_preview_high_left_changed)
         self.moving_window_spin.valueChanged.connect(self._schedule_preview)
         self.sg_window_spin.valueChanged.connect(self._schedule_preview)
         self.sg_poly_spin.valueChanged.connect(self._schedule_preview)
         self.fft_cutoff_spin.valueChanged.connect(self._schedule_preview)
         self.fft_transition_spin.valueChanged.connect(self._schedule_preview)
+        self.collection_od_spin.valueChanged.connect(self._on_collection_od_changed)
         self.preview_linewidth_spin.valueChanged.connect(self._schedule_preview)
         self.preview_markersize_spin.valueChanged.connect(self._schedule_preview)
-        self.preview_aspect_spin.valueChanged.connect(self._update_preview_aspect)
         self._preview_timer.timeout.connect(self._update_preview)
-        self.load_settings_button.clicked.connect(self._load_settings)
-        self.save_settings_button.clicked.connect(self._save_settings)
+        self.preview_widget.bind_plot_range(self.plot_range, self._schedule_preview)
         self.process_button.clicked.connect(self._process)
         self.export_button.clicked.connect(self._export)
         self.skip_button.clicked.connect(self._skip)
         self.next_button.clicked.connect(lambda _checked=False: self.request_next_page.emit())
-
-    def _sync_output_axis_from_preview(self):
-        """只同步横坐标类型和方向，不改变“完整范围”勾选状态或 X 范围数值。"""
-        axis_mode = str(self.preview_axis_combo.currentData() or "ir_wavenumber_cm")
-        self.plot_range.set_axis_display(
-            axis_mode,
-            axis_mode == "ir_wavenumber_cm" and self.preview_high_left_check.isChecked(),
-        )
-
-    def _update_preview_axis_controls(self):
-        is_ir = str(self.preview_axis_combo.currentData() or "ir_wavenumber_cm") == "ir_wavenumber_cm"
-        self.preview_high_left_check.setEnabled(is_ir)
-
-    def _on_preview_axis_changed(self, *_args):
-        self._update_preview_axis_controls()
-        self._sync_output_axis_from_preview()
-        self._preview_record_key = None
-        self._schedule_preview()
-
-    def _on_preview_high_left_changed(self, *_args):
-        self._sync_output_axis_from_preview()
-        self._preview_record_key = None
-        self._schedule_preview()
 
     def _on_method_changed(self, index):
         self.parameter_stack.setCurrentIndex(max(0, int(index)))
@@ -685,11 +549,11 @@ class SmoothingPage(QWidget):
         self.export_button.setEnabled(self._result_valid)
         self.next_button.setEnabled(self._result_valid)
         set_skip_button_state(
-            self.skip_button, "光谱平滑", processed=self._result_valid, next_name="参考样品归一化"
+            self.skip_button, "光谱平滑与缩放", processed=self._result_valid, next_name="参考样品归一化"
         )
         if hasattr(self, "result_state_label"):
             self.result_state_label.setText(
-                "当前结果：✓ 光谱平滑结果有效" if self._result_valid else "当前结果：尚未执行光谱平滑"
+                "当前结果：✓ 光谱平滑与缩放结果有效" if self._result_valid else "当前结果：尚未执行光谱平滑与缩放"
             )
             self.result_state_label.setStyleSheet(
                 "color:#2e7d32;font-weight:bold;" if self._result_valid else "color:#555555;"
@@ -726,7 +590,7 @@ class SmoothingPage(QWidget):
         if not session_stage_is_ready(
             self,
             self.session,
-            step_name="光谱平滑",
+            step_name="光谱平滑与缩放",
             minimum_stage="time_normalized",
             output_stage="smoothed",
             input_hint="在本页读取适合作为输入的处理结果 Excel。",
@@ -754,7 +618,7 @@ class SmoothingPage(QWidget):
         self.log_panel.append(f"已载入当前分析结果：{len(self.records)} 张谱。")
 
     def _import_excel(self):
-        paths, _ = QFileDialog.getOpenFileNames(
+        paths, _ = get_open_file_names(
             self, "读取处理结果 Excel", "", "Excel files (*.xlsx *.xlsm)"
         )
         if not paths:
@@ -856,6 +720,16 @@ class SmoothingPage(QWidget):
         self.sample_list.set_checked_experiment_types(type_numbers)
         self._mark_result_dirty()
 
+    def _collection_scale_factor(self):
+        od = float(self.collection_od_spin.value())
+        return 10.0 ** od
+
+    def _on_collection_od_changed(self, *_args):
+        factor = self._collection_scale_factor()
+        self.collection_scale_factor_label.setText(f"{factor:.6g}")
+        self._mark_result_dirty()
+        self._schedule_preview()
+
     def _current_settings(self):
         method = str(self.method_combo.currentData())
         if method == "moving_average":
@@ -877,200 +751,80 @@ class SmoothingPage(QWidget):
             "method": method,
             "method_label": _METHOD_LABELS.get(method, method),
             "parameters": parameters,
+            "collection_path_od": float(self.collection_od_spin.value()),
         }
-
-    def _apply_settings_payload(self, payload):
-        if not isinstance(payload, dict):
-            raise ValueError("设置文件不是有效的 JSON 对象。")
-        method = str(payload.get("method", "")).strip()
-        parameters = payload.get("parameters", {})
-        if not isinstance(parameters, dict):
-            raise ValueError("parameters 必须是 JSON 对象。")
-        combo_index = self.method_combo.findData(method)
-        if combo_index < 0:
-            raise ValueError(f"不支持的平滑方法：{method}")
-        self.method_combo.setCurrentIndex(combo_index)
-        if method == "moving_average":
-            self.moving_window_spin.setValue(int(parameters.get("window", 5)))
-        elif method == "savitzky_golay":
-            self.sg_window_spin.setValue(int(parameters.get("window", 11)))
-            self.sg_poly_spin.setValue(int(parameters.get("polyorder", 3)))
-        else:
-            self.fft_cutoff_spin.setValue(float(parameters.get("cutoff_percent", 10.0)))
-            self.fft_transition_spin.setValue(float(parameters.get("transition_percent", 5.0)))
-        self._schedule_preview()
-
-    def _save_settings(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "导出平滑设置",
-            "smoothing_settings.json",
-            "JSON files (*.json)",
-        )
-        if not path:
-            return
-        try:
-            Path(path).write_text(
-                json.dumps(self._settings_payload(), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            self.log_panel.append(f"平滑设置已导出：{path}")
-        except Exception as exc:
-            QMessageBox.critical(self, "导出设置失败", f"{type(exc).__name__}: {exc}")
-
-    def _load_settings(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "加载平滑设置",
-            "",
-            "JSON files (*.json)",
-        )
-        if not path:
-            return
-        try:
-            payload = json.loads(Path(path).read_text(encoding="utf-8"))
-            self._apply_settings_payload(payload)
-            self.log_panel.append(f"平滑设置已加载：{path}")
-        except Exception as exc:
-            QMessageBox.critical(self, "加载设置失败", f"{type(exc).__name__}: {exc}")
-
-    def _capture_preview_color_overrides(self):
-        """读取当前预览图的曲线颜色，仅保存相对默认值发生变化的颜色。"""
-        if not self.preview_figure.axes:
-            return
-        axis = self.preview_figure.axes[0]
-        for line in axis.lines:
-            label = str(line.get_label())
-            if label not in self._preview_default_colors:
-                continue
-            try:
-                current = to_hex(line.get_color())
-            except Exception:
-                continue
-            default = self._preview_default_colors[label]
-            if current.lower() == default.lower():
-                self._preview_color_overrides.pop(label, None)
-            else:
-                self._preview_color_overrides[label] = current
-
-    def _export_curve_color_override(self):
-        # 导出前从当前预览图读取最新曲线颜色，确保刚完成的颜色调整也能写入导出设置。
-        self._capture_preview_color_overrides()
-        return self._preview_color_overrides.get("平滑预览")
-
-    def _reset_preview_view(self):
-        """恢复当前光谱对应的完整预览范围。
-
-        完整范围由当前数据单独保存；修改平滑方法或参数后，Home/Reset original view
-        仍以当前光谱的完整范围作为复位目标。
-        """
-        if self._preview_full_limits is None or not self.preview_figure.axes:
-            return
-        axis = self.preview_figure.axes[0]
-        xlim, ylim = self._preview_full_limits
-        axis.set_xlim(*xlim)
-        axis.set_ylim(*ylim)
-        self.preview_canvas.draw_idle()
 
     def _update_preview(self):
         record = self.preview_combo.currentData()
-        axis_mode = str(self.preview_axis_combo.currentData() or "ir_wavenumber_cm")
-        high_left = bool(axis_mode == "ir_wavenumber_cm" and self.preview_high_left_check.isChecked())
-        record_key = None if record is None else (str(record.source_path), record.display_name, axis_mode, high_left)
-
-        # 重建预览图前保存用户选择的曲线颜色；其他显示参数由当前预览状态管理。
-        self._capture_preview_color_overrides()
-
-        # 同一张光谱在实时调参时保留用户通过工具栏得到的局部放大范围；
-        # 切换到另一张光谱时重新自动缩放。
-        previous_limits = None
-        if record_key == self._preview_record_key and self.preview_figure.axes:
-            previous_axis = self.preview_figure.axes[0]
-            previous_limits = (previous_axis.get_xlim(), previous_axis.get_ylim())
-
-        self.preview_figure.clear()
+        axis_mode, high_left = self.preview_widget.axis_display()
         if record is None:
-            self._preview_record_key = None
-            self._preview_full_limits = None
-            self.preview_status.setText("载入数据后可实时预览。")
-            self.preview_canvas.draw_idle()
+            self.preview_widget.clear("载入数据后可实时预览。")
             return
         values = record.spectrum_for_stage()
         if values is None:
-            self._preview_record_key = record_key
-            self.preview_status.setText("当前光谱没有可用于预览的数据。")
-            self.preview_canvas.draw_idle()
+            self.preview_widget.clear("当前光谱没有可用于预览的数据。")
             return
         try:
             method, parameters = self._current_settings()
-            smoothed, used = smooth_spectrum(values, method, **parameters)
+            scale_factor = self._collection_scale_factor()
+            scaled_values = np.asarray(values, dtype=float) * scale_factor
+            smoothed, used = smooth_spectrum(scaled_values, method, **parameters)
+            x = np.asarray(
+                spectrum_display_axis(
+                    record,
+                    axis_mode,
+                    float(self.config_manager.get("nir_wavelength_nm", 800.0)),
+                ),
+                dtype=float,
+            )
         except Exception as exc:
-            self._preview_record_key = record_key
-            self.preview_status.setText(f"当前参数无效：{exc}")
-            self.preview_canvas.draw_idle()
+            self.preview_widget.clear(f"当前参数无效：{exc}")
             return
 
-        x = np.asarray(
-            spectrum_display_axis(
-                record,
-                axis_mode,
-                float(self.config_manager.get("nir_wavelength_nm", 800.0)),
-            ),
-            dtype=float,
+        record_key = (
+            str(record.source_path),
+            record.display_name,
+            axis_mode,
+            high_left,
+            self._loaded_session_revision,
+            str(record.metadata.get("processing_stage", "")),
         )
-        y = np.asarray(values, dtype=float)
-        axis = self.preview_figure.add_subplot(111)
-        axis.plot(
-            x,
-            y,
-            linestyle=":",
-            marker=".",
-            markersize=float(self.preview_markersize_spin.value()),
-            markevery=1,
-            linewidth=float(self.preview_linewidth_spin.value()),
-            alpha=0.78,
-            color=self._preview_color_overrides.get("平滑前（点线）", "C0"),
-            label="平滑前（点线）",
-        )
-        axis.plot(
-            x,
-            smoothed,
-            linewidth=float(self.preview_linewidth_spin.value()),
-            color=self._preview_color_overrides.get("平滑预览", "C1"),
-            label="平滑预览",
-        )
-        if axis_mode == "wavelength_nm":
-            axis.set_xlabel("SFG Wavelength / nm")
-        else:
-            axis.set_xlabel(r"IR Wavenumber / cm$^{-1}$")
-        axis.set_ylabel("Intensity")
-        axis.legend(loc="best")
-        axis.grid(True, alpha=0.22)
-
-        # 先记录由当前整张数据自动缩放得到的完整范围，再恢复用户的局部放大范围。
-        # Home/Reset original view 始终恢复当前数据对应的完整预览视图。
-        axis.relim()
-        axis.autoscale_view()
-        if high_left:
-            left, right = axis.get_xlim()
-            if left < right:
-                axis.set_xlim(right, left)
-        self._preview_full_limits = (axis.get_xlim(), axis.get_ylim())
-        if previous_limits is not None:
-            axis.set_xlim(*previous_limits[0])
-            axis.set_ylim(*previous_limits[1])
-        self.preview_figure.tight_layout()
-        # Figure 重建后刷新 Matplotlib 导航状态；Home 由
-        # SmoothingPreviewToolbar 恢复到 _preview_full_limits。
-        self.preview_toolbar.update()
-        self.preview_canvas.draw_idle()
-        self._preview_record_key = record_key
-
         label = _METHOD_LABELS.get(method, method)
-        details = ", ".join(f"{key}={value:g}" if isinstance(value, (int, float)) else f"{key}={value}" for key, value in used.items() if key != "method")
-        self.preview_status.setText(
-            f"实时预览：{record.display_name}；{label}；{details}。"
-            "可用图上方工具栏放大局部后继续调参。"
+        details = ", ".join(
+            f"{key}={value:g}" if isinstance(value, (int, float)) else f"{key}={value}"
+            for key, value in used.items() if key != "method"
+        )
+        self.preview_widget.set_plot_data(
+            x,
+            [
+                {
+                    "y": scaled_values,
+                    "linestyle": ":",
+                    "marker": ".",
+                    "markersize": float(self.preview_markersize_spin.value()),
+                    "markevery": 1,
+                    "linewidth": float(self.preview_linewidth_spin.value()),
+                    "alpha": 0.78,
+                    "label": "平滑前（点线）",
+                },
+                {
+                    "y": smoothed,
+                    "linewidth": float(self.preview_linewidth_spin.value()),
+                    "label": "平滑后",
+                },
+            ],
+            xlabel=(
+                "SFG Wavelength / nm"
+                if axis_mode == "wavelength_nm"
+                else r"IR Wavenumber / cm$^{-1}$"
+            ),
+            ylabel="Intensity",
+            status=(
+                f"实时预览：{record.display_name}；OD={self.collection_od_spin.value():g}，"
+                f"缩放因子={self._collection_scale_factor():.6g}；{label}；{details}。"
+                "预览范围只影响图像显示，不改变传递给后续页面的完整光谱数据。"
+            ),
+            data_key=record_key,
         )
 
     def _process(self):
@@ -1079,18 +833,22 @@ class SmoothingPage(QWidget):
             QMessageBox.warning(self, "未选择光谱", "请至少勾选一张需要平滑的光谱。")
             return
         method, parameters = self._current_settings()
+        optical_density = float(self.collection_od_spin.value())
+        if not np.isfinite(optical_density) or optical_density < 0:
+            QMessageBox.warning(self, "OD 参数无效", "收集光路 OD 必须是大于或等于 0 的有限数值。")
+            return
         # 后台任务启动前完成参数验证，使输入错误直接在主线程反馈。
         try:
             smooth_spectrum(np.asarray([0.0, 1.0, 0.0, 1.0, 0.0]), method, **parameters)
         except Exception as exc:
-            QMessageBox.warning(self, "平滑参数无效", str(exc))
+            QMessageBox.warning(self, "平滑与缩放参数无效", str(exc))
             return
 
         start_revision = session_revision(self.session)
 
         def on_result(output):
             if not accept_analysis_result_for_revision(
-                self, self.log_panel, self.session, start_revision, "光谱平滑"
+                self, self.log_panel, self.session, start_revision, "光谱平滑与缩放"
             ):
                 return
             if self._source_mode == "excel":
@@ -1099,9 +857,9 @@ class SmoothingPage(QWidget):
             self.records_changed.emit()
             self._set_result_valid(bool(output))
             self.log_panel.append(
-                f"光谱平滑完成：{len(output)} 张谱；方法 {_METHOD_LABELS.get(method, method)}。"
+                f"光谱平滑与缩放完成：{len(output)} 张谱；方法 {_METHOD_LABELS.get(method, method)}。"
             )
-            QMessageBox.information(self, "光谱平滑完成", f"已生成 {len(output)} 张结果谱。")
+            QMessageBox.information(self, "光谱平滑与缩放完成", f"已生成 {len(output)} 张结果谱。")
 
         start_analysis_task(
             self,
@@ -1109,15 +867,16 @@ class SmoothingPage(QWidget):
             list(records),
             method,
             dict(parameters),
+            optical_density,
             on_result=on_result,
-            on_error=lambda message: QMessageBox.critical(self, "光谱平滑失败", message),
+            on_error=lambda message: QMessageBox.critical(self, "光谱平滑与缩放失败", message),
             on_finished=lambda: self._set_result_valid(self._result_valid),
             progress_bar=self.progress,
             busy_widgets=(
                 self.process_button, self.import_button, self.refresh_button, self.clear_button,
                 self.sample_list, self.select_all_button, self.select_none_button,
                 self.method_combo, self.moving_window_spin, self.sg_window_spin, self.sg_poly_spin,
-                self.fft_cutoff_spin, self.fft_transition_spin, self.load_settings_button,
+                self.fft_cutoff_spin, self.fft_transition_spin, self.collection_od_spin,
                 self.export_button, self.next_button, self.skip_button,
             ),
         )
@@ -1131,8 +890,8 @@ class SmoothingPage(QWidget):
         if records and self._result_valid:
             if not ask_yes_no(
                 self,
-                "确认跳过光谱平滑",
-                "本次会话已经生成光谱平滑结果。\n"
+                "确认跳过光谱平滑与缩放",
+                "本次会话已经生成光谱平滑与缩放结果。\n"
                 "点击“是”将改用平滑前的当前页面数据进入参考样品归一化；"
                 "如需使用已平滑结果，请点击“继续参考样品归一化”。",
             ):
@@ -1184,26 +943,26 @@ class SmoothingPage(QWidget):
             self,
             imported_paths=self.imported_excel_paths,
             records=records,
-            dialog_title="选择光谱平滑导出位置",
-            source_description="当前光谱平滑输入数据",
+            dialog_title="选择光谱平滑与缩放导出位置",
+            source_description="当前光谱平滑与缩放输入数据",
         )
 
     def _export(self):
         records = list(self.session.smoothed_records)
         if not records:
-            QMessageBox.warning(self, "没有结果", "请先执行光谱平滑。")
+            QMessageBox.warning(self, "没有结果", "请先执行光谱平滑与缩放。")
             return None
         if not self.export_processed_check.isChecked() and not self.export_plot_check.isChecked():
-            QMessageBox.warning(self, "未选择导出内容", "请至少勾选“处理结果Excel”或“处理后谱图”。")
+            QMessageBox.warning(self, "未选择导出内容", "请至少勾选“处理结果 Excel”或“处理后谱图”。")
             return None
         if self.auto_export_check.isChecked():
             parent = self._automatic_export_parent_or_prompt(records)
             if parent is None:
                 return None
         else:
-            folder = QFileDialog.getExistingDirectory(
+            folder = get_existing_directory(
                 self,
-                "选择光谱平滑导出位置",
+                "选择光谱平滑与缩放导出位置",
                 str(self._default_output_parent(records)),
             )
             if not folder:
@@ -1211,23 +970,30 @@ class SmoothingPage(QWidget):
             parent = Path(folder)
         output = unique_timestamped_output_dir(parent, "smoothed")
         limits, high_left, axis_mode = self._plot_limits(records[0])
+        y_limits = self.plot_range.y_values()
+        if self.export_plot_check.isChecked() and (
+            y_limits is None or y_limits[0] >= y_limits[1]
+        ):
+            QMessageBox.warning(self, "纵坐标范围错误", "请保证导出图 Y 下限小于 Y 上限。")
+            return None
         settings = self._settings_payload()
         settings["export_image_size_inches"] = self.export_image_size.value()
         settings["export_x_axis"] = axis_mode
         settings["export_high_wavenumber_on_left"] = bool(high_left)
-        export_curve_color = self._export_curve_color_override()
-        settings["export_curve_color_override"] = export_curve_color
+        settings["export_y_limits"] = y_limits
         settings["records"] = [
             {
                 "display_name": record.display_name,
                 "smoothing_method": record.metadata.get("smoothing_method", ""),
                 "smoothing_parameters": record.metadata.get("smoothing_parameters", {}),
+                "collection_path_od": record.metadata.get("collection_path_od", 0.0),
+                "collection_path_scale_factor": record.metadata.get("collection_path_scale_factor", 1.0),
             }
             for record in records
         ]
 
         def on_result(result_path):
-            self.log_panel.append(f"光谱平滑结果已输出：{result_path}")
+            self.log_panel.append(f"光谱平滑与缩放结果已输出：{result_path}")
             QMessageBox.information(self, "输出完成", str(result_path))
 
         start_analysis_task(
@@ -1236,13 +1002,13 @@ class SmoothingPage(QWidget):
             records,
             output,
             limits,
+            y_limits,
             high_left,
             settings,
             bool(self.export_processed_check.isChecked()),
             bool(self.export_plot_check.isChecked()),
             self.export_image_size.value(),
             axis_mode,
-            export_curve_color,
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "输出失败", message),
             progress_bar=self.progress,

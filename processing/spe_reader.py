@@ -156,6 +156,35 @@ def _element_units(element) -> str:
     return ""
 
 
+
+def _extract_wavelength_mapping_laser_line_nm(root) -> float | None:
+    """Read the calibrated laser line stored on Calibrations/WavelengthMapping.
+
+    Do not substitute OnlineExport/CsvFormatOptions/Units/WavelengthLaserLine:
+    that separate export-format preference is not the per-file calibration
+    laser line used by the application's NIR-to-wavenumber conversion.
+    """
+    mapping = _first_descendant(root, "WavelengthMapping")
+    if mapping is None:
+        return None
+    try:
+        value = float(mapping.attrib.get("laserLine", ""))
+    except (TypeError, ValueError):
+        return None
+    return value if np.isfinite(value) and value > 0 else None
+
+
+def _extract_csv_export_wavelength_laser_line_nm(root) -> float | None:
+    """Read the similarly named CSV export preference for diagnostics only."""
+    element = _first_descendant(root, "WavelengthLaserLine")
+    if element is None:
+        return None
+    value = _parse_numeric_text(element)
+    if value is None or not np.isfinite(value) or value <= 0:
+        return None
+    return float(value)
+
+
 def _extract_exposure_seconds(root) -> tuple[float | None, str]:
     candidates = []
     for element in root.iter():
@@ -192,19 +221,106 @@ def _extract_exposure_seconds(root) -> tuple[float | None, str]:
 
 
 def _extract_frame_combination(root) -> tuple[str | None, int | None, str]:
+    """Read LightField frame-combination settings from SPE XML.
+
+    LightField SPE files commonly serialize ``FramesCombined`` and ``Method``
+    as child elements of ``FrameCombination``. Older or alternate exporters may
+    place equivalent values in attributes, so both representations are kept
+    for backward compatibility.
+    """
     elements = _all_descendants(root, "FrameCombination")
     if not elements:
         return None, None, ""
+
     element = elements[-1]
-    method = str(element.attrib.get("method", "")).strip().lower()
-    if method not in {"sum", "average"}:
-        method = None
-    frames_combined = element.attrib.get("framesCombined")
+
+    def attribute_value(source, name):
+        wanted = str(name).casefold()
+        for key, value in source.attrib.items():
+            if _local_name(key).casefold() == wanted:
+                return value
+        return None
+
+    def child_value(source, name):
+        matches = _children_by_name(source, name)
+        if not matches:
+            return None
+        child = matches[-1]
+        text = str(child.text or "").strip()
+        if text:
+            return text
+        for key in ("value", "current", "Value", "Current"):
+            value = attribute_value(child, key)
+            if value not in (None, ""):
+                return value
+        return None
+
+    method_value = attribute_value(element, "method")
+    if method_value in (None, ""):
+        method_value = child_value(element, "Method")
+    method_text = str(method_value or "").strip().casefold()
+    method_aliases = {
+        "avg": "average",
+        "average": "average",
+        "mean": "average",
+        "sum": "sum",
+    }
+    method = method_aliases.get(method_text)
+
+    frames_combined_value = attribute_value(element, "framesCombined")
+    if frames_combined_value in (None, ""):
+        frames_combined_value = child_value(element, "FramesCombined")
     try:
-        frames_combined = int(frames_combined)
+        numeric_frames = float(frames_combined_value)
+        frames_combined = (
+            int(numeric_frames)
+            if np.isfinite(numeric_frames) and numeric_frames >= 1
+            and numeric_frames.is_integer()
+            else None
+        )
     except (TypeError, ValueError):
         frames_combined = None
+
     return method, frames_combined, "SPE XML:FrameCombination"
+
+
+def find_sidecar_json_path(spe_path: Path) -> Path | None:
+    """Find a matching JSON sidecar, including DOS 8.3 ``.JSO`` names.
+
+    Some archives created through legacy Windows/DOS naming paths preserve the
+    three-character extension ``.JSO`` instead of the original ``.JSON``.
+    Matching remains restricted to the same filename stem.
+    """
+    spe_path = Path(spe_path)
+    # Fast exact checks cover normal files and the common all-uppercase DOS
+    # short extension without scanning the directory for every imported SPE.
+    for suffix in (".json", ".JSON", ".jso", ".JSO"):
+        candidate = spe_path.with_suffix(suffix)
+        if candidate.is_file():
+            return candidate
+
+    # Retain case-insensitive support for mixed-case extensions on platforms
+    # whose filesystems are case-sensitive.
+    try:
+        candidates = [
+            candidate
+            for candidate in spe_path.parent.iterdir()
+            if candidate.is_file()
+            and candidate.stem.casefold() == spe_path.stem.casefold()
+            and candidate.suffix.casefold() in {".json", ".jso"}
+        ]
+    except OSError:
+        return None
+
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda candidate: (
+            0 if candidate.suffix.casefold() == ".json" else 1,
+            candidate.name.casefold(),
+        )
+    )
+    return candidates[0]
 
 
 def _extract_background_type_from_name(name: str) -> str:
@@ -635,8 +751,19 @@ class SpeReader:
                 _extract_frame_combination(root)
             )
 
+            laser_line_nm = _extract_wavelength_mapping_laser_line_nm(root)
+            csv_export_laser_line_nm = (
+                _extract_csv_export_wavelength_laser_line_nm(root)
+            )
+
             spe_metadata = {
                 "spe_version": version,
+                "nir_wavelength_nm": laser_line_nm,
+                "nir_wavelength_source": (
+                    "SPE XML:WavelengthMapping@laserLine"
+                    if laser_line_nm is not None else ""
+                ),
+                "csv_export_wavelength_laser_line_nm": csv_export_laser_line_nm,
                 "frame_count": frame_count,
                 "point_count": point_count,
                 "roi_width": width,
@@ -660,13 +787,42 @@ class SpeReader:
             )
 
 
-def load_sidecar_json(spe_path: Path) -> dict[str, Any]:
-    path = Path(spe_path).with_suffix(".json")
-    if not path.exists():
+def load_sidecar_json(
+    spe_path: Path,
+    sidecar_path: Path | None = None,
+) -> dict[str, Any]:
+    path = Path(sidecar_path) if sidecar_path is not None else find_sidecar_json_path(spe_path)
+    if path is None:
         return {}
     try:
-        with path.open("r", encoding="utf-8") as handle:
+        with path.open("r", encoding="utf-8-sig") as handle:
             value = json.load(handle)
         return value if isinstance(value, dict) else {}
     except Exception:
         return {}
+
+
+def read_spe_laser_line_nm(path) -> float | None:
+    """仅读取 SPE v3 XML 中的 WavelengthMapping@laserLine，不加载光谱帧。
+
+    采集结束后写入 sidecar 时使用，避免为了提取一个属性而再次把整份 SPE
+    的所有 frame 载入内存。SPE 2.x 没有该 XML 属性时返回 None。
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise SpeReadError(f"SPE 文件不存在：{path}")
+    with path.open("rb") as handle:
+        version = float(_read_struct(handle, SPE_VERSION_POS, "<f"))
+        if not np.isfinite(version) or version < 3.0:
+            return None
+        footer_offset = int(_read_struct(handle, XML_FOOTER_OFFSET_POS, "<Q"))
+        file_size = path.stat().st_size
+        if footer_offset < HEADER_SIZE or footer_offset >= file_size:
+            raise SpeReadError(f"XML footer 偏移无效：{path.name}")
+        handle.seek(footer_offset)
+        xml_text = handle.read().decode("utf-8-sig", errors="replace").rstrip("\x00")
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise SpeReadError(f"SPE XML footer 解析失败：{exc}") from exc
+    return _extract_wavelength_mapping_laser_line_nm(root)

@@ -27,7 +27,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.widgets.button_styles import style_primary_action_button
+
+from gui.widgets.scroll_layout import configure_page_scroll_area
+
 from gui.tab_numbered_acquisition import NumberedAcquisitionTab
+from gui.widgets.ui_layouts import (
+    add_labeled_widget_row,
+    add_left_aligned_action_row,
+    add_safe_exit_footer,
+)
 from gui.widgets.message_boxes import ask_yes_no
 from gui.widgets.no_wheel_spinbox import (
     NoWheelComboBox,
@@ -102,33 +111,18 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.scan_phase_label.setWordWrap(True)
 
         self.home_button = QPushButton("执行 Homing")
-        self.home_button.setStyleSheet(
-            """
-            QPushButton {
-                background-color: #2e7d32;
-                color: white;
-                font-size: 10.5pt;
-                font-weight: bold;
-                padding: 7px 16px;
-                border-radius: 6px;
-            }
-            QPushButton:hover { background-color: #1b5e20; }
-            QPushButton:disabled {
-                background-color: #bdbdbd;
-                color: #eeeeee;
-            }
-            """
-        )
+        style_primary_action_button(self.home_button)
 
         self.manual_move_angle_spin = NoWheelDoubleSpinBox()
         self.manual_move_angle_spin.setRange(-3600.0, 3600.0)
-        self.manual_move_angle_spin.setDecimals(3)
+        self.manual_move_angle_spin.setDecimals(1)
         self.manual_move_angle_spin.setSingleStep(1.0)
         self.manual_move_angle_spin.setSuffix(" deg")
         self.manual_move_angle_spin.setFixedWidth(120)
         self.manual_move_angle_spin.setToolTip("手动移动按 Kinesis 当前 Quickest 策略转到等效物理角；跨整圈的连续逻辑角由联动采谱在 Homing 后自动处理。")
 
         self.manual_move_button = QPushButton("转动到指定角度")
+        style_primary_action_button(self.manual_move_button)
         self.manual_move_button.setToolTip("手动移动使用等效物理角和 Kinesis Quickest 路径；联动采谱才会保留跨 360° 的连续逻辑路径。")
 
         self.range_mode_radio = QRadioButton("起始点、终点与步长")
@@ -140,31 +134,31 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
 
         self.start_angle_spin = NoWheelDoubleSpinBox()
         self.start_angle_spin.setRange(-3600.0, 3600.0)
-        self.start_angle_spin.setDecimals(3)
+        self.start_angle_spin.setDecimals(1)
         self.start_angle_spin.setSingleStep(1.0)
         self.start_angle_spin.setSuffix(" deg")
 
         self.end_angle_spin = NoWheelDoubleSpinBox()
         self.end_angle_spin.setRange(-3600.0, 3600.0)
-        self.end_angle_spin.setDecimals(3)
+        self.end_angle_spin.setDecimals(1)
         self.end_angle_spin.setSingleStep(1.0)
         self.end_angle_spin.setSuffix(" deg")
 
         self.angle_step_spin = NoWheelDoubleSpinBox()
         self.angle_step_spin.setRange(-3600.0, 3600.0)
-        self.angle_step_spin.setDecimals(3)
+        self.angle_step_spin.setDecimals(1)
         self.angle_step_spin.setSingleStep(1.0)
         self.angle_step_spin.setSuffix(" deg")
 
         # 三个角度输入框使用相同宽度
-        angle_spin_width = 145
+        angle_spin_width = 130
 
         self.start_angle_spin.setFixedWidth(angle_spin_width)
         self.end_angle_spin.setFixedWidth(angle_spin_width)
         self.angle_step_spin.setFixedWidth(angle_spin_width)
 
         self.angle_sequence_edit = QLineEdit()
-        self.angle_sequence_edit.setPlaceholderText("例如：0, 5, 10, 15, 30")
+        self.angle_sequence_edit.setPlaceholderText("输入角度序列，使用逗号分隔")
 
         self.settle_time_spin = NoWheelDoubleSpinBox()
         self.settle_time_spin.setRange(0.0, 3600.0)
@@ -213,7 +207,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
 
         self.waveplate_custom_type_edit = QLineEdit()
         self.waveplate_custom_type_edit.setPlaceholderText(
-            "填写自定义名称，例如 qwp"
+            "填写波片类型标识"
         )
         self.waveplate_custom_type_edit.setEnabled(False)
         self.waveplate_custom_type_edit.setToolTip(
@@ -223,10 +217,11 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
     def _build_ui(self):
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(8, 8, 8, 8)
+        outer_layout.setSpacing(8)
 
         header_layout = QHBoxLayout()
         title_layout = QVBoxLayout()
-        title = QLabel("电动波片架联动采谱")
+        title = QLabel("PRM1Z8 电动波片架联动采谱")
         title.setStyleSheet("font-size: 14.25pt; font-weight: bold;")
         subtitle = QLabel(
             "每次联动开始先执行 Homing，再依次移动到目标角度并等待每次采谱完成。"
@@ -235,11 +230,10 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         title_layout.addWidget(title)
         title_layout.addWidget(subtitle)
         header_layout.addLayout(title_layout)
-        header_layout.addStretch()
-        header_layout.addWidget(self.start_button)
-        header_layout.addSpacing(8)
-        header_layout.addWidget(self.stop_button)
         outer_layout.addLayout(header_layout)
+        add_left_aligned_action_row(
+            outer_layout, [self.start_button, self.stop_button], spacing=8, top_margin=0
+        )
 
         status_layout = QHBoxLayout()
         status_layout.addWidget(self.connection_status)
@@ -258,11 +252,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         outer_layout.addLayout(device_status_layout)
 
         scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        scroll.setStyleSheet("QScrollArea { border: none; }")
+        configure_page_scroll_area(scroll)
 
         self.scroll_content = QWidget()
         content_layout = QVBoxLayout(self.scroll_content)
@@ -282,34 +272,27 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         scroll.setWidget(self.scroll_content)
         outer_layout.addWidget(scroll, 1)
 
-        safe_exit_layout = QHBoxLayout()
-        safe_exit_layout.setContentsMargins(4, 0, 4, 0)
-        safe_exit_layout.addWidget(self.safe_exit_button)
-        outer_layout.addLayout(safe_exit_layout)
+        add_safe_exit_footer(outer_layout, self.safe_exit_button)
 
     def _build_waveplate_group(self):
         group = QGroupBox("电动波片架设置")
         self._apply_group_title_style(group)
-        layout = QGridLayout(group)
+        layout = QVBoxLayout(group)
+        layout.setSpacing(7)
 
-        layout.addWidget(QLabel("设备序列号："), 0, 0)
-        layout.addWidget(self.waveplate_serial_label, 0, 1, 1, 3)
-        layout.addWidget(self.home_button, 0, 4)
+        device_row = QHBoxLayout()
+        device_row.addWidget(QLabel("设备序列号："))
+        device_row.addWidget(self.waveplate_serial_label, 1)
+        layout.addLayout(device_row)
 
-        manual_move_layout = QHBoxLayout()
-        manual_move_layout.setContentsMargins(0, 0, 0, 0)
-        manual_move_layout.setSpacing(6)
-        manual_move_layout.addWidget(QLabel("目标角度："))
-        manual_move_layout.addWidget(self.manual_move_angle_spin)
-        manual_move_layout.addWidget(self.manual_move_button)
-        layout.addLayout(manual_move_layout, 0, 5)
-
-        layout.addWidget(
-            self.range_mode_radio,
-            1,
-            0,
-            alignment=Qt.AlignmentFlag.AlignLeft,
+        manual_move_label = QLabel("目标角度：")
+        add_left_aligned_action_row(
+            layout,
+            [self.home_button, manual_move_label, self.manual_move_angle_spin, self.manual_move_button],
+            spacing=8, top_margin=0,
         )
+
+        layout.addWidget(self.range_mode_radio, alignment=Qt.AlignmentFlag.AlignLeft)
 
         angle_range_layout = QHBoxLayout()
         angle_range_layout.setContentsMargins(0, 0, 0, 0)
@@ -333,72 +316,32 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         angle_range_layout.addWidget(self.angle_step_spin)
 
         multi_turn_note = QLabel(
-            "跨一整圈可将终止角写成起始角 + 360°，例如 150° → 510°；"
-            "联动采谱会保留连续逻辑角，并把 360° 映射为等效物理角 0°，"
-            "同时自动分段保证跨圈方向。"
+            "跨整圈扫描时，终止角可设为起始角 + 360°（如 150° → 510°）。"
+            "程序保留连续逻辑角用于记录，并将设备目标映射到 0–360°；跨圈运动自动分段。"
         )
         multi_turn_note.setWordWrap(True)
         multi_turn_note.setStyleSheet("color:#8a4b08;")
-        multi_turn_note.setToolTip(
-            "诊断确认当前 KDC101 + PRM1-Z8 使用 RotationalRange + Quickest。"
-            "联动采谱在 Homing 后维护连续逻辑角；硬件目标会映射到 0~360°，"
-            "跨圈时自动拆成小于 180° 的中间段，避免 0° 与 360° 被误判。"
-            "文件名、元数据和后续分析仍保留原始连续逻辑角。"
-        )
         angle_range_layout.addSpacing(18)
         angle_range_layout.addWidget(multi_turn_note, 1)
 
         # 所有控件保持靠左，剩余空间留在最右侧
         angle_range_layout.addStretch()
 
-        layout.addLayout(
-            angle_range_layout,
-            1,
-            1,
-            1,
-            6,
-        )
+        layout.addLayout(angle_range_layout)
 
-        layout.addWidget(self.sequence_mode_radio, 2, 0)
-        layout.addWidget(self.angle_sequence_edit, 2, 1, 1, 6)
-
-        layout.addWidget(
-            QLabel("到位后稳定等待："),
-            3,
-            0,
-        )
-
-        settle_row_layout = QHBoxLayout()
-        settle_row_layout.setContentsMargins(0, 0, 0, 0)
-        settle_row_layout.setSpacing(10)
-
-        settle_row_layout.addWidget(
-            self.settle_time_spin
-        )
+        sequence_row = QHBoxLayout()
+        sequence_row.addWidget(self.sequence_mode_radio)
+        sequence_row.addWidget(self.angle_sequence_edit, 1)
+        layout.addLayout(sequence_row)
 
         settle_note = QLabel(
             "波片架移动完成并等待该时间后，才开始 LightField 采谱。"
         )
         settle_note.setWordWrap(False)
 
-        settle_row_layout.addWidget(
-            settle_note
-        )
-
-        # 多余空间全部留在最右侧，输入框和说明文字保持靠左
-        settle_row_layout.addStretch()
-
-        layout.addLayout(
-            settle_row_layout,
-            3,
-            1,
-            1,
-            6,
-        )
-
-        layout.addWidget(QLabel("角度序列预览："), 4, 0)
-        layout.addWidget(self.angle_sequence_preview, 4, 1, 1, 6)
-        layout.setColumnStretch(1, 1)
+        add_labeled_widget_row(layout, "到位后稳定等待：", self.settle_time_spin)
+        layout.addWidget(settle_note)
+        add_labeled_widget_row(layout, "角度序列预览：", self.angle_sequence_preview)
         return group
 
     def _build_waveplate_naming_group(self):
@@ -421,18 +364,14 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         dynamic_layout.setColumnStretch(1, 1)
 
         dynamic_note = QLabel(
-            "角度词组由程序按当前目标位置自动生成。不填写时显示 15deg；"
-            "选择 polarizer 或 hwp 时分别显示 polarizer 15deg 或 hwp 15deg；"
-            "选择自定义名称后，可生成例如 qwp 15deg。该设置同时作用于"
-            "预设格式命名和自由词组动态命名。 "
+            "角度词组按目标角度自动生成：未填写类型时显示 15deg；选择 polarizer、hwp 或自定义名称（如 qwp）时，"
+            "生成对应词组。该设置同时用于预设格式和自由词组命名。"
         )
         dynamic_note.setWordWrap(True)
         dynamic_layout.addWidget(dynamic_note, 3, 0, 1, 2)
 
         angle_metadata_note = QLabel(
-            "* 同名 JSON 和 acquisition_manifest.csv 还会记录目标角度、"
-            "实际到位角度、波片架序列号以及当前角度在联动序列中的位置，"
-            "便于后续数据分析自动识别。"
+            "* 联动采谱还会记录目标角度、实际到位角度、波片架序列号及当前角度在序列中的位置。"
         )
         angle_metadata_note.setWordWrap(True)
         angle_metadata_note.setStyleSheet("color: #c62828;")

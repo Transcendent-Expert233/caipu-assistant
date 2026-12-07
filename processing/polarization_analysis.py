@@ -274,6 +274,7 @@ def load_peak_results_excel(path) -> list[PeakDatum]:
             "nir_wavelength_nm",
             "target_angle_deg",
             "actual_angle_deg",
+            "actual_angle_source",
             "waveplate_type",
             "rotation_direction",
             "fixed_polarizer_angle_deg",
@@ -291,6 +292,10 @@ def load_peak_results_excel(path) -> list[PeakDatum]:
         actual = _as_float(metadata.get("actual_angle_deg"))
         target = _as_float(metadata.get("target_angle_deg"))
         mechanical_angle = actual if actual is not None else target
+        metadata["mechanical_angle_used_source"] = (
+            "actual_angle_readback" if actual is not None else
+            "target_angle_fallback" if target is not None else "missing"
+        )
         waveplate_type = str(metadata.get("waveplate_type") or "").strip()
 
         range_name = (

@@ -311,6 +311,148 @@ def suggest_peak_center(
     return float((lower + upper) / 2.0)
 
 
+def _estimate_peak_amplitude_initial(
+    record: Chi2ChannelRecord,
+    center: float,
+    gamma_initial: float,
+    lower: float | None = None,
+    upper: float | None = None,
+) -> float:
+    """Estimate a channel-specific oscillator A scale from local |chi| contrast.
+
+    Since the input is |chi_eff|^2, the complex oscillator amplitude and phase
+    cannot be uniquely recovered from this one real-valued trace.  We therefore
+    use the local contrast in |chi_eff| as a scale estimate and multiply it by
+    the initial HWHM, matching A's chi_eff * cm^-1 unit.
+    """
+
+    x, y = _finite_xy(record.ir_wavenumber_cm, record.chi2)
+    if lower is not None:
+        range_mask = x >= float(lower)
+        x, y = x[range_mask], y[range_mask]
+    if upper is not None:
+        range_mask = x <= float(upper)
+        x, y = x[range_mask], y[range_mask]
+    if x.size < 3:
+        return 1.0
+
+    valid = y >= 0.0
+    x = x[valid]
+    y = y[valid]
+    if x.size < 3:
+        return 1.0
+
+    chi_magnitude = np.sqrt(y)
+    diffs = np.diff(x)
+    diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
+    step = float(np.nanmedian(diffs)) if diffs.size else 0.0
+    gamma = float(gamma_initial)
+    if not np.isfinite(gamma) or gamma <= 0.0:
+        gamma = 10.0
+
+    distance = np.abs(x - float(center))
+    central_half_width = max(0.5 * gamma, 2.0 * step)
+    central = chi_magnitude[distance <= central_half_width]
+    sideband = chi_magnitude[
+        (distance >= max(1.5 * gamma, 3.0 * step))
+        & (distance <= max(4.0 * gamma, 8.0 * step))
+    ]
+
+    if central.size:
+        # A high percentile is less sensitive than a single maximum to cosmic/noisy points.
+        central_level = float(np.nanpercentile(central, 85.0))
+    elif x[0] <= center <= x[-1]:
+        central_level = float(np.interp(float(center), x, chi_magnitude))
+    else:
+        central_level = float(np.nanpercentile(chi_magnitude, 90.0))
+
+    if sideband.size >= 3:
+        local_baseline = float(np.nanmedian(sideband))
+    else:
+        local_radius = max(4.0 * gamma, 8.0 * step)
+        local = chi_magnitude[distance <= local_radius]
+        if local.size >= 4:
+            local_baseline = float(np.nanpercentile(local, 25.0))
+        else:
+            local_baseline = float(np.nanpercentile(chi_magnitude, 25.0))
+
+    contrast = abs(central_level - local_baseline)
+    global_range = float(
+        np.nanpercentile(chi_magnitude, 95.0)
+        - np.nanpercentile(chi_magnitude, 10.0)
+    )
+    if np.isfinite(global_range) and global_range > 0.0:
+        # If this channel has a weak/noisy feature at the common center, retain
+        # a conservative fraction of its overall dynamic range as a fallback.
+        contrast = max(contrast, 0.10 * global_range)
+
+    if not np.isfinite(contrast) or contrast <= 0.0:
+        contrast = max(float(np.nanpercentile(chi_magnitude, 95.0)) * 0.05, 1.0e-7)
+
+    # |chi| contrast has units of effective chi; multiplying by HWHM gives A's unit.
+    return float(np.clip(gamma * contrast, 1.0e-6, 1.0e12))
+
+
+def summarize_amplitude_initials(
+    estimates: list[float] | tuple[float, ...],
+    *,
+    fallback: float = 1.0,
+) -> float:
+    """Reduce per-channel amplitude estimates to one robust shared oscillator seed.
+
+    Only finite, strictly positive estimates contribute. The median limits the
+    influence of a single unusually bright/noisy channel. If no valid estimate
+    exists, a finite positive fallback is returned.
+    """
+    valid = []
+    for raw in estimates:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(value) and value > 0:
+            valid.append(value)
+    if valid:
+        return float(np.median(np.asarray(valid, dtype=float)))
+    try:
+        fallback_value = float(fallback)
+    except (TypeError, ValueError):
+        fallback_value = 1.0
+    if not np.isfinite(fallback_value) or fallback_value <= 0:
+        fallback_value = 1.0
+    return fallback_value
+
+
+def suggest_peak_initials(
+    records: list[Chi2ChannelRecord],
+    lower: float,
+    upper: float,
+    existing_centers: list[float] | None = None,
+    *,
+    gamma_initial: float = 10.0,
+    amplitude_records: list[Chi2ChannelRecord] | None = None,
+) -> tuple[float, list[float]]:
+    """Guess a new oscillator's center and per-channel A initial values.
+
+    The center uses the same cross-channel normalized peak-search routine as
+    :func:`suggest_peak_center`.  Amplitudes are estimated independently from
+    each channel around that shared center.  The returned amplitude list follows
+    ``amplitude_records`` order (or ``records`` order when omitted), allowing
+    the GUI to preserve its row-to-record mapping even before all channels are
+    selected for fitting.
+    """
+
+    center = suggest_peak_center(records, lower, upper, existing_centers)
+    source_records = list(records if amplitude_records is None else amplitude_records)
+    amplitudes = [
+        _estimate_peak_amplitude_initial(
+            record, center, gamma_initial, lower=lower, upper=upper
+        )
+        for record in source_records
+    ]
+    return float(center), amplitudes
+
+
 def parse_engineering_number(text: Any) -> float:
     """解析普通小数或科学计数法，例如 0.01 / 1E-2 / 2.4e3。"""
     value = float(str(text).strip())
@@ -748,22 +890,25 @@ def _validate_fit_config(records: list[Chi2ChannelRecord], config: dict[str, Any
     if not (np.isfinite(fit_lower) and np.isfinite(fit_upper) and fit_lower < fit_upper):
         raise ValueError("拟合范围必须满足：下限 < 上限，且两者均为有限数")
 
-    amp_lower = float(config.get("amplitude_lower", 0.0))
-    amp_upper = float(config.get("amplitude_upper", 1.0e12))
+    # 旧版配置使用全局振幅/相位 Bounds；新版配置优先读取每个振子的独立 Bounds。
+    legacy_amp_lower = float(config.get("amplitude_lower", 0.0))
+    legacy_amp_upper = float(config.get("amplitude_upper", 1.0e12))
+    legacy_phase_lower = float(config.get("phase_lower_deg", -180.0))
+    legacy_phase_upper = float(config.get("phase_upper_deg", 180.0))
     nr_lower = float(config.get("nr_amplitude_lower", 0.0))
     nr_upper = float(config.get("nr_amplitude_upper", 1.0e12))
-    phase_lower = float(config.get("phase_lower_deg", -180.0))
-    phase_upper = float(config.get("phase_upper_deg", 180.0))
-    if not (np.isfinite(amp_lower) and np.isfinite(amp_upper) and 0 <= amp_lower < amp_upper):
-        raise ValueError("振子振幅 Bounds 必须满足 0 ≤ 下限 < 上限")
     if not (np.isfinite(nr_lower) and np.isfinite(nr_upper) and 0 <= nr_lower < nr_upper):
         raise ValueError("非共振振幅 Bounds 必须满足 0 ≤ 下限 < 上限")
-    if not (np.isfinite(phase_lower) and np.isfinite(phase_upper) and phase_lower < phase_upper):
-        raise ValueError("相位 Bounds 必须满足下限 < 上限")
 
     oscillators = list(config.get("oscillators") or [])
     if not oscillators:
         raise ValueError("至少需要添加一个振子")
+    if any("amplitude_lower" not in osc or "amplitude_upper" not in osc for osc in oscillators):
+        if not (np.isfinite(legacy_amp_lower) and np.isfinite(legacy_amp_upper) and 0 <= legacy_amp_lower < legacy_amp_upper):
+            raise ValueError("旧版全局振子振幅 Bounds 必须满足 0 ≤ 下限 < 上限")
+    if any("phase_lower_deg" not in osc or "phase_upper_deg" not in osc for osc in oscillators):
+        if not (np.isfinite(legacy_phase_lower) and np.isfinite(legacy_phase_upper) and legacy_phase_lower < legacy_phase_upper):
+            raise ValueError("旧版全局相位 Bounds 必须满足下限 < 上限")
     for index, osc in enumerate(oscillators, start=1):
         c_lo, c_hi = float(osc["center_lower"]), float(osc["center_upper"])
         c_init = float(osc.get("center_initial", np.nan))
@@ -781,6 +926,26 @@ def _validate_fit_config(records: list[Chi2ChannelRecord], config: dict[str, Any
             raise ValueError(f"振子 {index} 的峰位模式无效")
         if osc.get("gamma_mode") not in {"linked", "free", "fixed"}:
             raise ValueError(f"振子 {index} 的 HWHM 模式无效")
+        amplitude_mode = str(osc.get("amplitude_mode", "free"))
+        phase_mode = str(osc.get("phase_mode", "free"))
+        if amplitude_mode not in {"free", "fixed"}:
+            raise ValueError(f"振子 {index} 的振幅模式必须为 Free 或 Fixed")
+        if phase_mode not in {"free", "fixed"}:
+            raise ValueError(f"振子 {index} 的相位模式必须为 Free 或 Fixed")
+        a_lo = float(osc.get("amplitude_lower", legacy_amp_lower))
+        a_hi = float(osc.get("amplitude_upper", legacy_amp_upper))
+        p_lo = float(osc.get("phase_lower_deg", legacy_phase_lower))
+        p_hi = float(osc.get("phase_upper_deg", legacy_phase_upper))
+        if not (np.isfinite(a_lo) and np.isfinite(a_hi) and 0 <= a_lo < a_hi):
+            raise ValueError(f"振子 {index} 的振幅 Bounds 必须满足 0 ≤ 下限 < 上限")
+        if not (np.isfinite(p_lo) and np.isfinite(p_hi) and p_lo < p_hi):
+            raise ValueError(f"振子 {index} 的相位 Bounds 必须满足下限 < 上限")
+        a_init = float(osc.get("amplitude_initial", 1.0))
+        p_init = float(osc.get("phase_initial_deg", 0.0))
+        if not np.isfinite(a_init) or a_init < 0:
+            raise ValueError(f"振子 {index} 的振幅初值必须是大于或等于 0 的有限数")
+        if not np.isfinite(p_init):
+            raise ValueError(f"振子 {index} 的相位初值必须是有限数")
         if osc.get("center_mode") != "fixed" and not c_lo <= c_init <= c_hi:
             raise ValueError(f"振子 {index} 的峰位初值必须位于 Bounds 内")
         if osc.get("gamma_mode") != "fixed" and not g_lo <= g_init <= g_hi:
@@ -810,12 +975,21 @@ def _validate_fit_config(records: list[Chi2ChannelRecord], config: dict[str, Any
             raise ValueError(f"通道 {channel} 的非共振振幅初值必须位于 Bounds 内")
         peak_values = list(initial.get("peaks") or [])
         for peak_index, values in enumerate(peak_values[:len(oscillators)], start=1):
-            amplitude = float(values.get("amplitude", 0.0))
-            phase = float(values.get("phase_deg", 0.0))
-            if not np.isfinite(amplitude) or not amp_lower <= amplitude <= amp_upper:
-                raise ValueError(f"通道 {channel} 的 Peak {peak_index} 振幅初值必须位于 Bounds 内")
-            if not np.isfinite(phase) or not phase_lower <= phase <= phase_upper:
-                raise ValueError(f"通道 {channel} 的 Peak {peak_index} 相位初值必须位于 Bounds 内")
+            osc = oscillators[peak_index - 1]
+            amplitude = float(values.get("amplitude", osc.get("amplitude_initial", 1.0)))
+            phase = float(values.get("phase_deg", osc.get("phase_initial_deg", 0.0)))
+            a_lo = float(osc.get("amplitude_lower", legacy_amp_lower))
+            a_hi = float(osc.get("amplitude_upper", legacy_amp_upper))
+            p_lo = float(osc.get("phase_lower_deg", legacy_phase_lower))
+            p_hi = float(osc.get("phase_upper_deg", legacy_phase_upper))
+            if not np.isfinite(amplitude) or amplitude < 0:
+                raise ValueError(f"通道 {channel} 的 Peak {peak_index} 振幅初值必须是大于或等于 0 的有限数")
+            if not np.isfinite(phase):
+                raise ValueError(f"通道 {channel} 的 Peak {peak_index} 相位初值必须是有限数")
+            if str(osc.get("amplitude_mode", "free")) == "free" and not a_lo <= amplitude <= a_hi:
+                raise ValueError(f"通道 {channel} 的 Peak {peak_index} 振幅初值不在该振子的 Bounds 内")
+            if str(osc.get("phase_mode", "free")) == "free" and not p_lo <= phase <= p_hi:
+                raise ValueError(f"通道 {channel} 的 Peak {peak_index} 相位初值不在该振子的 Bounds 内")
 
 
 def _termination_reason_zh(status: int, message: str = "") -> str:
@@ -902,8 +1076,25 @@ def fit_global_chi2(
     records = [record.copy() for record in records]
     _validate_fit_config(records, config)
     channels = [record.channel for record in records]
-    oscillators = list(config.get("oscillators") or [])
+    oscillators = [dict(item) for item in (config.get("oscillators") or [])]
     channel_initials = dict(config.get("channel_initials") or {})
+    # 将各通道振幅/相位初值映射到振子参数规格中，使它们与峰位、HWHM、σ
+    # 使用相同的参数注册、Fixed 取值和 Free 优化变量管理接口。
+    for peak_index, osc in enumerate(oscillators):
+        amplitude_initials = {}
+        phase_initials = {}
+        for channel in channels:
+            channel_values = dict(channel_initials.get(channel) or {})
+            peaks = list(channel_values.get("peaks") or [])
+            peak_values = peaks[peak_index] if peak_index < len(peaks) else {}
+            amplitude_initials[channel] = float(
+                peak_values.get("amplitude", osc.get("amplitude_initial", 1.0))
+            )
+            phase_initials[channel] = float(
+                peak_values.get("phase_deg", osc.get("phase_initial_deg", 0.0))
+            )
+        osc["amplitude_initials"] = amplitude_initials
+        osc["phase_initials"] = phase_initials
     fit_lower = float(config["fit_lower"])
     fit_upper = float(config["fit_upper"])
     equal_weight = bool(config.get("equal_channel_weight", True))
@@ -940,58 +1131,116 @@ def fit_global_chi2(
         lower_bounds.append(lower)
         upper_bounds.append(upper)
 
-    # 峰位 / Lorentzian HWHM / Voigt Gaussian σ 的 Linked / Free / Fixed 参数结构。
+    # 所有振子参数共用同一套 Linked / Free / Fixed 参数注册机制。
+    # 振幅和相位仅允许 Free / Fixed；其初值按通道从 channel_initials 读取。
+    def register_mode_parameter(
+        kind: str,
+        peak_index: int,
+        mode: str,
+        values: dict,
+        default_value: float,
+        lower: float,
+        upper: float,
+        target_channels: list[str] | None = None,
+    ):
+        mode = str(mode)
+        if mode == "linked":
+            value = values.get(channels[0], default_value)
+            add_parameter((kind, peak_index, None), value, lower, upper)
+        elif mode == "free":
+            for channel in (target_channels if target_channels is not None else channels):
+                add_parameter(
+                    (kind, peak_index, channel),
+                    values.get(channel, default_value),
+                    lower,
+                    upper,
+                )
+        elif mode == "fixed":
+            return
+        else:
+            raise ValueError(f"参数 {kind} 的模式无效：{mode}")
+
+    # 保持前一正式版本原有优化变量的注册顺序，避免仅因统一管理机制而改变
+    # scipy 优化器接收到的参数向量排列及 Free 模式的数值行为。
     for peak_index, osc in enumerate(oscillators):
         parameter_specs = [
             ("center", "center_mode", "center_initials", "center_lower", "center_upper"),
             ("gamma", "gamma_mode", "gamma_initials", "gamma_lower", "gamma_upper"),
         ]
         if str(osc.get("line_shape", "lorentzian")).lower() == "voigt":
-            parameter_specs.append(("sigma", "sigma_mode", "sigma_initials", "sigma_lower", "sigma_upper"))
+            parameter_specs.append(
+                ("sigma", "sigma_mode", "sigma_initials", "sigma_lower", "sigma_upper")
+            )
         for kind, mode_key, value_key, lower_key, upper_key in parameter_specs:
-            mode = str(osc[mode_key])
-            values = dict(osc.get(value_key) or {})
-            default_value = float(osc.get(f"{kind}_initial", 0.0))
-            lo, hi = float(osc[lower_key]), float(osc[upper_key])
-            if mode == "linked":
-                value = values.get(channels[0], default_value)
-                add_parameter((kind, peak_index, None), value, lo, hi)
-            elif mode == "free":
-                for channel in channels:
-                    add_parameter((kind, peak_index, channel), values.get(channel, default_value), lo, hi)
-            elif mode == "fixed":
-                continue
+            register_mode_parameter(
+                kind=kind,
+                peak_index=peak_index,
+                mode=osc[mode_key],
+                values=dict(osc.get(value_key) or {}),
+                default_value=float(osc.get(f"{kind}_initial", 0.0)),
+                lower=float(osc[lower_key]),
+                upper=float(osc[upper_key]),
+            )
 
-    amp_lower = float(config.get("amplitude_lower", 0.0))
-    amp_upper = float(config.get("amplitude_upper", 1.0e12))
-    phase_lower = float(config.get("phase_lower_deg", -180.0))
-    phase_upper = float(config.get("phase_upper_deg", 180.0))
+    legacy_amp_lower = float(config.get("amplitude_lower", 0.0))
+    legacy_amp_upper = float(config.get("amplitude_upper", 1.0e12))
+    legacy_phase_lower = float(config.get("phase_lower_deg", -180.0))
+    legacy_phase_upper = float(config.get("phase_upper_deg", 180.0))
     nr_amp_lower = float(config.get("nr_amplitude_lower", 0.0))
     nr_amp_upper = float(config.get("nr_amplitude_upper", 1.0e12))
 
     fix_nr_phase = bool(config.get("fix_nr_phase", True))
     for channel in channels:
         initial = dict(channel_initials.get(channel) or {})
-        add_parameter(("nr_amplitude", None, channel), initial.get("nr_amplitude", 0.0), nr_amp_lower, nr_amp_upper)
+        add_parameter(
+            ("nr_amplitude", None, channel),
+            initial.get("nr_amplitude", 0.0),
+            nr_amp_lower,
+            nr_amp_upper,
+        )
         if not fix_nr_phase:
-            add_parameter(("nr_phase", None, channel), initial.get("nr_phase_deg", 0.0), phase_lower, phase_upper)
+            add_parameter(
+                ("nr_phase", None, channel),
+                initial.get("nr_phase_deg", 0.0),
+                legacy_phase_lower,
+                legacy_phase_upper,
+            )
         peak_values = list(initial.get("peaks") or [])
         for peak_index, osc in enumerate(oscillators):
-            values = peak_values[peak_index] if peak_index < len(peak_values) else {}
-            add_parameter(("amplitude", peak_index, channel), values.get("amplitude", osc.get("amplitude_initial", 1.0)), amp_lower, amp_upper)
-            add_parameter(("phase", peak_index, channel), values.get("phase_deg", osc.get("phase_initial_deg", 0.0)), phase_lower, phase_upper)
+            register_mode_parameter(
+                kind="amplitude",
+                peak_index=peak_index,
+                mode=str(osc.get("amplitude_mode", "free")),
+                values=dict(osc.get("amplitude_initials") or {}),
+                default_value=float(osc.get("amplitude_initial", 1.0)),
+                lower=float(osc.get("amplitude_lower", legacy_amp_lower)),
+                upper=float(osc.get("amplitude_upper", legacy_amp_upper)),
+                target_channels=[channel],
+            )
+            register_mode_parameter(
+                kind="phase",
+                peak_index=peak_index,
+                mode=str(osc.get("phase_mode", "free")),
+                values=dict(osc.get("phase_initials") or {}),
+                default_value=float(osc.get("phase_initial_deg", 0.0)),
+                lower=float(osc.get("phase_lower_deg", legacy_phase_lower)),
+                upper=float(osc.get("phase_upper_deg", legacy_phase_upper)),
+                target_channels=[channel],
+            )
 
     name_index = {key: idx for idx, key in enumerate(names)}
 
     def parameter_value(vector, kind: str, peak_index: int | None, channel: str | None):
-        if peak_index is not None and kind in {"center", "gamma", "sigma"}:
+        if peak_index is not None:
             osc = oscillators[peak_index]
-            mode = str(osc[f"{kind}_mode"])
-            if mode == "fixed":
-                values = dict(osc.get(f"{kind}_initials") or {})
-                return float(values.get(channel, osc.get(f"{kind}_initial", 0.0)))
-            key = (kind, peak_index, None if mode == "linked" else channel)
-            return float(vector[name_index[key]])
+            mode_key = f"{kind}_mode"
+            if mode_key in osc:
+                mode = str(osc[mode_key])
+                if mode == "fixed":
+                    values = dict(osc.get(f"{kind}_initials") or {})
+                    return float(values.get(channel, osc.get(f"{kind}_initial", 0.0)))
+                key = (kind, peak_index, None if mode == "linked" else channel)
+                return float(vector[name_index[key]])
         if kind == "nr_phase" and fix_nr_phase:
             return 0.0
         return float(vector[name_index[(kind, peak_index, channel)]])
@@ -1145,6 +1394,12 @@ def fit_global_chi2(
             "center_mode": osc["center_mode"],
             "gamma_mode": osc["gamma_mode"],
             "sigma_mode": osc.get("sigma_mode", "fixed") if line_shape == "voigt" else "n/a",
+            "amplitude_mode": osc.get("amplitude_mode", "free"),
+            "amplitude_lower": float(osc.get("amplitude_lower", config.get("amplitude_lower", 0.0))),
+            "amplitude_upper": float(osc.get("amplitude_upper", config.get("amplitude_upper", 1.0e12))),
+            "phase_mode": osc.get("phase_mode", "free"),
+            "phase_lower_deg": float(osc.get("phase_lower_deg", config.get("phase_lower_deg", -180.0))),
+            "phase_upper_deg": float(osc.get("phase_upper_deg", config.get("phase_upper_deg", 180.0))),
             "center_by_channel": {},
             "gamma_by_channel": {},
             "sigma_by_channel": {},
@@ -1314,6 +1569,12 @@ def export_fit_package(
                     "Center Mode": osc["center_mode"],
                     "Gamma Mode": osc["gamma_mode"],
                     "Sigma Mode": osc.get("sigma_mode", "n/a"),
+                    "Amplitude Mode": osc.get("amplitude_mode", "free"),
+                    "Amplitude Lower": osc.get("amplitude_lower", config.get("amplitude_lower", 0.0)),
+                    "Amplitude Upper": osc.get("amplitude_upper", config.get("amplitude_upper", 1.0e12)),
+                    "Phase Mode": osc.get("phase_mode", "free"),
+                    "Phase Lower (deg)": osc.get("phase_lower_deg", config.get("phase_lower_deg", -180.0)),
+                    "Phase Upper (deg)": osc.get("phase_upper_deg", config.get("phase_upper_deg", 180.0)),
                 }
             )
 

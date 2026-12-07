@@ -7,6 +7,8 @@ from PySide6.QtCore import QThread, Signal
 
 from utils.output_paths import unique_output_file
 
+from processing.spe_reader import read_spe_laser_line_nm
+
 from utils.acquisition_metadata import (
     append_manifest,
     discard_backups,
@@ -14,6 +16,7 @@ from utils.acquisition_metadata import (
     restore_backups,
     utc_local_timestamp,
     write_json_atomic,
+    reconcile_acquisition_nir_metadata,
 )
 
 
@@ -80,6 +83,28 @@ class NumberedAcquisitionThread(QThread):
                     )
 
                 expected_file = output_folder / f"{base_name}.spe"
+                # 从 LightField 实际生成的 SPE XML 读取 Laser Line，写入 sidecar。
+                # 读取失败不影响已经完成的原始采集，但会明确记录警告。
+                try:
+                    laser_line = read_spe_laser_line_nm(actual_file)
+                    nir_message = reconcile_acquisition_nir_metadata(
+                        metadata,
+                        laser_line,
+                    )
+                    if nir_message:
+                        self._log(nir_message)
+                except Exception as laser_exc:
+                    nir_message = reconcile_acquisition_nir_metadata(
+                        metadata,
+                        None,
+                    )
+                    self._log(
+                        "警告：无法从 SPE 读取 Laser Line："
+                        f"{type(laser_exc).__name__}: {laser_exc}"
+                    )
+                    if nir_message:
+                        self._log(nir_message)
+
                 metadata_path = actual_file.with_suffix(".json")
                 metadata["metadata_file"] = str(metadata_path)
                 write_json_atomic(metadata_path, metadata)

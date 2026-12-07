@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from decimal import Decimal, ROUND_HALF_UP
+import math
 from pathlib import Path
 import shutil
 import tempfile
@@ -9,7 +10,6 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
-    QFileDialog,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -27,9 +27,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.widgets.button_styles import (
+    style_primary_action_button,
+    style_safe_exit_button,
+)
+
+from gui.widgets.scroll_layout import configure_page_scroll_area
+
+from gui.widgets.file_dialogs import get_existing_directory
+
 from gui.acquisition_thread import (
     NumberedAcquisitionThread,
     StopAcquisitionThread,
+)
+from gui.widgets.ui_layouts import (
+    add_labeled_widget_row,
+    add_left_aligned_action_row,
+    add_safe_exit_footer,
 )
 from gui.widgets.log_panel import LogPanel
 from gui.widgets.message_boxes import ask_yes_no
@@ -70,7 +84,7 @@ class PaddedSpinBox(NoWheelSpinBox):
 
 
 class NumberedAcquisitionTab(QWidget):
-    """普通采谱（编号采谱）页面。"""
+    """普通采谱页面。"""
 
     acquisition_state_changed = Signal(bool)
     safe_exit_requested = Signal()
@@ -236,6 +250,8 @@ class NumberedAcquisitionTab(QWidget):
 
         self.manual_round_spin = PaddedSpinBox()
         self.manual_round_spin.setRange(1, 999)
+        self.auto_round_start_spin.setFixedWidth(84)
+        self.manual_round_spin.setFixedWidth(84)
         self.auto_round_label = QLabel("下一轮编号：01")
 
         # 结构化命名
@@ -243,20 +259,25 @@ class NumberedAcquisitionTab(QWidget):
         self.include_background_check.setChecked(False)
         self.background_combo = NoWheelComboBox()
         self.background_combo.addItems(["NIR BG", "IR BG"])
+        self.background_combo.setFixedWidth(140)
 
         self.include_polarization_check = QCheckBox("包含")
         self.include_polarization_check.setChecked(False)
         self.polarization_combo = NoWheelComboBox()
         self.polarization_combo.setEditable(True)
         self.polarization_combo.addItems(self.POLARIZATION_OPTIONS)
+        self.polarization_combo.setFixedWidth(150)
 
         self.include_sample_check = QCheckBox("包含")
         self.include_sample_check.setChecked(False)
         self.sample_edit = QLineEdit()
+        # 实验对象名称允许适度偏长，但不随窗口最大化而无限扩展。
+        self.sample_edit.setFixedWidth(840)
 
         self.include_grating_check = QCheckBox("包含")
         self.include_grating_check.setChecked(False)
         self.grating_edit = QLineEdit()
+        self.grating_edit.setFixedWidth(220)
         self.sync_grating_button = QPushButton("从第一页同步")
         self.sync_grating_button.setFixedWidth(112)
 
@@ -267,7 +288,9 @@ class NumberedAcquisitionTab(QWidget):
         self.ir_power_spin.setDecimals(1)
         self.ir_power_spin.setSingleStep(0.1)
         self.ir_power_spin.setSuffix(" mW")
+        self.ir_power_spin.setFixedWidth(150)
         self.ir_power_location_edit = QLineEdit()
+        self.ir_power_location_edit.setFixedWidth(180)
 
         self.include_ir_wavenumber_check = QCheckBox("包含")
         self.include_ir_wavenumber_check.setChecked(False)
@@ -275,6 +298,7 @@ class NumberedAcquisitionTab(QWidget):
         self.ir_wavenumber_spin.setRange(1, 100000)
         self.ir_wavenumber_spin.setSingleStep(10)
         self.ir_wavenumber_spin.setSuffix(" cm⁻¹")
+        self.ir_wavenumber_spin.setFixedWidth(180)
         self.sync_ir_wavenumber_button = QPushButton("从第一页同步")
         self.sync_ir_wavenumber_button.setFixedWidth(112)
 
@@ -285,18 +309,34 @@ class NumberedAcquisitionTab(QWidget):
         self.nir_power_spin.setDecimals(1)
         self.nir_power_spin.setSingleStep(0.1)
         self.nir_power_spin.setSuffix(" mW")
+        self.nir_power_spin.setFixedWidth(150)
         self.nir_power_location_edit = QLineEdit()
+        self.nir_power_location_edit.setFixedWidth(180)
+
+        self.include_od_check = QCheckBox("包含")
+        self.include_od_check.setChecked(False)
+        self.od_value_edit = QLineEdit()
+        self.od_value_edit.setFixedWidth(140)
+        self.od_value_edit.setPlaceholderText("填写 OD 数值")
+
+        self.include_filter_check = QCheckBox("包含")
+        self.include_filter_check.setChecked(False)
+        self.filter_value_edit = QLineEdit()
+        self.filter_value_edit.setFixedWidth(180)
+        self.filter_value_edit.setPlaceholderText("填写滤光片标识")
 
         self.include_delay_check = QCheckBox("包含")
         self.include_delay_check.setChecked(False)
         self.delay_spin = NoWheelDoubleSpinBox()
         self.delay_spin.setRange(-1000000.0, 1000000.0)
         self.delay_spin.setDecimals(3)
+        self.delay_spin.setFixedWidth(150)
 
         self.include_summary_check = QCheckBox("包含")
         self.include_summary_check.setChecked(True)
         self.summary_preview = QLineEdit()
         self.summary_preview.setReadOnly(True)
+        self.summary_preview.setFixedWidth(280)
 
         # 自由命名
         self.free_suffix_edit = QLineEdit()
@@ -331,39 +371,10 @@ class NumberedAcquisitionTab(QWidget):
         self.preview_warning.setStyleSheet("color: #c62828;")
 
         self.start_button = QPushButton("开始编号采谱")
-        self.start_button.setStyleSheet(
-            """
-            QPushButton {
-                background-color: #2e7d32;
-                color: white;
-                font-size: 12pt;
-                font-weight: bold;
-                padding: 10px 20px;
-                border-radius: 6px;
-            }
-            QPushButton:hover { background-color: #1b5e20; }
-            QPushButton:disabled {
-                background-color: #bdbdbd;
-                color: #eeeeee;
-            }
-            """
-        )
+        style_primary_action_button(self.start_button)
 
         self.safe_exit_button = QPushButton("安全退出并释放资源")
-        self.safe_exit_button.setStyleSheet(
-            """
-            QPushButton {
-                background-color: #c62828;
-                color: white;
-                font-size: 11.25pt;
-                font-weight: bold;
-                padding: 8px 14px;
-                border-radius: 6px;
-            }
-            QPushButton:hover { background-color: #b71c1c; }
-            QPushButton:pressed { background-color: #8e0000; }
-            """
-        )
+        style_safe_exit_button(self.safe_exit_button)
         self.safe_exit_button.setToolTip(
             "释放 LightField 和 Kinesis 资源。采谱过程中请先使用 STOP。"
         )
@@ -375,7 +386,6 @@ class NumberedAcquisitionTab(QWidget):
         self.progress_bar.hide()
 
         self.log_panel = LogPanel()
-        self.log_panel.setMinimumHeight(180)
 
     # ================================================================
     # 布局
@@ -384,10 +394,11 @@ class NumberedAcquisitionTab(QWidget):
     def _build_ui(self):
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(8, 8, 8, 8)
+        outer_layout.setSpacing(8)
 
         header_layout = QHBoxLayout()
         title_layout = QVBoxLayout()
-        title = QLabel("普通采谱（编号采谱）")
+        title = QLabel("普通采谱")
         title.setStyleSheet("font-size: 14.25pt; font-weight: bold;")
         subtitle = QLabel(
             "设置 LightField 采谱参数、双编号和文件名后执行一次采谱。"
@@ -395,11 +406,10 @@ class NumberedAcquisitionTab(QWidget):
         title_layout.addWidget(title)
         title_layout.addWidget(subtitle)
         header_layout.addLayout(title_layout)
-        header_layout.addStretch()
-        header_layout.addWidget(self.start_button)
-        header_layout.addSpacing(8)
-        header_layout.addWidget(self.stop_button)
         outer_layout.addLayout(header_layout)
+        add_left_aligned_action_row(
+            outer_layout, [self.start_button, self.stop_button], spacing=8, top_margin=0
+        )
 
         status_layout = QHBoxLayout()
         status_layout.addWidget(self.connection_status)
@@ -409,11 +419,7 @@ class NumberedAcquisitionTab(QWidget):
         outer_layout.addLayout(status_layout)
 
         scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        scroll.setStyleSheet("QScrollArea { border: none; }")
+        configure_page_scroll_area(scroll)
 
         self.scroll_content = QWidget()
         content_layout = QVBoxLayout(self.scroll_content)
@@ -432,10 +438,7 @@ class NumberedAcquisitionTab(QWidget):
         scroll.setWidget(self.scroll_content)
         outer_layout.addWidget(scroll, 1)
 
-        safe_exit_layout = QHBoxLayout()
-        safe_exit_layout.setContentsMargins(4, 0, 4, 0)
-        safe_exit_layout.addWidget(self.safe_exit_button)
-        outer_layout.addLayout(safe_exit_layout)
+        add_safe_exit_footer(outer_layout, self.safe_exit_button)
 
     @staticmethod
     def _apply_group_title_style(group):
@@ -463,47 +466,54 @@ class NumberedAcquisitionTab(QWidget):
     def _build_acquisition_group(self):
         group = QGroupBox("LightField 采谱参数")
         self._apply_group_title_style(group)
-        layout = QGridLayout(group)
+        layout = QVBoxLayout(group)
+        layout.setSpacing(7)
 
-        layout.addWidget(QLabel("Shutter 模式："), 0, 0)
-        layout.addWidget(self.shutter_combo, 0, 1)
+        shutter_row = QHBoxLayout()
+        shutter_row.addWidget(QLabel("Shutter 模式："))
+        shutter_row.addWidget(self.shutter_combo)
+        shutter_row.addStretch(1)
+        layout.addLayout(shutter_row)
 
-        layout.addWidget(QLabel("单次曝光时间："), 1, 0)
-        layout.addWidget(self.exposure_spin, 1, 1)
+        exposure_row = QHBoxLayout()
+        exposure_row.addWidget(QLabel("单次曝光时间："))
+        exposure_row.addWidget(self.exposure_spin)
         exposure_note = QLabel(
             "这里始终表示 LightField 中每一次曝光的时间，"
             "不是一个最终 frame 的累计曝光时间。"
         )
         exposure_note.setWordWrap(True)
-        layout.addWidget(exposure_note, 1, 2, 1, 3)
+        exposure_row.addWidget(exposure_note, 1)
+        layout.addLayout(exposure_row)
 
-        layout.addWidget(QLabel("每帧曝光次数："), 2, 0)
-        layout.addWidget(self.exposures_per_frame_spin, 2, 1)
-        layout.addWidget(QLabel("组合方式："), 2, 2)
-        layout.addWidget(self.combination_combo, 2, 3)
-        layout.addWidget(QLabel("最终保存帧数："), 2, 4)
-        layout.addWidget(self.frames_spin, 2, 5)
+        frame_row = QHBoxLayout()
+        frame_row.addWidget(QLabel("每帧曝光次数："))
+        frame_row.addWidget(self.exposures_per_frame_spin)
+        frame_row.addSpacing(12)
+        frame_row.addWidget(QLabel("组合方式："))
+        frame_row.addWidget(self.combination_combo)
+        frame_row.addSpacing(12)
+        frame_row.addWidget(QLabel("最终保存帧数："))
+        frame_row.addWidget(self.frames_spin)
+        frame_row.addStretch(1)
+        layout.addLayout(frame_row)
 
         combination_note = QLabel(
             "Average 表示将多次曝光的对应像素求平均后保存为一个 frame；"
             "Sum 表示将多次曝光的对应像素求和后保存为一个 frame。"
         )
         combination_note.setWordWrap(True)
-        layout.addWidget(combination_note, 3, 0, 1, 6)
+        layout.addWidget(combination_note)
 
         cosmic_warning = QLabel(
-            "* 数据处理提示：使用 Average 会降低单次宇宙射线尖峰的显著程度；"
-            "单一 frame 在自动判定宇宙射线时也更容易出现误判。"
-            "Sum 和 Average 都会将多次原始曝光合并为一个最终 frame，"
-            "因此如需后续可靠识别和去除宇宙射线，建议将每帧曝光次数设为 1，"
-            "并保存多个独立 frame。"
+            "* 数据处理提示：Average 会降低宇宙射线尖峰的显著程度，单个 frame 也更容易出现误判。"
+            "如需可靠识别和去除宇宙射线，建议每帧曝光次数设为 1，并保存多个独立 frame。"
         )
         cosmic_warning.setWordWrap(True)
         cosmic_warning.setStyleSheet("color: #c62828;")
-        layout.addWidget(cosmic_warning, 4, 0, 1, 6)
+        layout.addWidget(cosmic_warning)
 
-        layout.addWidget(QLabel("命名中的采谱摘要："), 5, 0)
-        layout.addWidget(self.acquisition_summary_label, 5, 1, 1, 5)
+        add_labeled_widget_row(layout, "命名中的采谱摘要：", self.acquisition_summary_label)
 
         return group
 
@@ -623,41 +633,24 @@ class NumberedAcquisitionTab(QWidget):
             0,
         )
 
-        layout.addWidget(
-            self.auto_round_radio,
-            4,
-            1,
-        )
+        # 编号输入采用独立的紧凑水平行，避免 Grid 的弹性列把 SpinBox 拉宽。
+        auto_round_row = QHBoxLayout()
+        auto_round_row.setSpacing(8)
+        auto_round_row.addWidget(self.auto_round_radio)
+        auto_round_row.addSpacing(12)
+        auto_round_row.addWidget(QLabel("起始编号："))
+        auto_round_row.addWidget(self.auto_round_start_spin)
+        auto_round_row.addWidget(self.auto_round_label)
+        auto_round_row.addStretch(1)
+        layout.addLayout(auto_round_row, 4, 1, 1, 5)
 
-        layout.addWidget(
-            QLabel("起始编号："),
-            4,
-            2,
-        )
-
-        layout.addWidget(
-            self.auto_round_start_spin,
-            4,
-            3,
-        )
-
-        layout.addWidget(
-            self.auto_round_label,
-            4,
-            4,
-        )
-
-        layout.addWidget(
-            self.manual_round_radio,
-            5,
-            1,
-        )
-
-        layout.addWidget(
-            self.manual_round_spin,
-            5,
-            2,
-        )
+        manual_round_row = QHBoxLayout()
+        manual_round_row.setSpacing(8)
+        manual_round_row.addWidget(self.manual_round_radio)
+        manual_round_row.addSpacing(12)
+        manual_round_row.addWidget(self.manual_round_spin)
+        manual_round_row.addStretch(1)
+        layout.addLayout(manual_round_row, 5, 1, 1, 5)
 
         # 让主要内容区域占据多余宽度
         layout.setColumnStretch(2, 1)
@@ -674,7 +667,10 @@ class NumberedAcquisitionTab(QWidget):
 
         structured_tab = QWidget()
         structured_layout = QGridLayout(structured_tab)
-        structured_layout.setColumnStretch(2, 1)
+        # 内容列保持由控件尺寸决定；将剩余宽度交给说明列。
+        # 避免窗口最大化时把测量位置等控件推到最右侧。
+        structured_layout.setColumnStretch(2, 0)
+        structured_layout.setColumnStretch(3, 1)
 
         headers = ["是否填写", "词组", "内容", "说明"]
         for column, text in enumerate(headers):
@@ -709,8 +705,11 @@ class NumberedAcquisitionTab(QWidget):
         structured_layout.addWidget(self.include_grating_check, 4, 0)
         structured_layout.addWidget(QLabel("Grating"), 4, 1)
         grating_box = QHBoxLayout()
-        grating_box.addWidget(self.grating_edit)
-        grating_box.addWidget(self.sync_grating_button)
+        grating_box.setContentsMargins(0, 0, 0, 0)
+        grating_box.setSpacing(6)
+        grating_box.addWidget(self.grating_edit, 0, Qt.AlignmentFlag.AlignLeft)
+        grating_box.addWidget(self.sync_grating_button, 0, Qt.AlignmentFlag.AlignLeft)
+        grating_box.addStretch(1)
         structured_layout.addLayout(grating_box, 4, 2)
         structured_layout.addWidget(
             QLabel("可从第一页最近设置的 Grating 自动填入，也可手动修改。"),
@@ -720,9 +719,12 @@ class NumberedAcquisitionTab(QWidget):
         structured_layout.addWidget(self.include_ir_power_check, 5, 0)
         structured_layout.addWidget(QLabel("红外功率"), 5, 1)
         ir_power_box = QHBoxLayout()
+        ir_power_box.setContentsMargins(0, 0, 0, 0)
+        ir_power_box.setSpacing(6)
         ir_power_box.addWidget(self.ir_power_spin)
         ir_power_box.addWidget(QLabel("测量位置："))
         ir_power_box.addWidget(self.ir_power_location_edit)
+        ir_power_box.addStretch(1)
         structured_layout.addLayout(ir_power_box, 5, 2)
         structured_layout.addWidget(
             QLabel("填写 IR 功率及其测量位置说明。"), 5, 3
@@ -731,8 +733,11 @@ class NumberedAcquisitionTab(QWidget):
         structured_layout.addWidget(self.include_ir_wavenumber_check, 6, 0)
         structured_layout.addWidget(QLabel("红外中心波数"), 6, 1)
         ir_wavenumber_box = QHBoxLayout()
+        ir_wavenumber_box.setContentsMargins(0, 0, 0, 0)
+        ir_wavenumber_box.setSpacing(6)
         ir_wavenumber_box.addWidget(self.ir_wavenumber_spin)
         ir_wavenumber_box.addWidget(self.sync_ir_wavenumber_button)
+        ir_wavenumber_box.addStretch(1)
         structured_layout.addLayout(ir_wavenumber_box, 6, 2)
         structured_layout.addWidget(
             QLabel("可从第一页最近输入的红外中心波数自动填入。"), 6, 3
@@ -741,30 +746,47 @@ class NumberedAcquisitionTab(QWidget):
         structured_layout.addWidget(self.include_nir_power_check, 7, 0)
         structured_layout.addWidget(QLabel("近红外功率"), 7, 1)
         nir_power_box = QHBoxLayout()
+        nir_power_box.setContentsMargins(0, 0, 0, 0)
+        nir_power_box.setSpacing(6)
         nir_power_box.addWidget(self.nir_power_spin)
         nir_power_box.addWidget(QLabel("测量位置："))
         nir_power_box.addWidget(self.nir_power_location_edit)
+        nir_power_box.addStretch(1)
         structured_layout.addLayout(nir_power_box, 7, 2)
         structured_layout.addWidget(
             QLabel("填写 NIR 功率及其测量位置说明。"), 7, 3
         )
 
-        structured_layout.addWidget(self.include_delay_check, 8, 0)
-        structured_layout.addWidget(QLabel("Delay"), 8, 1)
-        structured_layout.addWidget(self.delay_spin, 8, 2)
+        structured_layout.addWidget(self.include_od_check, 8, 0)
+        structured_layout.addWidget(QLabel("光强滤光片"), 8, 1)
+        structured_layout.addWidget(self.od_value_edit, 8, 2)
         structured_layout.addWidget(
-            QLabel("填写本次实验的时间延迟。"), 8, 3
+            QLabel("可填写收集光路的 OD 标识。"), 8, 3
         )
 
-        structured_layout.addWidget(self.include_summary_check, 9, 0)
-        structured_layout.addWidget(QLabel("采谱参数摘要"), 9, 1)
-        structured_layout.addWidget(self.summary_preview, 9, 2)
+        structured_layout.addWidget(self.include_filter_check, 9, 0)
+        structured_layout.addWidget(QLabel("光谱滤光片"), 9, 1)
+        structured_layout.addWidget(self.filter_value_edit, 9, 2)
+        structured_layout.addWidget(
+            QLabel("可填写本次实验使用的光谱滤光片标识。"), 9, 3
+        )
+
+        structured_layout.addWidget(self.include_delay_check, 10, 0)
+        structured_layout.addWidget(QLabel("Delay"), 10, 1)
+        structured_layout.addWidget(self.delay_spin, 10, 2)
+        structured_layout.addWidget(
+            QLabel("填写本次实验的时间延迟。"), 10, 3
+        )
+
+        structured_layout.addWidget(self.include_summary_check, 11, 0)
+        structured_layout.addWidget(QLabel("采谱参数摘要"), 11, 1)
+        structured_layout.addWidget(self.summary_preview, 11, 2)
         summary_note = QLabel(
             "自动生成。最前面的时间始终是单次曝光时间；"
             "建议保留，以便缺少元数据时自动识别。"
         )
         summary_note.setWordWrap(True)
-        structured_layout.addWidget(summary_note, 9, 3)
+        structured_layout.addWidget(summary_note, 11, 3)
 
         free_tab = QWidget()
         free_layout = QVBoxLayout(free_tab)
@@ -799,10 +821,8 @@ class NumberedAcquisitionTab(QWidget):
         layout.addWidget(self.naming_tabs)
 
         naming_note = QLabel(
-            "* 程序会同时保存同名 JSON 元数据和 acquisition_manifest.csv。"
-            "即使如此，规范使用 NIR BG、IR BG、"
-            "1s(5 exp per frame, avg)×3 等关键词，"
-            "仍有助于后续数据分析自动识别。"
+            "* 采集信息会保存到同名 JSON 和 acquisition_manifest.csv。"
+            "建议按规范填写 NIR BG、IR BG、1s(5 exp per frame, avg)×3 等关键词，便于后续识别。"
         )
         naming_note.setWordWrap(True)
         naming_note.setStyleSheet("color: #c62828;")
@@ -893,6 +913,8 @@ class NumberedAcquisitionTab(QWidget):
             self.grating_edit,
             self.ir_power_location_edit,
             self.nir_power_location_edit,
+            self.od_value_edit,
+            self.filter_value_edit,
             self.free_suffix_edit,
         ]
         for widget in text_widgets:
@@ -906,6 +928,8 @@ class NumberedAcquisitionTab(QWidget):
             self.include_ir_power_check,
             self.include_ir_wavenumber_check,
             self.include_nir_power_check,
+            self.include_od_check,
+            self.include_filter_check,
             self.include_delay_check,
             self.include_summary_check,
         ]
@@ -999,6 +1023,12 @@ class NumberedAcquisitionTab(QWidget):
                     "",
                 )
             )
+        )
+        self.od_value_edit.setText(
+            str(self.config_manager.get("default_od_value", ""))
+        )
+        self.filter_value_edit.setText(
+            str(self.config_manager.get("default_filter_value", ""))
         )
         self.delay_spin.setValue(
             float(self.config_manager.get("default_delay", 0.0))
@@ -1303,6 +1333,10 @@ class NumberedAcquisitionTab(QWidget):
             "include_nir_power": self.include_nir_power_check.isChecked(),
             "nir_power_mw": self.nir_power_spin.value(),
             "nir_power_location": self.nir_power_location_edit.text().strip(),
+            "include_od": self.include_od_check.isChecked(),
+            "od_value": self.od_value_edit.text().strip(),
+            "include_filter": self.include_filter_check.isChecked(),
+            "filter_value": self.filter_value_edit.text().strip(),
             "include_delay": self.include_delay_check.isChecked(),
             "delay": self.delay_spin.value(),
             "include_acquisition_summary": self.include_summary_check.isChecked(),
@@ -1431,7 +1465,7 @@ class NumberedAcquisitionTab(QWidget):
             }
         )
 
-        tags = ["NIR BG", "IR BG"]
+        tags = ["NIR BG", "IR BG", "od", "filter"]
         tags.extend(self.POLARIZATION_OPTIONS)
         tags.extend(build_structured_tokens(values))
 
@@ -1463,7 +1497,10 @@ class NumberedAcquisitionTab(QWidget):
         tags = self._visible_quick_tags()
         for index, tag in enumerate(tags):
             button = QPushButton(tag)
-            button.setToolTip("点击后添加到自由文件名末尾")
+            if tag.lower() in {"od", "filter"}:
+                button.setToolTip("点击后输入对应参数，并添加完整词组")
+            else:
+                button.setToolTip("点击后添加到自由文件名末尾")
             button.setStyleSheet(
                 """
                 QPushButton {
@@ -1495,6 +1532,22 @@ class NumberedAcquisitionTab(QWidget):
         tag = str(tag).strip().strip("-")
         if not tag:
             return
+
+        if tag.lower() == "od":
+            value, accepted = QInputDialog.getText(
+                self, "光强滤光片", "请输入 OD 数值："
+            )
+            if not accepted or not value.strip():
+                return
+            tag = f"od {value.strip()}"
+        elif tag.lower() == "filter":
+            value, accepted = QInputDialog.getText(
+                self, "光谱滤光片", "请输入滤光片型号（填写滤光片标识）："
+            )
+            if not accepted or not value.strip():
+                return
+            tag = f"filter {value.strip()}"
+
         if current:
             self.free_suffix_edit.setText(f"{current}-{tag}")
         else:
@@ -1589,7 +1642,7 @@ class NumberedAcquisitionTab(QWidget):
     # ================================================================
 
     def _browse_root(self):
-        folder = QFileDialog.getExistingDirectory(
+        folder = get_existing_directory(
             self,
             "选择实验数据根目录",
             self.root_path_edit.text().strip(),
@@ -1696,6 +1749,18 @@ class NumberedAcquisitionTab(QWidget):
                 default=suggestion,
                 max_length=210,
             )
+            if self.naming_tabs.currentIndex() == 0 and not (
+                new_name == base_name or new_name.startswith(base_name + "-repeat")
+            ):
+                QMessageBox.warning(
+                    self,
+                    "结构化名称不允许修改实验语义字段",
+                    "当前使用结构化命名。为避免文件名与 JSON 中的偏振、样品等实验元数据不一致，"
+                    "重命名后采集只允许保留原完整名称，并在末尾追加 -repeat 标记。"
+                    "如需修改实验语义字段，请返回结构化命名设置后重新生成文件名。",
+                )
+                suggestion = suggest_repeat_base_name(base_name, folder)
+                continue
             rename_problems = validate_output_path(folder, new_name)
             if rename_problems:
                 QMessageBox.warning(
@@ -1803,6 +1868,8 @@ class NumberedAcquisitionTab(QWidget):
             "default_ir_power_location": self.ir_power_location_edit.text().strip(),
             "default_nir_power_mw": self.nir_power_spin.value(),
             "default_nir_power_location": self.nir_power_location_edit.text().strip(),
+            "default_od_value": self.od_value_edit.text().strip(),
+            "default_filter_value": self.filter_value_edit.text().strip(),
             "default_delay": self.delay_spin.value(),
         }
         self.config_manager.update_many(settings)
@@ -1821,6 +1888,20 @@ class NumberedAcquisitionTab(QWidget):
                 naming_suffix,
                 structured_values=values,
             )
+
+        # 在采集开始前保存当前已应用的 NIR 设置，避免 LightField 未将
+        # WavelengthMapping@laserLine 写入 SPE 时丢失本次采集的已知波长。
+        try:
+            acquisition_nir_wavelength_nm = float(
+                self.config_manager.get("nir_wavelength_nm", 800.0)
+            )
+            if (
+                not math.isfinite(acquisition_nir_wavelength_nm)
+                or acquisition_nir_wavelength_nm <= 0
+            ):
+                acquisition_nir_wavelength_nm = None
+        except (TypeError, ValueError):
+            acquisition_nir_wavelength_nm = None
 
         return {
             "experiment_type_number": self.experiment_type_spin.value(),
@@ -1841,8 +1922,16 @@ class NumberedAcquisitionTab(QWidget):
             "ir_power_mw": naming_metadata["ir_power_mw"],
             "ir_power_location": naming_metadata["ir_power_location"],
             "ir_center_wavenumber_cm": naming_metadata["ir_center_wavenumber_cm"],
+            "nir_wavelength_nm": acquisition_nir_wavelength_nm,
+            "nir_wavelength_source": (
+                "acquisition_setting"
+                if acquisition_nir_wavelength_nm is not None
+                else ""
+            ),
             "nir_power_mw": naming_metadata["nir_power_mw"],
             "nir_power_location": naming_metadata["nir_power_location"],
+            "od_value": naming_metadata["od_value"],
+            "filter_value": naming_metadata["filter_value"],
             "delay": naming_metadata["delay"],
             "shutter_mode": self.shutter_combo.currentText(),
             "exposure_seconds": self.exposure_spin.value(),

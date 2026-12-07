@@ -48,10 +48,12 @@ def main():
 
     from utils.config_manager import ConfigManager
     from gui.main_window import MainWindow
+    from gui.widgets.message_boxes import install_chinese_qt_translations
 
     _set_windows_app_identity()
 
     app = QApplication(sys.argv)
+    install_chinese_qt_translations(app)
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)

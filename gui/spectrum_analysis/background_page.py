@@ -10,38 +10,35 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+import numpy as np
+
+from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
-    QDialog,
-    QDialogButtonBox,
-    QFileDialog,
-    QFormLayout,
-    QGridLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QRadioButton,
     QScrollArea,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+
+from gui.widgets.scroll_layout import configure_page_scroll_area
+
+from gui.widgets.file_dialogs import get_open_file_names, get_existing_directory
 
 from gui.spectrum_analysis.analysis_worker import start_analysis_task
 from gui.spectrum_analysis.common_widgets import (
     ExperimentTypeQuickSelector,
     ImageExportSizeWidget,
     PlotRangeWidget,
-    RecordListWidget,
+    SpectrumPreviewWidget,
     choose_original_export_parent,
     confirm_clear_loaded_data,
     confirm_replace_loaded_data,
@@ -53,66 +50,36 @@ from gui.spectrum_analysis.common_widgets import (
     records_stage,
     workflow_source_text,
     set_skip_button_state,
-    style_export_button,
     session_revision,
     session_stage_is_ready,
     accept_analysis_result_for_revision,
+    confirm_processing_input_compatibility,
+)
+from gui.widgets.table_layout import configure_scrollable_table, configure_table_height_policy
+from gui.widgets.button_styles import (
+    style_primary_action_button,
+    style_workflow_continue_button,
+    style_workflow_export_button,
+)
+from gui.widgets.ui_layouts import (
+    add_export_option_rows,
+    add_labeled_widget_row,
+    add_output_action_row,
+    add_workflow_action_row,
+    apply_group_box_style,
+    create_export_settings_layout,
 )
 from gui.widgets.log_panel import LogPanel
 from gui.widgets.message_boxes import ask_yes_no
 from gui.widgets.no_wheel_spinbox import NoWheelComboBox
 from utils.output_paths import unique_timestamped_output_dir
-from processing.experiment_type import record_experiment_type_number
-from processing.axis_conversion import display_range_to_ir_range
+from processing.experiment_type import record_experiment_type_number, record_experiment_identity
+from processing.background_pairing import PairRule, expand_rules, suggest_rules, background_identity, SEQUENCE_HINT
+from gui.spectrum_analysis.common_widgets import stage_display_name
+from processing.axis_conversion import display_range_to_ir_range, spectrum_display_axis
 from processing.excel_io import export_records_to_excel, load_records_from_excel
 from processing.plot_export import export_record_plots
 from processing.spectrum_math import subtract_backgrounds
-
-
-def _parse_identifier_spec(text):
-    """解析编号表达式，例如 ``1-10,31-40,45``。
-
-    返回 ``(numbers, error)``。编号必须为正整数；区间支持升序和降序，
-    并按用户输入顺序展开。编号保持唯一，使一一对应模式中的每条数据只参与
-    一次映射。
-    """
-
-    value = str(text or "").strip()
-    if not value:
-        return [], "编号输入为空。"
-    value = value.replace("–", "-").replace("—", "-")
-    tokens = [
-        token.strip()
-        for token in re.split(r"[,，;；\n]+", value)
-        if token.strip()
-    ]
-    numbers = []
-    seen = set()
-    for token in tokens:
-        match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", token)
-        if match:
-            start = int(match.group(1))
-            end = int(match.group(2))
-            if start < 1 or end < 1:
-                return [], f"编号必须从 1 开始：{token}"
-            step = 1 if end >= start else -1
-            expanded = list(range(start, end + step, step))
-        elif re.fullmatch(r"\d+", token):
-            number = int(token)
-            if number < 1:
-                return [], f"编号必须从 1 开始：{token}"
-            expanded = [number]
-        else:
-            return [], (
-                f"无法识别编号片段“{token}”。"
-                "请使用例如 1-10,31-40,45 的格式。"
-            )
-        for number in expanded:
-            if number in seen:
-                return [], f"编号 {number} 在输入中重复出现。"
-            seen.add(number)
-            numbers.append(number)
-    return numbers, None
 
 
 def _load_background_excels(paths, progress=None):
@@ -161,7 +128,7 @@ def _subtract_background_task(mapping, matching_name, progress=None):
 
 
 def _export_background_task(
-    records, output, limits, high_left, settings,
+    records, output, limits, y_limits, high_left, settings,
     export_processed_excel=True, export_plots=True, figure_size=None,
     x_axis_mode="ir_wavenumber_cm", progress=None,
 ):
@@ -192,6 +159,8 @@ def _export_background_task(
             records, output / "images",
             x_lower=None if limits is None else limits[0],
             x_upper=None if limits is None else limits[1],
+            y_lower=None if y_limits is None else y_limits[0],
+            y_upper=None if y_limits is None else y_limits[1],
             x_high_on_left=high_left,
             figure_size=figure_size,
             x_axis_mode=x_axis_mode,
@@ -210,28 +179,6 @@ def _export_background_task(
     return output
 
 
-def _explicit_background_type(record):
-    """仅按文件名中的明确 BG 标记进行自动背景识别。
-
-    自动判据只读取文件名中的明确 BG 标记；``background_type`` 元数据用于
-    记录与导出，不参与本页自动分类。
-    """
-
-    candidates = [
-        str(getattr(record, "display_name", "") or ""),
-        Path(getattr(record, "source_path", "")).name,
-    ]
-    nir_pattern = re.compile(r"(?:^|[-_\s])NIR(?:[-_\s]*)BG(?:$|[-_\s.])", re.I)
-    ir_pattern = re.compile(r"(?:^|[-_\s])IR(?:[-_\s]*)BG(?:$|[-_\s.])", re.I)
-    for value in candidates:
-        if nir_pattern.search(value):
-            return "NIR BG"
-    for value in candidates:
-        if ir_pattern.search(value) and not nir_pattern.search(value):
-            return "IR BG"
-    return ""
-
-
 class BackgroundPage(QWidget):
     records_changed = Signal()
     request_next_page = Signal()
@@ -248,15 +195,14 @@ class BackgroundPage(QWidget):
         self._source_mode = None
         self._result_valid = False
         self._suspend_dirty = False
+        self._updating_rules = False
+        self._suggestion_notes = []
         self._build_ui()
         self._connect_signals()
 
     @staticmethod
     def _style_group(group):
-        group.setStyleSheet(
-            "QGroupBox {font-size:12pt;font-weight:bold;}"
-            "QGroupBox * {font-size:9.75pt;font-weight:normal;}"
-        )
+        apply_group_box_style(group)
 
     def _build_ui(self):
         outer = QVBoxLayout(self)
@@ -270,8 +216,7 @@ class BackgroundPage(QWidget):
         outer.addWidget(note)
 
         scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        configure_page_scroll_area(scroll)
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -300,25 +245,20 @@ class BackgroundPage(QWidget):
 
         self.source_table = QTableWidget(0, 7)
         self.source_table.setHorizontalHeaderLabels(
-            ["排列编号", "使用", "名称", "实验轮数编号", "背景类型", "处理阶段", "状态"]
+            ["序号", "使用", "名称", "实验标识", "背景类型", "处理阶段", "状态"]
         )
+        self.source_table.verticalHeader().hide()
+        self.source_table.setSortingEnabled(False)
         self.source_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.source_table.setMinimumHeight(220)
+        configure_table_height_policy(self.source_table, populated_min_height=220)
         self.source_table.setToolTip(
-            "最左侧“排列编号”是当前数据列表中的固定行序号。取消“使用”勾选可排除不可靠数据；"
-            "按编号配对时可选择使用排列编号或实验轮数编号。"
-            "将鼠标停在名称等单元格上可查看完整内容，表格可横向滚动浏览各列信息。"
+            "序号是唯一配对依据，取消使用不改变序号。拖动或双击表头分隔线调整列宽，可横向滚动查看完整文字。"
         )
-        self.source_table.setWordWrap(False)
-        self.source_table.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.source_table.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOn
+        configure_scrollable_table(
+            self.source_table,
+            {0: 75, 1: 70, 2: 480, 3: 200, 4: 150, 5: 200, 6: 180},
+            no_elide_columns=(2,),
         )
-        header = self.source_table.horizontalHeader()
-        for column in (0, 1, 3, 4, 5, 6):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.source_table.setColumnWidth(2, 900)
         source_layout.addWidget(self.source_table)
         source_select_row = QHBoxLayout()
         self.select_all_source_button = QPushButton("全选")
@@ -333,29 +273,33 @@ class BackgroundPage(QWidget):
         source_layout.addWidget(self.experiment_type_selector)
         layout.addWidget(source_group)
 
-        process_group = QGroupBox("B. 选择背景并执行扣除")
+        process_group = QGroupBox("B. 背景配对与扣除")
         self._style_group(process_group)
-        process_layout = QVBoxLayout(process_group)
-        self.mode_tabs = QTabWidget()
-        self.mode_tabs.addTab(self._build_manual_tab(), "手动选择背景")
-        self.mode_tabs.addTab(self._build_numbered_tab(), "按编号顺序一一对应")
-        self.mode_tabs.setToolTip(
-            "可手动指定一张公共背景，也可按实验轮数编号或数据排列编号逐组配对。"
-        )
-        process_layout.addWidget(self.mode_tabs)
+        self._build_pairing_ui(QVBoxLayout(process_group))
         layout.addWidget(process_group)
 
-        output_group = QGroupBox("C. 输出与后续步骤")
+        preview_group = QGroupBox("C. 背景扣除结果预览")
+        self._style_group(preview_group)
+        preview_layout = QVBoxLayout(preview_group)
+        preview_select_row = QHBoxLayout()
+        preview_select_row.addWidget(QLabel("预览实验光谱："))
+        self.preview_combo = NoWheelComboBox()
+        self.preview_combo.setToolTip("选择一张已完成背景扣除的实验光谱进行预览。")
+        preview_select_row.addWidget(self.preview_combo, 1)
+        preview_layout.addLayout(preview_select_row)
+        self.preview_widget = SpectrumPreviewWidget()
+        self.preview_widget.set_scroll_area(scroll)
+        preview_layout.addWidget(self.preview_widget)
+        layout.addWidget(preview_group)
+
+        output_group = QGroupBox("D. 输出与后续步骤")
         self._style_group(output_group)
-        output_layout = QGridLayout(output_group)
-        output_layout.addWidget(QLabel("导出图横坐标设置："), 0, 0)
-        self.plot_range = PlotRangeWidget()
-        output_layout.addWidget(self.plot_range, 0, 1, 1, 4)
-        output_layout.addWidget(QLabel("导出图片尺寸 / 长宽比："), 1, 0)
+        output_layout = create_export_settings_layout(output_group)
+        self.plot_range = PlotRangeWidget(include_y_range=True)
+        add_labeled_widget_row(output_layout, "导出图坐标范围：", self.plot_range)
         self.export_image_size = ImageExportSizeWidget(8.2, 5.2)
-        output_layout.addWidget(self.export_image_size, 1, 1, 1, 4)
-        output_layout.addWidget(QLabel("导出内容："), 2, 0)
-        self.export_processed_check = QCheckBox("处理结果Excel")
+        add_labeled_widget_row(output_layout, "导出图片尺寸 / 长宽比：", self.export_image_size)
+        self.export_processed_check = QCheckBox("处理结果 Excel")
         self.export_processed_check.setChecked(True)
         self.export_processed_check.setToolTip(
             "导出 processing_results.xlsx，保存本阶段处理结果，并以背景扣除后的 Final Intensity 作为后续主谱。"
@@ -363,37 +307,37 @@ class BackgroundPage(QWidget):
         self.export_plot_check = QCheckBox("处理后谱图")
         self.export_plot_check.setChecked(True)
         self.export_plot_check.setToolTip("在 images 子文件夹导出背景扣除后的谱图。")
-        self.auto_export_check = QCheckBox("在原目录导出当前结果")
+        self.auto_export_check = QCheckBox("优先使用输入文件所在目录")
         self.auto_export_check.setChecked(True)
         self.auto_export_check.setToolTip(
-            "勾选后，点击“导出”会在输入 Excel 的原目录新建结果文件夹；若输入 Excel 来自多个文件夹，会提示并改为手动选择位置。未勾选时始终手动选择导出位置。"
+            "勾选后，点击“导出本步骤结果”会在输入 Excel 的原目录新建结果文件夹；若输入 Excel 来自多个文件夹，会提示并改为手动选择位置。未勾选时始终手动选择导出位置。"
         )
-        output_layout.addWidget(self.export_processed_check, 2, 1)
-        output_layout.addWidget(self.export_plot_check, 2, 2)
-        output_layout.addWidget(self.auto_export_check, 2, 3, 1, 2)
-        self.export_button = QPushButton("导出")
+        add_export_option_rows(
+            output_layout,
+            [self.export_processed_check, self.export_plot_check],
+            location_checkbox=self.auto_export_check,
+        )
+        self.export_button = QPushButton("导出本步骤结果")
         self.export_button.setEnabled(False)
-        style_export_button(self.export_button)
+        style_workflow_export_button(self.export_button)
         self.export_button.setToolTip("按上方勾选内容导出背景扣除结果。")
-        self.next_button = QPushButton("继续光谱平滑")
+        self.next_button = QPushButton("继续光谱平滑与缩放")
         self.next_button.setEnabled(False)
-        self.next_button.setToolTip("把背景扣除结果传递到第三阶段的光谱平滑。")
+        style_workflow_continue_button(self.next_button)
+        self.next_button.setToolTip("把背景扣除结果传递到第三阶段的光谱平滑与缩放。")
         self.skip_button = QPushButton()
-        set_skip_button_state(self.skip_button, "背景扣除", processed=False, next_name="光谱平滑")
+        set_skip_button_state(self.skip_button, "背景扣除", processed=False, next_name="光谱平滑与缩放")
         self.result_state_label = QLabel("当前结果：尚未执行背景扣除")
         self.result_state_label.setStyleSheet("color:#555555;")
-        output_layout.addWidget(self.result_state_label, 3, 0, 1, 5)
-        action = QHBoxLayout()
-        action.addStretch()
-        action.addWidget(self.export_button)
-        action.addWidget(self.skip_button)
-        action.addWidget(self.next_button)
-        output_layout.addLayout(action, 4, 0, 1, 5)
+        output_layout.addWidget(self.result_state_label)
+        add_workflow_action_row(
+            output_layout,
+            [self.export_button, self.skip_button, self.next_button],
+        )
         layout.addWidget(output_group)
 
         layout.addWidget(QLabel("日志："))
         self.log_panel = LogPanel()
-        self.log_panel.setMinimumHeight(160)
         layout.addWidget(self.log_panel)
 
         scroll.setWidget(content)
@@ -402,159 +346,57 @@ class BackgroundPage(QWidget):
         self.progress.hide()
         outer.addWidget(self.progress)
 
-    def _build_manual_tab(self):
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        self.experiment_list = RecordListWidget()
-        self.experiment_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.experiment_list.setToolTip(
-            "逐项勾选需要扣除背景的实验光谱。可一次勾选多张；明确识别为 IR BG / NIR BG 的记录默认不勾选。"
-        )
-        layout.addWidget(QLabel("实验光谱："))
-        layout.addWidget(self.experiment_list)
-
-        background_layout = QGridLayout()
-        self.ir_bg_combo = NoWheelComboBox()
-        self.ir_bg_combo.setToolTip("选择作为 IR BG 的一张背景谱。")
-        self.nir_bg_combo = NoWheelComboBox()
-        self.nir_bg_combo.setToolTip("选择作为 NIR BG 的一张背景谱。")
-        self.subtract_ir_check = QCheckBox("扣除 IR BG")
-        self.subtract_ir_check.setChecked(True)
-        self.subtract_nir_check = QCheckBox("扣除 NIR BG")
-        self.subtract_nir_check.setChecked(True)
-        background_layout.addWidget(self.subtract_ir_check, 0, 0)
-        background_layout.addWidget(self.ir_bg_combo, 0, 1)
-        background_layout.addWidget(self.subtract_nir_check, 1, 0)
-        background_layout.addWidget(self.nir_bg_combo, 1, 1)
-        background_layout.setColumnStretch(1, 1)
-        layout.addLayout(background_layout)
-
-        action = QHBoxLayout()
-        self.suggest_button = QPushButton("按名称/元数据辅助识别背景")
-        self.suggest_button.setToolTip("根据元数据和名称中的 IR BG、NIR BG 关键词推荐背景谱。")
-        self.manual_process_button = QPushButton("执行手动背景扣除")
-        self.manual_process_button.setToolTip("在后台对勾选的实验谱扣除指定的 IR BG 和/或 NIR BG。")
-        self.manual_process_button.setStyleSheet(
-            "QPushButton{background:#2e7d32;color:white;font-weight:bold;padding:7px 12px;}"
-        )
-        action.addWidget(self.suggest_button)
-        action.addStretch()
-        action.addWidget(self.manual_process_button)
-        layout.addLayout(action)
-        return tab
-
-    def _build_numbered_tab(self):
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        basis_row = QHBoxLayout()
-        basis_row.addWidget(QLabel("编号依据："))
-        self.round_basis_radio = QRadioButton("实验轮数编号")
-        self.display_basis_radio = QRadioButton("数据排列编号（A 列表最左列）")
-        self.round_basis_radio.setChecked(True)
-        self.round_basis_radio.setToolTip(
-            "使用文件元数据中的 round_number / 实验轮数编号解释下面的编号表达式。"
-        )
-        self.display_basis_radio.setToolTip(
-            "使用 A 区域最左侧从 1 开始的排列编号解释下面的编号表达式。"
-        )
-        basis_row.addWidget(self.round_basis_radio)
-        basis_row.addWidget(self.display_basis_radio)
-        basis_row.addStretch()
-        layout.addLayout(basis_row)
-
-        spec_note = QLabel(
-            "编号可分段输入，也可加入单个编号，例如：1-10,31-40,45。"
-            "程序按输入顺序展开后进行一一对应。"
-        )
-        spec_note.setWordWrap(True)
-        spec_note.setStyleSheet("color:#555555;")
-        layout.addWidget(spec_note)
-
-        range_layout = QGridLayout()
-        self.exp_spec_edit = QLineEdit("1-3")
-        self.ir_spec_edit = QLineEdit("4-6")
-        self.nir_spec_edit = QLineEdit("7-9")
-        for edit in (self.exp_spec_edit, self.ir_spec_edit, self.nir_spec_edit):
-            edit.setPlaceholderText("例如 1-10,31-40,45")
-            edit.setMinimumWidth(330)
-            edit.setToolTip(
-                "支持连续区间和独立编号混合输入，例如 1-10,31-40,45。"
-                "多个片段用逗号分隔；编号的含义由上方“编号依据”决定。"
-            )
-        self.numbered_ir_check = QCheckBox("匹配并扣除 IR BG")
-        self.numbered_ir_check.setChecked(True)
-        self.numbered_nir_check = QCheckBox("匹配并扣除 NIR BG")
-        self.numbered_nir_check.setChecked(True)
-        range_layout.addWidget(QLabel("实验谱编号："), 0, 0)
-        range_layout.addWidget(self.exp_spec_edit, 0, 1, 1, 3)
-        range_layout.addWidget(self.numbered_ir_check, 1, 0)
-        range_layout.addWidget(self.ir_spec_edit, 1, 1, 1, 3)
-        range_layout.addWidget(self.numbered_nir_check, 2, 0)
-        range_layout.addWidget(self.nir_spec_edit, 2, 1, 1, 3)
-        range_layout.setColumnStretch(4, 1)
-        layout.addLayout(range_layout)
-
-        self.force_sequence_check = QCheckBox("编号缺失时，按当前可用数据的顺序强制一一对应")
-        self.force_sequence_check.setChecked(False)
-        self.force_sequence_check.setToolTip(
-            "未勾选：严格按编号表达式展开后的位置配对；某个编号缺失或重复时，该位置保留为空。"
-            "勾选：各组先跳过缺失编号，再按照编号表达式中的现有数据顺序依次对应。"
-            "例如实验谱 1-7 缺 6、IR 8-14 缺 11，会把现有 6 张实验谱与现有 6 张 IR BG 顺序对应。"
-        )
-        layout.addWidget(self.force_sequence_check)
-
+    def _build_pairing_ui(self, layout):
+        note = QLabel("自动建议仅供核对，也可完全按序号手动配置。同一 Excel 中的各条光谱独立编号。")
+        note.setWordWrap(True)
+        layout.addWidget(note)
         actions = QHBoxLayout()
-        self.preview_mapping_button = QPushButton("生成/重置配对预览")
-        self.preview_mapping_button.setToolTip(
-            "按当前编号依据、编号表达式、使用勾选和缺失处理方式生成配对表。"
-        )
-        self.add_mapping_row_button = QPushButton("添加空配对行")
-        self.add_mapping_row_button.setToolTip("增加一行空配对；随后可选中该行并点击“编辑所选配对”指定文件。")
-        self.edit_mapping_row_button = QPushButton("编辑所选配对")
-        self.edit_mapping_row_button.setToolTip("在单独窗口中修改当前配对行；主表始终直接显示完整文件名。")
-        self.remove_mapping_row_button = QPushButton("删除所选配对行")
-        self.remove_mapping_row_button.setToolTip("删除当前选中的配对行。")
-        self.numbered_process_button = QPushButton("按当前配对表批量扣除")
-        self.numbered_process_button.setToolTip("读取当前配对表中显示的实验谱与背景文件，在后台逐组执行背景扣除。")
-        self.numbered_process_button.setStyleSheet(
-            "QPushButton{background:#2e7d32;color:white;font-weight:bold;padding:7px 12px;}"
-        )
-        actions.addWidget(self.preview_mapping_button)
-        actions.addWidget(self.add_mapping_row_button)
-        actions.addWidget(self.edit_mapping_row_button)
-        actions.addWidget(self.remove_mapping_row_button)
+        self.suggest_button = QPushButton("自动建议配对")
+        self.clear_rules_button = QPushButton("清空配对规则")
+        self.add_rule_button = QPushButton("添加规则")
+        self.remove_rule_button = QPushButton("删除所选规则")
+        for button in (self.suggest_button, self.add_rule_button, self.remove_rule_button, self.clear_rules_button):
+            actions.addWidget(button)
         actions.addStretch()
-        actions.addWidget(self.numbered_process_button)
         layout.addLayout(actions)
 
-        self.mapping_table = QTableWidget(0, 3)
-        self.mapping_table.setHorizontalHeaderLabels(["实验谱", "IR BG", "NIR BG"])
-        self.mapping_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.mapping_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.mapping_table.setMinimumHeight(230)
-        self.mapping_table.setToolTip(
-            "配对结果直接显示完整文件名，不需要展开下拉框查看。需要修改时选中一行并点击“编辑所选配对”。"
+        self.rule_table = QTableWidget(0, 4)
+        self.rule_table.setHorizontalHeaderLabels(["实验谱序号", "IR BG 序号", "NIR BG 序号", "匹配来源"])
+        self.rule_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.rule_table.setSortingEnabled(False)
+        configure_scrollable_table(self.rule_table, {0:240,1:220,2:220,3:120})
+        configure_table_height_policy(self.rule_table, populated_min_height=150)
+        layout.addWidget(self.rule_table)
+
+        hint = QLabel(SEQUENCE_HINT + " 直接双击规则单元格编辑；支持中文标点及降序。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        layout.addWidget(QLabel("展开配对结果："))
+        self.mapping_table = QTableWidget(0, 8)
+        self.mapping_table.setHorizontalHeaderLabels([
+            "实验谱序号", "实验谱名称",
+            "IR BG 序号", "IR BG 名称",
+            "NIR BG 序号", "NIR BG 名称",
+            "匹配来源", "状态",
+        ])
+        self.mapping_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        configure_scrollable_table(
+            self.mapping_table,
+            {0:90, 1:380, 2:90, 3:380, 4:90, 5:380, 6:105, 7:105},
+            no_elide_columns=(1, 3, 5),
         )
-        self.mapping_table.setWordWrap(False)
-        self.mapping_table.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.mapping_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
-        header = self.mapping_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for column in range(3):
-            self.mapping_table.setColumnWidth(column, 620)
+        configure_table_height_policy(self.mapping_table, populated_min_height=230)
         layout.addWidget(self.mapping_table)
 
-        self.mapping_status_label = QLabel(
-            "严格模式按编号表达式的位置对应；强制模式跳过缺失编号后按现有数据顺序对应。"
-        )
+        self.mapping_status_label = QLabel("请输入配对规则，或生成自动建议。")
         self.mapping_status_label.setWordWrap(True)
-        self.mapping_status_label.setStyleSheet(
-            "QLabel{background:#eef6ff;border:1px solid #90caf9;padding:6px;}"
-        )
         layout.addWidget(self.mapping_status_label)
-        return tab
+
+        # 配对检查在执行按钮内部完成；复用公共操作行组件保持右对齐。
+        self.process_button = QPushButton("执行背景扣除")
+        style_primary_action_button(self.process_button)
+        add_output_action_row(layout, [self.process_button])
 
     def _connect_signals(self):
         self.refresh_button.clicked.connect(self.refresh_from_session)
@@ -571,44 +413,30 @@ class BackgroundPage(QWidget):
             self._set_checked_experiment_types
         )
         self.suggest_button.clicked.connect(self._suggest_backgrounds)
-        self.manual_process_button.clicked.connect(self._process_manual)
-        self.preview_mapping_button.clicked.connect(self._preview_mapping)
-        self.add_mapping_row_button.clicked.connect(self._add_empty_mapping_row)
-        self.edit_mapping_row_button.clicked.connect(self._edit_selected_mapping_row)
-        self.remove_mapping_row_button.clicked.connect(self._remove_mapping_rows)
-        self.numbered_process_button.clicked.connect(self._process_numbered)
-        for edit in (self.exp_spec_edit, self.ir_spec_edit, self.nir_spec_edit):
-            edit.textChanged.connect(self._invalidate_mapping_preview)
-        self.round_basis_radio.toggled.connect(self._invalidate_mapping_preview)
-        self.display_basis_radio.toggled.connect(self._invalidate_mapping_preview)
-        self.force_sequence_check.toggled.connect(self._invalidate_mapping_preview)
-        self.numbered_ir_check.toggled.connect(self._invalidate_mapping_preview)
-        self.numbered_nir_check.toggled.connect(self._invalidate_mapping_preview)
-        self.experiment_list.itemChanged.connect(self._mark_result_dirty)
-        self.ir_bg_combo.currentIndexChanged.connect(self._mark_result_dirty)
-        self.nir_bg_combo.currentIndexChanged.connect(self._mark_result_dirty)
-        self.subtract_ir_check.toggled.connect(self._mark_result_dirty)
-        self.subtract_nir_check.toggled.connect(self._mark_result_dirty)
-        self.exp_spec_edit.textChanged.connect(self._mark_result_dirty)
-        self.ir_spec_edit.textChanged.connect(self._mark_result_dirty)
-        self.nir_spec_edit.textChanged.connect(self._mark_result_dirty)
-        self.round_basis_radio.toggled.connect(self._mark_result_dirty)
-        self.display_basis_radio.toggled.connect(self._mark_result_dirty)
-        self.force_sequence_check.toggled.connect(self._mark_result_dirty)
-        self.numbered_ir_check.toggled.connect(self._mark_result_dirty)
-        self.numbered_nir_check.toggled.connect(self._mark_result_dirty)
-        self.mapping_table.itemChanged.connect(self._mark_result_dirty)
+        self.add_rule_button.clicked.connect(self._add_empty_rule)
+        self.remove_rule_button.clicked.connect(self._remove_rules)
+        self.clear_rules_button.clicked.connect(self._clear_rules)
+        self.process_button.clicked.connect(self._process_pairs)
+        self.rule_table.itemChanged.connect(self._rule_changed)
+        # 仅在用户离开单元格、编辑器提交内容后刷新配对预览。
+        self.rule_table.itemDelegate().closeEditor.connect(
+            self._on_rule_editor_closed
+        )
         self.export_button.clicked.connect(self._export)
         self.next_button.clicked.connect(lambda _checked=False: self.request_next_page.emit())
         self.skip_button.clicked.connect(self._skip)
+        self.preview_combo.currentIndexChanged.connect(self._update_preview)
+        self.preview_widget.bind_plot_range(self.plot_range, self._update_preview)
 
     def _invalidate_mapping_preview(self, *_args):
+        """配对输入发生变化时清空旧展示；执行时始终重新计算，不复用旧检查状态。"""
         if hasattr(self, "mapping_table"):
             self.mapping_table.setRowCount(0)
         if hasattr(self, "mapping_status_label"):
             self.mapping_status_label.setText(
-                "配对设置已变化，请重新生成配对预览。"
+                "配对设置已变化；点击“执行背景扣除”后将重新检查并显示确认结果。"
             )
+
 
     def _input_records(self):
         # 这里保存本步骤处理前的完整输入，参数变化时据此重置当前结果。
@@ -623,7 +451,7 @@ class BackgroundPage(QWidget):
         self.export_button.setEnabled(self._result_valid)
         self.next_button.setEnabled(self._result_valid)
         set_skip_button_state(
-            self.skip_button, "背景扣除", processed=self._result_valid, next_name="光谱平滑"
+            self.skip_button, "背景扣除", processed=self._result_valid, next_name="光谱平滑与缩放"
         )
         if hasattr(self, "result_state_label"):
             self.result_state_label.setText(
@@ -643,6 +471,7 @@ class BackgroundPage(QWidget):
         self.session.invalidate_from_stage(
             "background_corrected", records, input_stage=input_stage
         )
+        self._refresh_preview_records()
         self._set_result_valid(False)
         self.result_state_label.setText("当前结果：⚠ 输入或设置已修改，需要重新执行背景扣除")
         self.result_state_label.setStyleSheet("color:#ef6c00;font-weight:bold;")
@@ -692,7 +521,7 @@ class BackgroundPage(QWidget):
         self.log_panel.append(f"已载入当前分析结果：{len(self.records)} 张谱。")
 
     def _import_excel(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "读取处理结果 Excel", "", "Excel files (*.xlsx *.xlsm)")
+        paths, _ = get_open_file_names(self, "读取处理结果 Excel", "", "Excel files (*.xlsx *.xlsm)")
         if not paths:
             return
         proceed, replace_existing = confirm_switch_to_excel_mode(
@@ -710,6 +539,8 @@ class BackgroundPage(QWidget):
         def on_result(result):
             loaded, errors = result
             accepted, rejected = split_records_before_stage(loaded, "background_corrected")
+            if accepted and self._result_valid:
+                self._mark_result_dirty()
             if replace_existing and accepted:
                 self.records = []
                 self.imported_excel_paths = []
@@ -744,7 +575,7 @@ class BackgroundPage(QWidget):
             on_error=lambda message: QMessageBox.critical(self, "Excel 读取失败", message),
             on_finished=lambda: self._set_result_valid(self._result_valid),
             progress_bar=self.progress,
-            busy_widgets=(self.import_button, self.refresh_button, self.clear_button, self.manual_process_button, self.numbered_process_button, self.export_button, self.next_button, self.skip_button),
+            busy_widgets=(self.import_button, self.refresh_button, self.clear_button, self.process_button, self.export_button, self.next_button, self.skip_button, self.rule_table, self.source_table, self.select_all_source_button, self.select_none_source_button, self.experiment_type_selector, self.suggest_button, self.add_rule_button, self.remove_rule_button, self.clear_rules_button),
         )
 
     def _clear(self):
@@ -791,23 +622,29 @@ class BackgroundPage(QWidget):
             use_item.setData(Qt.ItemDataRole.UserRole, record)
             self.source_table.setItem(row, 0, order_item)
             self.source_table.setItem(row, 1, use_item)
+            identity_warning = str(record.metadata.get("sidecar_identity_warning") or "")
+            background_warning = background_identity(record)[1]
+            status_text = (
+                record.error
+                or ("JSON 文件身份不匹配" if record.metadata.get("sidecar_identity_mismatch") else "")
+                or background_warning
+                or "正常"
+            )
             values = [
                 record.display_name,
-                record.metadata.get("round_number", ""),
-                _explicit_background_type(record),
-                record.metadata.get("processing_stage", ""),
-                record.error or "正常",
+                record_experiment_identity(record, self.config_manager.get("experiment_type_names", {})),
+                background_identity(record)[0] or ("待确认" if background_warning else "未标记"),
+                stage_display_name(record.metadata.get("processing_stage", "")),
+                status_text,
             ]
             for column, value in enumerate(values, start=2):
-                self.source_table.setItem(row, column, QTableWidgetItem(str(value)))
-            name_width = self.source_table.fontMetrics().horizontalAdvance(
-                str(record.display_name)
-            ) + 48
-            if name_width > self.source_table.columnWidth(2):
-                self.source_table.setColumnWidth(2, min(name_width, 3200))
+                item = QTableWidgetItem(str(value))
+                if column == 6 and identity_warning:
+                    item.setToolTip(identity_warning)
+                self.source_table.setItem(row, column, item)
         self._source_table_updating = False
         self.experiment_type_selector.set_records(self.records)
-        self._refresh_background_combos()
+        self._reset_rules_for_data()
         self.source_label.setText(
             workflow_source_text(
                 valid, self._source_mode, input_stage=str(self.session.settings.get("current_stage", "") or "")
@@ -815,14 +652,88 @@ class BackgroundPage(QWidget):
         )
         self.mapping_table.setRowCount(0)
         self._suspend_dirty = False
+        self._refresh_preview_records()
+
+    def _refresh_preview_records(self):
+        records = [
+            record for record in self.session.background_corrected_records
+            if self._result_valid and record.is_valid and record.spectrum_for_stage() is not None
+        ]
+        previous = self.preview_combo.currentData()
+        previous_key = (
+            None if previous is None
+            else (str(previous.source_path), str(previous.display_name))
+        )
+        was_blocked = self.preview_combo.blockSignals(True)
+        try:
+            self.preview_combo.clear()
+            for record in records:
+                self.preview_combo.addItem(record.display_name, record)
+            selected_index = 0
+            if previous_key is not None:
+                for index in range(self.preview_combo.count()):
+                    record = self.preview_combo.itemData(index)
+                    if (str(record.source_path), str(record.display_name)) == previous_key:
+                        selected_index = index
+                        break
+            self.preview_combo.setCurrentIndex(selected_index if records else -1)
+        finally:
+            self.preview_combo.blockSignals(was_blocked)
+        self._update_preview()
+
+    def _update_preview(self, *_args):
+        record = self.preview_combo.currentData()
+        axis_mode, high_left = self.preview_widget.axis_display()
+        if record is None:
+            self.preview_widget.clear("完成背景扣除后，可在此预览处理结果。")
+            return
+        values = record.spectrum_for_stage()
+        if values is None:
+            self.preview_widget.clear("当前实验光谱没有可用于预览的数据。")
+            return
+        try:
+            x = np.asarray(
+                spectrum_display_axis(
+                    record,
+                    axis_mode,
+                    float(
+                        record.metadata.get("nir_wavelength_nm")
+                        or self.config_manager.get("nir_wavelength_nm", 800.0)
+                    ),
+                ),
+                dtype=float,
+            )
+            y = np.asarray(values, dtype=float)
+        except Exception as exc:
+            self.preview_widget.clear(f"当前光谱无法生成预览：{type(exc).__name__}: {exc}")
+            return
+        data_key = (
+            str(record.source_path), record.display_name,
+            axis_mode, high_left, session_revision(self.session),
+        )
+        self.preview_widget.set_plot_data(
+            x,
+            [{"y": y, "linewidth": 1.0, "label": "背景扣除后光谱"}],
+            xlabel=(
+                "SFG Wavelength / nm"
+                if axis_mode == "wavelength_nm"
+                else r"IR Wavenumber / cm$^{-1}$"
+            ),
+            ylabel="Intensity",
+            status=(
+                f"预览：{record.display_name}；IR BG：{record.metadata.get('ir_background') or '未扣除'}；"
+                f"NIR BG：{record.metadata.get('nir_background') or '未扣除'}。"
+                "坐标范围只控制图像显示，不会截断传递到光谱平滑页面的完整结果数据。"
+            ),
+            data_key=data_key,
+        )
 
     def _on_source_item_changed(self, item):
         if self._source_table_updating or item.column() != 1:
             return
         self.experiment_type_selector.reset_filter()
-        self._refresh_background_combos()
-        self.mapping_table.setRowCount(0)
-        self.mapping_status_label.setText("数据使用勾选已变化，请重新生成配对预览。")
+        self._invalidate_mapping_preview()
+        self.mapping_status_label.setText("数据使用勾选已变化，请重新检查配对。")
         self._mark_result_dirty()
 
     def _set_source_checks(self, predicate):
@@ -847,9 +758,8 @@ class BackgroundPage(QWidget):
         finally:
             self.source_table.blockSignals(False)
             self._source_table_updating = False
-        self._refresh_background_combos()
-        self.mapping_table.setRowCount(0)
-        self.mapping_status_label.setText("数据使用勾选已变化，请重新生成配对预览。")
+        self._invalidate_mapping_preview()
+        self.mapping_status_label.setText("数据使用勾选已变化，请重新检查配对。")
         self._mark_result_dirty()
 
     def _set_all_source_checked(self, checked):
@@ -874,418 +784,325 @@ class BackgroundPage(QWidget):
                 entries.append((row + 1, record))
         return entries
 
-    def _refresh_background_combos(self):
-        previous_ir = self.ir_bg_combo.currentData()
-        previous_nir = self.nir_bg_combo.currentData()
-        valid = [record for _, record in self._checked_entries()]
-        self.experiment_list.set_records(valid, checkable=True)
-        for index in range(self.experiment_list.count()):
-            item = self.experiment_list.item(index)
-            record = item.data(Qt.ItemDataRole.UserRole)
-            if _explicit_background_type(record):
-                item.setCheckState(Qt.CheckState.Unchecked)
-        self.ir_bg_combo.clear()
-        self.nir_bg_combo.clear()
-        self.ir_bg_combo.addItem("未选择", None)
-        self.nir_bg_combo.addItem("未选择", None)
-        for record in valid:
-            self.ir_bg_combo.addItem(record.display_name, record)
-            self.nir_bg_combo.addItem(record.display_name, record)
+    def _reset_rules_for_data(self):
+        self._updating_rules = True
+        try:
+            self.rule_table.setRowCount(0)
+            self._suggestion_notes = []
+        finally:
+            self._updating_rules = False
+        self._invalidate_mapping_preview()
 
-        def restore_previous(combo, previous):
-            if previous is None:
-                return False
-            for index in range(1, combo.count()):
-                if combo.itemData(index) is previous:
-                    combo.setCurrentIndex(index)
-                    return True
-            return False
+    def _add_empty_rule(self):
+        # 编辑新规则期间保留当前预览；离开单元格后再刷新。
+        self._append_rule(PairRule(""), invalidate_preview=False)
+        row = self.rule_table.rowCount() - 1
+        self.rule_table.setCurrentCell(row, 0)
+        self.rule_table.editItem(self.rule_table.item(row, 0))
 
-        restore_previous(self.ir_bg_combo, previous_ir)
-        restore_previous(self.nir_bg_combo, previous_nir)
-        # 数据源勾选变化时保留用户已选背景，仅为空的背景选择补充自动推荐。
-        self._suggest_backgrounds(preserve_existing=True)
+    def _append_rule(self, rule, *, invalidate_preview=True):
+        self._updating_rules = True
+        try:
+            row = self.rule_table.rowCount()
+            self.rule_table.insertRow(row)
+            source_label = "手动规则" if rule.source == "手动规则" else "自动规则"
+            for col, value in enumerate((rule.experiment, rule.ir, rule.nir, source_label)):
+                item = QTableWidgetItem(value)
+                if col == 3:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.rule_table.setItem(row, col, item)
+        finally:
+            self._updating_rules = False
+        if invalidate_preview:
+            self._invalidate_mapping_preview()
+        self._mark_result_dirty()
 
-    def _suggest_backgrounds(self, _checked=False, preserve_existing=False):
-        """保守地辅助推荐背景。
-
-        自动推荐只读取文件名中的独立 ``IR BG`` / ``NIR BG`` 标记；
-        ``background_type`` 元数据保持记录用途。用户可在下拉框中指定任意背景谱。
-        """
-
-        if not preserve_existing:
-            self.ir_bg_combo.setCurrentIndex(0)
-            self.nir_bg_combo.setCurrentIndex(0)
-        if self.ir_bg_combo.currentData() is None:
-            for index in range(1, self.ir_bg_combo.count()):
-                record = self.ir_bg_combo.itemData(index)
-                if _explicit_background_type(record) == "IR BG":
-                    self.ir_bg_combo.setCurrentIndex(index)
-                    break
-        if self.nir_bg_combo.currentData() is None:
-            for index in range(1, self.nir_bg_combo.count()):
-                record = self.nir_bg_combo.itemData(index)
-                if _explicit_background_type(record) == "NIR BG":
-                    self.nir_bg_combo.setCurrentIndex(index)
-                    break
-
-    def _process_manual(self):
-        experiments = self.experiment_list.checked_records()
-        if not experiments:
-            QMessageBox.warning(self, "未选择实验谱", "请勾选一张或多张实验光谱。")
+    def _rule_changed(self, item):
+        if self._updating_rules or item.column() == 3:
             return
-        ir_record = self.ir_bg_combo.currentData() if self.subtract_ir_check.isChecked() else None
-        nir_record = self.nir_bg_combo.currentData() if self.subtract_nir_check.isChecked() else None
-        if self.subtract_ir_check.isChecked() and ir_record is None:
-            QMessageBox.warning(self, "缺少 IR BG", "已勾选扣除 IR BG，但未选择背景谱。")
+        self._updating_rules = True
+        try:
+            source = self.rule_table.item(item.row(), 3)
+            if source is not None:
+                source.setText("手动规则")
+        finally:
+            self._updating_rules = False
+        # 保留旧预览直到编辑器关闭；避免用户输入过程中反复清空表格。
+        self.mapping_status_label.setText(
+            "配对规则已修改；离开当前单元格后自动更新展开配对结果。"
+        )
+        self._mark_result_dirty()
+
+    def _on_rule_editor_closed(self, *_args):
+        """编辑器关闭并提交单元格后，在下一轮事件循环刷新预览。"""
+        QTimer.singleShot(0, self._refresh_mapping_preview_after_rule_edit)
+
+    def _refresh_mapping_preview_after_rule_edit(self):
+        # Tab/方向键可能在关闭一个编辑器后立即打开下一个；若仍处于编辑态，
+        # 等待下一次 closeEditor 信号，避免在用户继续输入时重绘预览。
+        if self.rule_table.state() == QAbstractItemView.State.EditingState:
             return
-        if self.subtract_nir_check.isChecked() and nir_record is None:
-            QMessageBox.warning(self, "缺少 NIR BG", "已勾选扣除 NIR BG，但未选择背景谱。")
+        if not self.records:
+            self.mapping_table.setRowCount(0)
+            self.mapping_status_label.setText("请先读取实验光谱，再输入配对规则。")
             return
-        if ir_record is None and nir_record is None:
-            QMessageBox.warning(self, "未选择背景", "请至少选择并启用一种背景扣除。")
-            return
-        mapping = [(record, ir_record, nir_record) for record in experiments]
-        self._start_subtraction(mapping, "manual")
+        self._preview_mapping()
+
+    def _clear_rules(self):
+        self._reset_rules_for_data()
+        self._mark_result_dirty()
+
+    def _remove_rules(self):
+        for row in sorted({i.row() for i in self.rule_table.selectedIndexes()}, reverse=True):
+            self.rule_table.removeRow(row)
+        self._mark_result_dirty()
+        if self.records:
+            self._preview_mapping()
+        else:
+            self._invalidate_mapping_preview()
 
     @staticmethod
-    def _round_number(record):
-        try:
-            return int(float(record.metadata.get("round_number")))
-        except (TypeError, ValueError):
-            return None
-
-    def _entry_key(self, display_index, record):
-        return self._round_number(record) if self.round_basis_radio.isChecked() else int(display_index)
-
-    def _checked_buckets(self):
-        buckets = {}
-        for display_index, record in self._checked_entries():
-            key = self._entry_key(display_index, record)
-            if key is not None:
-                buckets.setdefault(int(key), []).append(record)
-        return buckets
-
-    def _records_for_identifiers(self, identifiers, *, strict):
-        """按编号表达式的展开顺序返回记录。
-
-        strict=True 时保留每个编号的位置，缺失或重复编号返回 None；
-        strict=False 时跳过缺失编号，重复编号取第一条并给出警告。
-        """
-
-        buckets = self._checked_buckets()
-        records = []
-        warnings = []
-        for number in identifiers:
-            matches = buckets.get(int(number), [])
-            if len(matches) == 1:
-                records.append(matches[0])
-                continue
-            if len(matches) == 0:
-                if strict:
-                    records.append(None)
-                continue
-            if strict:
-                records.append(None)
-                warnings.append(f"编号 {number} 对应 {len(matches)} 条数据，严格模式保留为空")
+    def _suggestion_issue_summary(notes):
+        """Return a short, categorized summary; detailed notes remain expandable."""
+        categories = {}
+        serials = set()
+        for note in notes:
+            text = str(note)
+            if "文件身份记录与当前 SPE 文件名不一致" in text:
+                category = "JSON 身份不匹配"
+            elif "多个同名候选" in text or "无法唯一" in text or "仍无法唯一" in text:
+                category = "背景候选不唯一"
+            elif "冲突" in text:
+                category = "元数据冲突"
+            elif "未找到可靠背景" in text or "未找到" in text:
+                category = "未找到背景"
             else:
-                records.append(matches[0])
-                warnings.append(f"编号 {number} 对应 {len(matches)} 条数据，强制模式暂取第一条")
-        return records, warnings
+                category = "其他需核对项"
+            categories[category] = categories.get(category, 0) + 1
+            serials.update(int(value) for value in re.findall(r"(?:序号|实验谱)\s*(\d+)", text))
+        parts = [f"{name} {count} 项" for name, count in categories.items()]
+        if serials:
+            parts.append("涉及序号 " + "、".join(map(str, sorted(serials))))
+        return "；".join(parts) if parts else "无额外问题"
 
-    def _read_identifier_specs(self):
-        specs = {}
-        requests = [("实验谱", self.exp_spec_edit, True)]
-        requests.append(("IR BG", self.ir_spec_edit, self.numbered_ir_check.isChecked()))
-        requests.append(("NIR BG", self.nir_spec_edit, self.numbered_nir_check.isChecked()))
-        for label, edit, enabled in requests:
-            if not enabled:
-                specs[label] = []
-                continue
-            numbers, error = _parse_identifier_spec(edit.text())
-            if error:
-                return None, f"{label}：{error}"
-            specs[label] = numbers
-        if not specs.get("实验谱"):
-            return None, "实验谱编号不能为空。"
-        return specs, None
-
-    def _build_mapping(self):
-        specs, error = self._read_identifier_specs()
-        if error:
-            return [], error
-
-        exp_ids = specs["实验谱"]
-        ir_ids = specs["IR BG"]
-        nir_ids = specs["NIR BG"]
-        force = self.force_sequence_check.isChecked()
-        warnings = []
-
-        if force:
-            experiments, notes = self._records_for_identifiers(exp_ids, strict=False)
-            warnings.extend(notes)
-            ir = []
-            if self.numbered_ir_check.isChecked():
-                ir, notes = self._records_for_identifiers(ir_ids, strict=False)
-                warnings.extend(notes)
-            nir = []
-            if self.numbered_nir_check.isChecked():
-                nir, notes = self._records_for_identifiers(nir_ids, strict=False)
-                warnings.extend(notes)
-
-            mapping = []
-            for index, experiment in enumerate(experiments):
-                ir_bg = (
-                    ir[index]
-                    if self.numbered_ir_check.isChecked() and index < len(ir)
-                    else None
-                )
-                nir_bg = (
-                    nir[index]
-                    if self.numbered_nir_check.isChecked() and index < len(nir)
-                    else None
-                )
-                mapping.append((experiment, ir_bg, nir_bg))
-
-            if self.numbered_ir_check.isChecked() and len(ir) != len(experiments):
-                warnings.append(f"实验谱 {len(experiments)} 张，IR BG {len(ir)} 张")
-            if self.numbered_nir_check.isChecked() and len(nir) != len(experiments):
-                warnings.append(f"实验谱 {len(experiments)} 张，NIR BG {len(nir)} 张")
-
-            message = (
-                "强制顺序配对：已按编号表达式的输入顺序展开，并跳过缺失编号。"
-            )
-            if warnings:
-                message += " " + "；".join(warnings) + "。可选中对应行并点击“编辑所选配对”手动修改。"
-            return mapping, message
-
-        experiments, notes = self._records_for_identifiers(exp_ids, strict=True)
-        warnings.extend(notes)
-        ir = []
-        if self.numbered_ir_check.isChecked():
-            ir, notes = self._records_for_identifiers(ir_ids, strict=True)
-            warnings.extend(notes)
-        nir = []
-        if self.numbered_nir_check.isChecked():
-            nir, notes = self._records_for_identifiers(nir_ids, strict=True)
-            warnings.extend(notes)
-
-        lengths = [len(experiments)]
-        if self.numbered_ir_check.isChecked():
-            lengths.append(len(ir))
-        if self.numbered_nir_check.isChecked():
-            lengths.append(len(nir))
-        row_count = max(lengths) if lengths else 0
-        mapping = []
-        for index in range(row_count):
-            experiment = experiments[index] if index < len(experiments) else None
-            ir_bg = (
-                ir[index]
-                if self.numbered_ir_check.isChecked() and index < len(ir)
-                else None
-            )
-            nir_bg = (
-                nir[index]
-                if self.numbered_nir_check.isChecked() and index < len(nir)
-                else None
-            )
-            mapping.append((experiment, ir_bg, nir_bg))
-
-        if self.numbered_ir_check.isChecked() and len(ir_ids) != len(exp_ids):
-            warnings.append(
-                f"实验谱编号位置 {len(exp_ids)} 个，IR BG 编号位置 {len(ir_ids)} 个"
-            )
-        if self.numbered_nir_check.isChecked() and len(nir_ids) != len(exp_ids):
-            warnings.append(
-                f"实验谱编号位置 {len(exp_ids)} 个，NIR BG 编号位置 {len(nir_ids)} 个"
-            )
-
-        incomplete = any(
-            exp is None
-            or (self.numbered_ir_check.isChecked() and ir_bg is None)
-            or (self.numbered_nir_check.isChecked() and nir_bg is None)
-            for exp, ir_bg, nir_bg in mapping
+    def _show_suggestion_notes(self, rules, notes):
+        if not notes:
+            return
+        summary = self._suggestion_issue_summary(notes)
+        details = "\n\n".join(
+            f"{index}. {note}" for index, note in enumerate(notes, start=1)
         )
-        if incomplete:
-            message = (
-                "严格按编号表达式展开后的位置配对：存在缺失、重复编号或三组位置数量不一致。"
-                "可在配对表中逐项修改，或勾选强制顺序配对。"
-            )
-        else:
-            message = "严格按编号表达式展开后的位置配对完成。"
-        if warnings:
-            message += " " + "；".join(warnings) + "。"
-        return mapping, message
+        message = QMessageBox(self)
+        message.setIcon(QMessageBox.Icon.Information)
+        message.setWindowTitle("自动建议说明")
+        message.setText(f"自动建议完成：生成 {len(rules)} 条规则。")
+        message.setInformativeText(
+            f"发现 {len(notes)} 项需要留意：{summary}。\n"
+            "详细原因可展开“显示详细信息”查看。"
+        )
+        message.setDetailedText(details)
+        message.setStandardButtons(QMessageBox.StandardButton.Ok)
+        message.exec()
 
-    def _record_combo(self, selected, allow_none=True):
-        """仅在“编辑配对”对话框中使用的文件选择框。"""
-        combo = NoWheelComboBox()
-        if allow_none:
-            combo.addItem("未选择", None)
-        entries = self._checked_entries()
-        for display_index, record in entries:
-            round_number = self._round_number(record)
-            full_name = str(record.display_name or Path(record.source_path).name)
-            label = f"排列 {display_index}"
-            if round_number is not None:
-                label += f" / 轮数 {round_number}"
-            label += f"：{full_name}"
-            combo.addItem(label, record)
-            combo.setItemData(combo.count() - 1, label, Qt.ItemDataRole.ToolTipRole)
-        if selected is not None:
-            for index in range(combo.count()):
-                if combo.itemData(index) is selected:
-                    combo.setCurrentIndex(index)
-                    break
-        combo.setMinimumWidth(760)
-        try:
-            combo.view().setMinimumWidth(1100)
-        except Exception:
-            pass
-        return combo
+    def _suggest_backgrounds(self):
+        if self.rule_table.rowCount() and not ask_yes_no(self, "替换配对规则", "自动建议将替换现有规则，是否继续？"):
+            return
+        rules, notes = suggest_rules(dict(self._checked_entries()))
+        self._clear_rules()
+        for rule in rules:
+            self._append_rule(rule)
+        self._suggestion_notes = notes
+        self._preview_mapping()
+        if notes:
+            self._show_suggestion_notes(rules, notes)
+            for note in notes:
+                self.log_panel.append(note)
+        elif not rules:
+            QMessageBox.information(self, "自动建议配对", "未找到可以可靠建议的配对，请手动配置序号。")
+
+    def _rules(self):
+        def text(row, column):
+            item = self.rule_table.item(row, column)
+            return item.text() if item is not None else ""
+        return [PairRule(*(text(row,col) for col in range(4))) for row in range(self.rule_table.rowCount())]
 
     @staticmethod
-    def _mapping_item(record, disabled_text="不扣除"):
-        if record is None:
-            text = "未选择"
-        elif isinstance(record, str):
-            text = record
-        else:
-            text = str(record.display_name or Path(record.source_path).name)
-        item = QTableWidgetItem(text if text else disabled_text)
-        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        item.setData(Qt.ItemDataRole.UserRole, None if isinstance(record, str) else record)
-        item.setToolTip(text)
-        return item
-
-    def _set_mapping_row(self, row, experiment, ir_bg, nir_bg):
-        self.mapping_table.setItem(row, 0, self._mapping_item(experiment))
-        if self.numbered_ir_check.isChecked():
-            self.mapping_table.setItem(row, 1, self._mapping_item(ir_bg))
-        else:
-            self.mapping_table.setItem(row, 1, self._mapping_item("不扣除"))
-        if self.numbered_nir_check.isChecked():
-            self.mapping_table.setItem(row, 2, self._mapping_item(nir_bg))
-        else:
-            self.mapping_table.setItem(row, 2, self._mapping_item("不扣除"))
-        for column in range(3):
-            item = self.mapping_table.item(row, column)
-            if item is not None:
-                width = self.mapping_table.fontMetrics().horizontalAdvance(item.text()) + 48
-                if width > self.mapping_table.columnWidth(column):
-                    self.mapping_table.setColumnWidth(column, min(width, 3200))
-
-    def _append_mapping_row(self, experiment, ir_bg, nir_bg):
-        row = self.mapping_table.rowCount()
-        self.mapping_table.insertRow(row)
-        self._set_mapping_row(row, experiment, ir_bg, nir_bg)
-
-    def _add_empty_mapping_row(self):
-        self._append_mapping_row(None, None, None)
-        row = self.mapping_table.rowCount() - 1
-        if row >= 0:
-            self.mapping_table.selectRow(row)
-            self._edit_mapping_row(row)
-
-    def _edit_selected_mapping_row(self):
-        rows = sorted({index.row() for index in self.mapping_table.selectedIndexes()})
-        if len(rows) != 1:
-            QMessageBox.information(self, "请选择一行", "请先选择且只选择一行配对记录。")
-            return
-        self._edit_mapping_row(rows[0])
-
-    def _edit_mapping_row(self, row):
-        current = []
-        for column in range(3):
-            item = self.mapping_table.item(row, column)
-            current.append(item.data(Qt.ItemDataRole.UserRole) if item is not None else None)
-
-        dialog = QDialog(self)
-        dialog.setWindowTitle(f"编辑第 {row + 1} 行配对")
-        form = QFormLayout(dialog)
-        exp_combo = self._record_combo(current[0])
-        form.addRow("实验谱：", exp_combo)
-        ir_combo = None
-        if self.numbered_ir_check.isChecked():
-            ir_combo = self._record_combo(current[1])
-            form.addRow("IR BG：", ir_combo)
-        nir_combo = None
-        if self.numbered_nir_check.isChecked():
-            nir_combo = self._record_combo(current[2])
-            form.addRow("NIR BG：", nir_combo)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        self._set_mapping_row(
-            row,
-            exp_combo.currentData(),
-            ir_combo.currentData() if ir_combo is not None else None,
-            nir_combo.currentData() if nir_combo is not None else None,
-        )
+    def _pair_warning_details(pair, warnings):
+        related = []
+        background_numbers = {number for number in (pair.ir, pair.nir) if number is not None}
+        for warning in warnings:
+            if warning.startswith(f"实验谱 {pair.experiment}："):
+                related.append(warning)
+                continue
+            if any(
+                warning.startswith(f"背景 {number}：")
+                or warning.startswith(f"背景谱 {number} ")
+                for number in background_numbers
+            ):
+                related.append(warning)
+        return list(dict.fromkeys(related))
 
     def _preview_mapping(self):
-        mapping, message = self._build_mapping()
-        self.mapping_table.setRowCount(0)
-        for experiment, ir_bg, nir_bg in mapping:
-            self._append_mapping_row(experiment, ir_bg, nir_bg)
-        basis = "实验轮数编号" if self.round_basis_radio.isChecked() else "数据排列编号"
-        self.mapping_status_label.setText(f"编号依据：{basis}。{message}")
-        if not mapping:
-            QMessageBox.warning(self, "未生成配对", message)
-
-    def _remove_mapping_rows(self):
-        rows = sorted({index.row() for index in self.mapping_table.selectedIndexes()}, reverse=True)
-        for row in rows:
-            self.mapping_table.removeRow(row)
-
-    def _mapping_from_table(self):
-        mapping = []
-        errors = []
-        for row in range(self.mapping_table.rowCount()):
-            exp_item = self.mapping_table.item(row, 0)
-            ir_item = self.mapping_table.item(row, 1)
-            nir_item = self.mapping_table.item(row, 2)
-            experiment = exp_item.data(Qt.ItemDataRole.UserRole) if exp_item is not None else None
-            ir_bg = ir_item.data(Qt.ItemDataRole.UserRole) if self.numbered_ir_check.isChecked() and ir_item is not None else None
-            nir_bg = nir_item.data(Qt.ItemDataRole.UserRole) if self.numbered_nir_check.isChecked() and nir_item is not None else None
-            missing = []
-            if experiment is None:
-                missing.append("实验谱")
-            if self.numbered_ir_check.isChecked() and ir_bg is None:
-                missing.append("IR BG")
-            if self.numbered_nir_check.isChecked() and nir_bg is None:
-                missing.append("NIR BG")
-            if missing:
-                errors.append(f"第 {row + 1} 行缺少：{', '.join(missing)}")
-            else:
-                mapping.append((experiment, ir_bg, nir_bg))
-        return mapping, errors
-
-    def _process_numbered(self):
-        if self.mapping_table.rowCount() == 0:
-            self._preview_mapping()
-            if self.mapping_table.rowCount() == 0:
-                return
-        if not self.numbered_ir_check.isChecked() and not self.numbered_nir_check.isChecked():
-            QMessageBox.warning(self, "未选择背景", "请至少启用一种编号背景匹配。")
-            return
-        mapping, errors = self._mapping_from_table()
-        if errors:
-            QMessageBox.warning(self, "配对表不完整", "\n".join(errors[:20]))
-            return
-        if not mapping:
-            QMessageBox.warning(self, "没有配对", "请先生成或手动建立至少一行完整配对。")
-            return
-        matching_name = (
-            "display_order_forced_sequence" if self.display_basis_radio.isChecked() and self.force_sequence_check.isChecked()
-            else "display_order_strict" if self.display_basis_radio.isChecked()
-            else "round_number_forced_sequence" if self.force_sequence_check.isChecked()
-            else "round_number_strict"
+        entries = dict(self._checked_entries())
+        pairs, errors, warnings, missing = expand_rules(
+            self._rules(), entries, maximum=len(self.records)
         )
-        self._start_subtraction(mapping, matching_name)
+        self.mapping_table.setRowCount(len(pairs))
+        for row, pair in enumerate(pairs):
+            experiment = entries[pair.experiment]
+            ir_record = entries.get(pair.ir) if pair.ir is not None else None
+            nir_record = entries.get(pair.nir) if pair.nir is not None else None
+            row_warnings = self._pair_warning_details(pair, warnings)
+            automatic = pair.source != "手动规则"
+            status = "有警告" if row_warnings else ("待核对" if automatic else "正常")
+            source_label = "手动规则" if not automatic else "自动规则"
+            values = [
+                str(pair.experiment),
+                experiment.display_name,
+                str(pair.ir) if pair.ir is not None else "—",
+                ir_record.display_name if ir_record is not None else "不扣除",
+                str(pair.nir) if pair.nir is not None else "—",
+                nir_record.display_name if nir_record is not None else "不扣除",
+                source_label,
+                status,
+            ]
+            details = "\n\n".join(row_warnings)
+            if automatic and not details:
+                details = "自动建议配对，请人工核对实验谱与背景谱是否对应。"
+            if not details:
+                details = "序号检查通过。"
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(details if col == 7 else value)
+                self.mapping_table.setItem(row, col, item)
+
+        summary = [
+            f"配对检查结果：{len(pairs)} 组；硬性错误 {len(errors)} 项；警告 {len(warnings)} 项。"
+        ]
+        if missing:
+            summary.append(f"另有 {len(missing)} 条光谱未参与配对。")
+        if errors:
+            summary.append("存在必须修正的序号或规则错误。")
+        elif pairs:
+            summary.append("点击执行按钮后将弹出完整配对明细供确认。")
+        if self._suggestion_notes:
+            summary.append(f"自动建议另有 {len(self._suggestion_notes)} 项说明。")
+        if not pairs:
+            summary.append("尚无可执行配对。")
+        self.mapping_status_label.setText(" ".join(summary))
+        return entries, pairs, errors, warnings, missing
+
+    def _confirm_mapping_execution(self, entries, pairs, warnings, missing):
+        """展示本次实时配对检查结果；用户确认后才允许开始扣除。"""
+        automatic_count = sum(pair.source != "手动规则" for pair in pairs)
+        manual_count = len(pairs) - automatic_count
+        details = ["配对明细："]
+        for index, pair in enumerate(pairs, start=1):
+            experiment = entries[pair.experiment]
+            ir_record = entries.get(pair.ir) if pair.ir is not None else None
+            nir_record = entries.get(pair.nir) if pair.nir is not None else None
+            ir_text = (
+                f"{pair.ir}｜{ir_record.display_name}"
+                if pair.ir is not None and ir_record is not None else "不扣除"
+            )
+            nir_text = (
+                f"{pair.nir}｜{nir_record.display_name}"
+                if pair.nir is not None and nir_record is not None else "不扣除"
+            )
+            source = "自动规则" if pair.source != "手动规则" else "手动规则"
+            details.append(
+                f"{index}. 实验谱 {pair.experiment}｜{experiment.display_name}\n"
+                f"   IR BG：{ir_text}\n"
+                f"   NIR BG：{nir_text}\n"
+                f"   来源：{source}"
+            )
+
+        if warnings:
+            details.append("检查警告：")
+            details.extend(
+                f"{index}. {warning}"
+                for index, warning in enumerate(warnings, start=1)
+            )
+        if missing:
+            details.append(
+                "未参与配对的光谱："
+                + "、".join(map(str, missing))
+                + "。这些光谱不会进入本次背景扣除结果。"
+            )
+
+        message = QMessageBox(self)
+        message.setIcon(
+            QMessageBox.Icon.Warning if warnings or missing
+            else QMessageBox.Icon.Question
+        )
+        message.setWindowTitle("确认背景配对")
+        message.setText(f"配对检查通过：共 {len(pairs)} 组，可以执行背景扣除。")
+        visible_pairs = []
+        for pair in pairs[:5]:
+            ir_value = str(pair.ir) if pair.ir is not None else "不扣除"
+            nir_value = str(pair.nir) if pair.nir is not None else "不扣除"
+            visible_pairs.append(
+                f"实验谱 {pair.experiment} → IR BG {ir_value} / NIR BG {nir_value}"
+            )
+        if len(pairs) > 5:
+            visible_pairs.append(f"其余 {len(pairs) - 5} 组请展开详细信息查看。")
+        message.setInformativeText(
+            f"自动规则 {automatic_count} 组；手动规则 {manual_count} 组；"
+            f"警告 {len(warnings)} 项；未参与配对 {len(missing)} 条。\n"
+            + "\n".join(visible_pairs)
+            + "\n请核对配对结果。确认后将立即执行背景扣除。"
+        )
+        message.setDetailedText("\n\n".join(details))
+        message.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        message.button(QMessageBox.StandardButton.Yes).setText("确认并执行")
+        message.button(QMessageBox.StandardButton.No).setText("返回修改")
+        message.setDefaultButton(QMessageBox.StandardButton.No)
+        return message.exec() == QMessageBox.StandardButton.Yes
+
+    def _show_pairing_errors(self, errors, pair_count):
+        message = QMessageBox(self)
+        message.setIcon(QMessageBox.Icon.Warning)
+        message.setWindowTitle("配对检查未通过")
+        message.setText("当前配对存在必须修正的问题，尚未执行背景扣除。")
+        message.setInformativeText(
+            f"发现 {len(errors)} 项硬性错误；已在页面配对结果表中显示可解析的配对（{pair_count} 组）。"
+        )
+        message.setDetailedText(
+            "\n\n".join(
+                f"{index}. {error}" for index, error in enumerate(errors, start=1)
+            )
+        )
+        message.setStandardButtons(QMessageBox.StandardButton.Ok)
+        message.exec()
+
+    def _process_pairs(self):
+        """单按钮完整流程：实时检查 → 展示结果 → 用户确认 → 执行。"""
+        entries, pairs, errors, warnings, missing = self._preview_mapping()
+
+        if errors:
+            self._show_pairing_errors(errors, len(pairs))
+            return
+        if not pairs:
+            QMessageBox.information(
+                self,
+                "没有可执行的配对",
+                "当前没有有效配对。请先添加规则或使用“自动建议配对”，再执行背景扣除。",
+            )
+            return
+
+        if not self._confirm_mapping_execution(entries, pairs, warnings, missing):
+            return
+
+        mapping = [
+            (entries[pair.experiment], entries.get(pair.ir), entries.get(pair.nir))
+            for pair in pairs
+        ]
+        inputs = [record for row in mapping for record in row if record is not None]
+        if not confirm_processing_input_compatibility(self, inputs, "背景扣除"):
+            return
+        self._start_subtraction(mapping, "display_order_rules")
 
     def _start_subtraction(self, mapping, matching_name):
         start_revision = session_revision(self.session)
@@ -1307,17 +1124,11 @@ class BackgroundPage(QWidget):
             on_finished=lambda: self._set_result_valid(self._result_valid),
             progress_bar=self.progress,
             busy_widgets=(
-                self.manual_process_button, self.numbered_process_button,
-                self.import_button, self.refresh_button, self.clear_button,
-                self.source_table, self.experiment_list,
-                self.ir_bg_combo, self.nir_bg_combo,
-                self.subtract_ir_check, self.subtract_nir_check,
-                self.mapping_table, self.preview_mapping_button,
-                self.add_mapping_row_button, self.edit_mapping_row_button, self.remove_mapping_row_button,
-                self.exp_spec_edit, self.ir_spec_edit, self.nir_spec_edit,
-                self.round_basis_radio, self.display_basis_radio, self.force_sequence_check,
-                self.numbered_ir_check, self.numbered_nir_check, self.suggest_button,
-                self.export_button, self.next_button, self.skip_button,
+                self.process_button, self.import_button, self.refresh_button, self.clear_button,
+                self.source_table, self.select_all_source_button, self.select_none_source_button,
+                self.experiment_type_selector, self.rule_table, self.mapping_table,
+                self.add_rule_button, self.remove_rule_button,
+                self.clear_rules_button, self.suggest_button, self.export_button, self.next_button, self.skip_button,
             ),
         )
 
@@ -1325,8 +1136,9 @@ class BackgroundPage(QWidget):
         if self._source_mode == "excel":
             self.session.clear_pipeline_history()
         self.session.set_stage("background_corrected", output)
-        self.records_changed.emit()
         self._set_result_valid(bool(output))
+        self._refresh_preview_records()
+        self.records_changed.emit()
         self.log_panel.append(f"背景扣除完成：{len(output)} 张实验谱。")
         QMessageBox.information(self, "背景扣除完成", f"已生成 {len(output)} 张结果谱。")
 
@@ -1339,8 +1151,8 @@ class BackgroundPage(QWidget):
                 self,
                 "确认跳过背景扣除",
                 "本次会话已经生成背景扣除结果。\n"
-                "点击“是”将改用背景扣除前的当前页面数据进入光谱平滑；"
-                "如需使用已扣背景结果，请点击“继续光谱平滑”。",
+                "点击“是”将改用背景扣除前的当前页面数据进入光谱平滑与缩放；"
+                "如需使用已扣背景结果，请点击“继续光谱平滑与缩放”。",
             ):
                 return
         if records:
@@ -1355,6 +1167,7 @@ class BackgroundPage(QWidget):
             else:
                 self.session.set_current_records(records, stage=pass_through_stage)
         self._set_result_valid(False)
+        self._refresh_preview_records()
         self.records_changed.emit()
         self.request_next_page.emit()
 
@@ -1394,14 +1207,14 @@ class BackgroundPage(QWidget):
             QMessageBox.warning(self, "没有结果", "请先完成背景扣除。")
             return None
         if not self.export_processed_check.isChecked() and not self.export_plot_check.isChecked():
-            QMessageBox.warning(self, "未选择导出内容", "请至少勾选“处理结果Excel”或“处理后谱图”。")
+            QMessageBox.warning(self, "未选择导出内容", "请至少勾选“处理结果 Excel”或“处理后谱图”。")
             return None
         if self.auto_export_check.isChecked():
             parent = self._automatic_export_parent_or_prompt(records)
             if parent is None:
                 return None
         else:
-            folder = QFileDialog.getExistingDirectory(
+            folder = get_existing_directory(
                 self,
                 "选择背景扣除导出位置",
                 str(self._default_output_parent(records)),
@@ -1411,8 +1224,15 @@ class BackgroundPage(QWidget):
             parent = Path(folder)
         output = unique_timestamped_output_dir(parent, "background_corrected")
         limits, high_left, x_axis_mode = self._plot_limits(records[0])
+        y_limits = self.plot_range.y_values()
+        if self.export_plot_check.isChecked() and (
+            y_limits is None or y_limits[0] >= y_limits[1]
+        ):
+            QMessageBox.warning(self, "纵坐标范围错误", "请保证导出图 Y 下限小于 Y 上限。")
+            return None
         settings = {
             "export_x_axis": x_axis_mode,
+            "export_y_limits": y_limits,
             "stage": "background_corrected",
             "export_image_size_inches": self.export_image_size.value(),
             "records": [
@@ -1436,6 +1256,7 @@ class BackgroundPage(QWidget):
             records,
             output,
             limits,
+            y_limits,
             high_left,
             settings,
             bool(self.export_processed_check.isChecked()),
@@ -1445,6 +1266,7 @@ class BackgroundPage(QWidget):
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "输出失败", message),
             progress_bar=self.progress,
-            busy_widgets=(self.export_button, self.manual_process_button, self.numbered_process_button),
+            busy_widgets=(self.export_button, self.process_button, self.import_button, self.refresh_button, self.clear_button, self.source_table, self.rule_table, self.select_all_source_button, self.select_none_source_button, self.experiment_type_selector, self.suggest_button, self.add_rule_button, self.remove_rule_button, self.clear_rules_button, self.next_button, self.skip_button),
+            on_finished=lambda: self._set_result_valid(self._result_valid),
         )
         return output

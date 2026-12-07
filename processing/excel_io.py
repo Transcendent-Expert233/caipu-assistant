@@ -44,11 +44,18 @@ SUMMARY_COLUMNS = [
     "polarization",
     "sample",
     "grating",
+    "od_value",
+    "filter_value",
     "ir_center_wavenumber_cm",
     "target_angle_deg",
     "actual_angle_deg",
     "waveplate_type",
     "nir_wavelength_nm",
+    "nir_wavelength_source",
+    "nir_wavelength_spe_nm",
+    "nir_wavelength_json_nm",
+    "nir_wavelength_manifest_nm",
+    "nir_wavelength_conflict",
     "exposure_seconds",
     "exposures_per_frame",
     "frame_combination",
@@ -219,7 +226,11 @@ def load_records_from_excel(path) -> list[SpectrumRecord]:
                 if normalization_key and normalization_key in metadata:
                     metadata[normalization_key] = value
                 else:
-                    metadata[column] = str(value) if column == "app_version" else value
+                    metadata[column] = (
+                        str(value)
+                        if column in {"app_version", "od_value", "filter_value"}
+                        else value
+                    )
 
             display_name = str(row.get("display_name", sheet_name))
             source_file = str(row.get("source_file", path))

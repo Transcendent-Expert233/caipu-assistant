@@ -8,13 +8,23 @@ from typing import Any
 
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from gui.widgets.button_styles import style_primary_action_button
+
+from gui.widgets.scroll_layout import configure_page_scroll_area
+
+from gui.widgets.ui_layouts import (
+    add_export_option_rows,
+    add_labeled_widget_row,
+    add_output_action_row,
+    apply_group_box_style,
+    create_export_settings_layout,
+)
 from gui.widgets.matplotlib_toolbar import SvgPreferredNavigationToolbar as NavigationToolbar
 from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
-    QFileDialog,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -23,6 +33,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QScrollArea,
     QTableWidget,
     QTableWidgetItem,
@@ -30,18 +41,32 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.widgets.file_dialogs import (
+    get_open_file_names,
+    get_open_file_name,
+    get_save_file_name,
+    get_existing_directory,
+)
+
 from app_info import APP_VERSION
 from gui.spectrum_analysis.analysis_worker import start_analysis_task
 from gui.spectrum_analysis.common_widgets import (
     ExperimentTypeQuickSelector,
+    stage_display_name,
     ImageExportSizeWidget,
     confirm_clear_loaded_data,
     distinct_parent_directories,
     set_uniform_button_width,
+    create_or_separator,
+    style_export_button,
 )
 from gui.widgets.log_panel import LogPanel
 from gui.widgets.message_boxes import ask_yes_no
-from gui.widgets.table_layout import apply_table_column_widths, configure_scrollable_table
+from gui.widgets.table_layout import (
+    apply_table_column_widths,
+    configure_scrollable_table,
+    configure_table_height_policy,
+)
 from gui.widgets.no_wheel_spinbox import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox
 from processing.axis_conversion import ir_wavenumber_to_sfg_wavelength
 from processing.excel_io import load_records_from_excel
@@ -65,7 +90,8 @@ from processing.nonlinear_fit import (
     load_chi2_workbook,
     parse_engineering_number,
     reference_input_unit,
-    suggest_peak_center,
+    suggest_peak_initials,
+    summarize_amplitude_initials,
     validate_unique_channel_labels,
 )
 from processing.plot_style import configure_matplotlib_chinese
@@ -77,10 +103,12 @@ FIT_WAVENUMBER_GUIDE = (
     "即使预览或导出图片选择 SFG 波长作为横坐标，这些拟合参数仍保持波数定义。"
 )
 
+DEFAULT_PEAK_GAMMA_CM = 10.0
+
 EFFECTIVE_UNIT_GUIDE = (
-    f"本页统一使用有效二阶非线性极化率：χeff^(2) 的数值单位为 {EFFECTIVE_CHI_UNIT}，"
-    f"|χeff^(2)|^2 的数值单位为 {EFFECTIVE_CHI2_UNIT}。"
-    f"振子 A 的数值单位为 {OSCILLATOR_AMPLITUDE_UNIT}。"
+    f"单位约定：χeff^(2) 使用 {EFFECTIVE_CHI_UNIT}，"
+    f"|χeff^(2)|^2 使用 {EFFECTIVE_CHI2_UNIT}，"
+    f"振子 A 使用 {OSCILLATOR_AMPLITUDE_UNIT}。"
 )
 
 
@@ -89,12 +117,12 @@ NONLINEAR_TABLE_WIDTHS = {
     "reference": {0: 160, 1: 100, 2: 190, 3: 180, 4: 320, 5: 220, 6: 100},
     "fit_data": {0: 100, 1: 220, 2: 230, 3: 380, 4: 100},
     "oscillator": {
-        0: 150, 1: 105, 2: 110, 3: 110, 4: 110, 5: 110,
-        6: 110, 7: 100, 8: 100, 9: 100, 10: 145, 11: 105, 12: 105, 13: 105,
+        0: 140, 1: 95, 2: 105, 3: 95, 4: 95, 5: 95,
+        6: 105, 7: 90, 8: 90, 9: 90, 10: 135, 11: 90, 12: 90, 13: 90,
+        14: 105, 15: 90, 16: 100, 17: 90,
+        18: 105, 19: 95, 20: 100, 21: 95,
     },
-    "channel_parameters": {0: 180, 1: 140, 2: 280, 3: 140},
     "metrics": {0: 150, 1: 90, 2: 230},
-    "results": {0: 150, 1: 170, 2: 110, 3: 180, 4: 190, 5: 210, 6: 520, 7: 100, 8: 210},
 }
 
 
@@ -196,10 +224,7 @@ class NonlinearFitTab(QWidget):
 
     @staticmethod
     def _style_group(group):
-        group.setStyleSheet(
-            "QGroupBox{font-size:12pt;font-weight:bold;}"
-            "QGroupBox *{font-size:9.75pt;font-weight:normal;}"
-        )
+        apply_group_box_style(group)
 
     @staticmethod
     def _check_item(text="", checked=True, editable=False):
@@ -233,8 +258,7 @@ class NonlinearFitTab(QWidget):
         outer.addWidget(description)
 
         scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        configure_page_scroll_area(scroll)
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -253,7 +277,6 @@ class NonlinearFitTab(QWidget):
         self._style_group(log_group)
         log_layout = QVBoxLayout(log_group)
         self.log_panel = LogPanel()
-        self.log_panel.setMinimumHeight(150)
         log_layout.addWidget(self.log_panel)
         layout.addWidget(log_group)
         layout.addStretch()
@@ -275,6 +298,7 @@ class NonlinearFitTab(QWidget):
         layout.addWidget(info)
         row = QHBoxLayout()
         self.load_spectra_button = QPushButton("读取处理结果 Excel")
+        style_primary_action_button(self.load_spectra_button)
         self.clear_spectra_button = QPushButton("清空本页实验谱")
         self.select_spectra_all_button = QPushButton("全选")
         self.select_spectra_none_button = QPushButton("取消全选")
@@ -310,8 +334,9 @@ class NonlinearFitTab(QWidget):
             self.spectrum_table,
             NONLINEAR_TABLE_WIDTHS["spectrum"],
             content_columns=(0,),
+            no_elide_columns=(2,),
         )
-        self.spectrum_table.setMinimumHeight(180)
+        configure_table_height_policy(self.spectrum_table, populated_min_height=180)
         self.spectrum_table.setToolTip(
             "双击“偏振/通道标签”可修改名称。相同偏振组合对应多组实验时，可勾选这些光谱后使用“为选定重复标签添加编号”。"
             "将鼠标停在文件名上可查看完整路径，表格可横向滚动查看各列内容。"
@@ -355,8 +380,9 @@ class NonlinearFitTab(QWidget):
             self.reference_table,
             NONLINEAR_TABLE_WIDTHS["reference"],
             content_columns=(0, 2, 5),
+            no_elide_columns=(4, 6),
         )
-        self.reference_table.setMinimumHeight(180)
+        configure_table_height_policy(self.reference_table, populated_min_height=180)
         layout.addWidget(self.reference_table)
         return group
 
@@ -366,8 +392,9 @@ class NonlinearFitTab(QWidget):
         layout = QVBoxLayout(group)
         actions = QHBoxLayout()
         self.calculate_chi2_button = QPushButton("计算样品 |χeff⁽²⁾|²")
+        style_primary_action_button(self.calculate_chi2_button)
         self.export_chi2_button = QPushButton("导出样品 χ² Excel")
-        self.export_chi2_button.setStyleSheet("QPushButton{background:#43a047;color:white;font-weight:bold;padding:5px;}")
+        style_export_button(self.export_chi2_button)
         actions.addWidget(self.calculate_chi2_button)
         actions.addWidget(self.export_chi2_button)
         actions.addStretch()
@@ -413,9 +440,17 @@ class NonlinearFitTab(QWidget):
         self.use_current_chi2_button = QPushButton("载入当前计算的 χ²")
         self.load_chi2_button = QPushButton("读取样品 χ² Excel")
         self.clear_fit_data_button = QPushButton("清空拟合数据")
-        set_uniform_button_width(self.use_current_chi2_button, self.load_chi2_button, self.clear_fit_data_button)
+        style_primary_action_button(self.use_current_chi2_button)
+        style_primary_action_button(self.load_chi2_button)
+        set_uniform_button_width(
+            self.use_current_chi2_button,
+            self.load_chi2_button,
+        )
+        self.chi2_source_or_label = create_or_separator()
         row.addWidget(self.use_current_chi2_button)
+        row.addWidget(self.chi2_source_or_label)
         row.addWidget(self.load_chi2_button)
+        row.addSpacing(12)
         row.addWidget(self.clear_fit_data_button)
         row.addStretch()
         layout.addLayout(row)
@@ -453,14 +488,15 @@ class NonlinearFitTab(QWidget):
             NONLINEAR_TABLE_WIDTHS["fit_data"],
             content_columns=(0, 1, 4),
         )
-        self.fit_data_table.setMinimumHeight(170)
+        configure_table_height_policy(self.fit_data_table, populated_min_height=170)
         layout.addWidget(self.fit_data_table)
         return group
 
     def _build_fit_range_group(self):
         group = QGroupBox("E. 设置拟合范围与全局拟合选项")
         self._style_group(group)
-        layout = QGridLayout(group)
+        layout = QVBoxLayout(group)
+        layout.setSpacing(7)
         self.fit_lower_spin = NoWheelDoubleSpinBox()
         self.fit_upper_spin = NoWheelDoubleSpinBox()
         for spin in (self.fit_lower_spin, self.fit_upper_spin):
@@ -468,12 +504,17 @@ class NonlinearFitTab(QWidget):
             spin.setDecimals(2)
             spin.setSingleStep(5.0)
             spin.setSuffix(" cm⁻¹")
-        layout.addWidget(QLabel("拟合波数下限："), 0, 0)
-        layout.addWidget(self.fit_lower_spin, 0, 1)
-        layout.addWidget(QLabel("拟合波数上限："), 0, 2)
-        layout.addWidget(self.fit_upper_spin, 0, 3)
+        range_row = QHBoxLayout()
+        range_row.setSpacing(10)
+        range_row.addWidget(QLabel("拟合波数下限："))
+        range_row.addWidget(self.fit_lower_spin)
+        range_row.addSpacing(12)
+        range_row.addWidget(QLabel("拟合波数上限："))
+        range_row.addWidget(self.fit_upper_spin)
         self.auto_fit_range_button = QPushButton("使用所选通道共同有效范围")
-        layout.addWidget(self.auto_fit_range_button, 0, 4)
+        range_row.addWidget(self.auto_fit_range_button)
+        range_row.addStretch(1)
+        layout.addLayout(range_row)
 
         self.equal_weight_check = QCheckBox("各通道残差按自身强度尺度归一化（等权联动）")
         self.equal_weight_check.setChecked(True)
@@ -481,7 +522,7 @@ class NonlinearFitTab(QWidget):
             "勾选后，不同强度量级的通道会获得更接近的拟合权重，适合希望各通道共同影响拟合结果的情况。"
             "取消勾选后，强度较大的通道会对总残差产生更大的影响。"
         )
-        layout.addWidget(self.equal_weight_check, 1, 0, 1, 5)
+        layout.addWidget(self.equal_weight_check)
 
         self.multi_start_check = QCheckBox("多初值搜索")
         self.multi_start_check.setChecked(True)
@@ -489,7 +530,7 @@ class NonlinearFitTab(QWidget):
             "启用后，程序会从当前初值和多组自动生成的初值开始拟合，并选择效果最好的一组继续优化。"
             "这通常更容易找到稳定结果，但会增加拟合时间。"
         )
-        layout.addWidget(self.multi_start_check, 2, 0, 1, 5)
+        layout.addWidget(self.multi_start_check)
 
         self.max_nfev_spin = NoWheelSpinBox()
         self.max_nfev_spin.setRange(100, 100000)
@@ -498,8 +539,7 @@ class NonlinearFitTab(QWidget):
             "设置一次最终联动拟合允许的最大计算次数。模型较复杂或收敛较慢时可以适当增大，"
             "数值越大，允许的拟合时间通常也越长。"
         )
-        layout.addWidget(QLabel("最大模型计算次数："), 3, 0)
-        layout.addWidget(self.max_nfev_spin, 3, 1)
+        add_labeled_widget_row(layout, "最大模型计算次数：", self.max_nfev_spin, label_width=170)
         return group
 
     def _build_oscillator_group(self):
@@ -508,6 +548,7 @@ class NonlinearFitTab(QWidget):
         layout = QVBoxLayout(group)
         actions = QHBoxLayout()
         self.add_peak_button = QPushButton("添加振子")
+        style_primary_action_button(self.add_peak_button)
         self.remove_peak_button = QPushButton("删除所选振子")
         self.link_all_centers_check = QCheckBox("所有偏振共享振子峰位")
         self.link_all_gammas_check = QCheckBox("所有偏振共享振子 HWHM")
@@ -525,9 +566,10 @@ class NonlinearFitTab(QWidget):
         layout.addLayout(actions)
 
         mode_note = QLabel(
-            "参数联动方式：Linked 表示各通道共享同一个参数，Free 表示各通道分别拟合，Fixed 表示保持当前初值不变。"
-            "Gaussian σ 仅用于 Voigt 振子。"
-            + FIT_WAVENUMBER_GUIDE
+            "峰位、HWHM 和 Gaussian σ 支持 Linked / Free / Fixed（σ 仅用于 Voigt 振子）；"
+            "振幅 A 与相位 φ 支持 Free / Fixed。每个振子共用一个 A 初值，由各通道估算值的中位数生成；"
+            "Free 模式下各通道独立优化，Fixed 模式下共用固定值。相位初值按通道保存，表中显示均值，"
+            "编辑后同步到各通道。"
         )
         mode_note.setWordWrap(True)
         layout.addWidget(mode_note)
@@ -672,94 +714,93 @@ class NonlinearFitTab(QWidget):
         layout.addWidget(equation_panel)
 
         unit_note = QLabel(
-            EFFECTIVE_UNIT_GUIDE
-            + " 模型中的非共振项直接使用有效二阶非线性极化率单位，振子 A 使用 χeff^(2)*波数单位。"
-            + FIT_WAVENUMBER_GUIDE
+            "峰位、Lorentzian HWHM Γ 与 Voigt Gaussian σ 始终按 cm^-1 拟合。"
         )
         unit_note.setWordWrap(True)
         layout.addWidget(unit_note)
-        fit_unit_grid = QGridLayout()
-        self.fit_chi2_unit_label = QLabel(f"χ² 数值单位：{EFFECTIVE_CHI2_UNIT}")
-        fit_unit_grid.addWidget(self.fit_chi2_unit_label, 0, 0, 1, 4)
+        nr_parameter_title = QLabel("非共振项参数（只读）")
+        nr_parameter_title.setStyleSheet("font-weight:bold;")
+        layout.addWidget(nr_parameter_title)
+        self.nr_parameter_table = QTableWidget(0, 3)
+        self.nr_parameter_table.setHorizontalHeaderLabels(
+            ["通道", "非共振振幅初值", "相位 / °"]
+        )
+        self.nr_parameter_table.setToolTip(
+            "只读显示各通道的非共振振幅初值。"
+        )
+        configure_scrollable_table(
+            self.nr_parameter_table,
+            {0: 180, 1: 260, 2: 120},
+            content_columns=(0, 1, 2),
+        )
+        configure_table_height_policy(self.nr_parameter_table, populated_min_height=125)
+        self.nr_parameter_table.setMaximumHeight(150)
+        layout.addWidget(self.nr_parameter_table)
+
+        # 三种单位采用三个等宽单元；每个单元内部固定标签宽度、左对齐数值。
+        # 不使用稀疏 QGridLayout，避免最大化窗口时列宽被分散到标签和值之间。
+        unit_titles = ["χ² 数值单位：", "非共振 χ 振幅单位：", "振子 A 振幅单位："]
+        label_probe = [QLabel(text) for text in unit_titles]
+        unit_label_width = max(label.sizeHint().width() for label in label_probe) + 4
+
+        self.fit_chi2_unit_label = QLabel(EFFECTIVE_CHI2_UNIT)
         self.nr_amp_unit_label = QLabel(EFFECTIVE_CHI_UNIT)
         self.osc_amp_unit_label = QLabel(OSCILLATOR_AMPLITUDE_UNIT)
-        self.nr_amp_unit_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.osc_amp_unit_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        fit_unit_grid.addWidget(QLabel("非共振 χ 振幅单位："), 1, 0)
-        fit_unit_grid.addWidget(self.nr_amp_unit_label, 1, 1)
-        fit_unit_grid.addWidget(QLabel("振子 A 振幅单位："), 1, 2)
-        fit_unit_grid.addWidget(self.osc_amp_unit_label, 1, 3)
-        layout.addLayout(fit_unit_grid)
+        unit_values = [
+            self.fit_chi2_unit_label,
+            self.nr_amp_unit_label,
+            self.osc_amp_unit_label,
+        ]
+        for value_label in unit_values:
+            value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            value_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            value_label.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Preferred,
+            )
 
-        self.oscillator_table = QTableWidget(0, 14)
+        fit_unit_row = QHBoxLayout()
+        fit_unit_row.setContentsMargins(0, 4, 0, 4)
+        fit_unit_row.setSpacing(14)
+        for title, value_label in zip(unit_titles, unit_values):
+            cell = QWidget()
+            cell_layout = QHBoxLayout(cell)
+            cell_layout.setContentsMargins(0, 0, 0, 0)
+            cell_layout.setSpacing(6)
+            title_label = QLabel(title)
+            title_label.setFixedWidth(unit_label_width)
+            title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            title_label.setSizePolicy(
+                QSizePolicy.Policy.Fixed,
+                QSizePolicy.Policy.Preferred,
+            )
+            cell_layout.addWidget(title_label)
+            cell_layout.addWidget(value_label, 1)
+            fit_unit_row.addWidget(cell, 1)
+        layout.addLayout(fit_unit_row)
+
+        self.oscillator_table = QTableWidget(0, 22)
         self.oscillator_table.setHorizontalHeaderLabels(
             ["名称", "峰型", "峰位模式", "峰位下限", "峰位初值", "峰位上限",
              "HWHM 模式", "Γ下限", "Γ初值", "Γ上限",
-             "Gaussian σ 模式", "σ下限", "σ初值", "σ上限"]
+             "Gaussian σ 模式", "σ下限", "σ初值", "σ上限",
+             "振幅模式", "A 下限", "A 初值（公共）", "A 上限",
+             "相位模式", "φ 下限 / °", "φ 初值（均值） / °", "φ 上限 / °"]
         )
         configure_scrollable_table(
             self.oscillator_table,
             NONLINEAR_TABLE_WIDTHS["oscillator"],
             content_columns=(0,),
         )
-        self.oscillator_table.setMinimumHeight(190)
+        configure_table_height_policy(self.oscillator_table, populated_min_height=190)
         layout.addWidget(self.oscillator_table)
 
-        bounds = QGridLayout()
-        self.amp_lower_edit = QLineEdit("0")
-        self.amp_upper_edit = QLineEdit("1E12")
-        self.phase_lower_spin = NoWheelDoubleSpinBox()
-        self.phase_upper_spin = NoWheelDoubleSpinBox()
-        for spin in (self.phase_lower_spin, self.phase_upper_spin):
-            spin.setRange(-3600, 3600)
-            spin.setDecimals(1)
-            spin.setSuffix("°")
-        self.phase_lower_spin.setValue(-180.0)
-        self.phase_upper_spin.setValue(180.0)
-        self.nr_amp_lower_edit = QLineEdit("0")
-        self.nr_amp_upper_edit = QLineEdit("1E12")
-        for edit in (self.amp_lower_edit, self.amp_upper_edit, self.nr_amp_lower_edit, self.nr_amp_upper_edit):
-            edit.setFixedWidth(125)
-        for spin in (self.phase_lower_spin, self.phase_upper_spin):
-            spin.setFixedWidth(125)
-        self.amp_bounds_label = QLabel("振子振幅 Bounds：")
-        bounds.addWidget(self.amp_bounds_label, 0, 0)
-        bounds.addWidget(self.amp_lower_edit, 0, 1)
-        bounds.addWidget(QLabel("～"), 0, 2)
-        bounds.addWidget(self.amp_upper_edit, 0, 3)
-        bounds.addWidget(QLabel("相位 Bounds："), 0, 4)
-        bounds.addWidget(self.phase_lower_spin, 0, 5)
-        bounds.addWidget(QLabel("～"), 0, 6)
-        bounds.addWidget(self.phase_upper_spin, 0, 7)
-        self.nr_amp_bounds_label = QLabel("非共振振幅 Bounds：")
-        bounds.addWidget(self.nr_amp_bounds_label, 1, 0)
-        bounds.addWidget(self.nr_amp_lower_edit, 1, 1)
-        bounds.addWidget(QLabel("～"), 1, 2)
-        bounds.addWidget(self.nr_amp_upper_edit, 1, 3)
-        layout.addLayout(bounds)
-
-        channel_row = QHBoxLayout()
-        channel_row.addWidget(QLabel("编辑当前通道模型初值："))
-        self.model_channel_combo = NoWheelComboBox()
-        channel_row.addWidget(self.model_channel_combo)
-        self.load_fit_as_initial_button = QPushButton("将拟合结果作为新初值")
-        self.load_fit_as_initial_button.setToolTip(
-            "将最近一次拟合结果填回当前模型初值，便于继续调整并进行下一轮拟合。"
-            "共享参数使用共享拟合值；各通道独立拟合的峰位和宽度会取各通道结果的平均值作为新的共同初值。"
+        oscillator_note = QLabel(
+            "添加振子时，A 初值根据各通道在猜测峰位附近的 |χeff| 局部对比度估算，仅作为优化起点，"
+            "不能唯一确定真实振幅与相位。非共振振幅按通道独立拟合，范围固定为 0 至 1×10¹²。"
         )
-        channel_row.addWidget(self.load_fit_as_initial_button)
-        channel_row.addStretch()
-        layout.addLayout(channel_row)
-
-        self.channel_parameter_table = QTableWidget(0, 4)
-        self.channel_parameter_table.setHorizontalHeaderLabels(["参数", "振幅初值", "振幅单位", "相位初值 / °"])
-        configure_scrollable_table(
-            self.channel_parameter_table,
-            NONLINEAR_TABLE_WIDTHS["channel_parameters"],
-            content_columns=(0, 2),
-        )
-        self.channel_parameter_table.setMinimumHeight(170)
-        layout.addWidget(self.channel_parameter_table)
+        oscillator_note.setWordWrap(True)
+        layout.addWidget(oscillator_note)
         return group
 
     def _build_fit_preview_group(self):
@@ -778,10 +819,10 @@ class NonlinearFitTab(QWidget):
         self.fit_high_left_check = QCheckBox("高波数在左侧")
         row.addWidget(self.fit_high_left_check)
         row.addStretch()
-        self.run_fit_button = QPushButton("执行多通道联动拟合")
-        self.run_fit_button.setStyleSheet("QPushButton{background:#1976d2;color:white;font-weight:bold;padding:6px;}")
-        row.addWidget(self.run_fit_button)
         layout.addLayout(row)
+        self.run_fit_button = QPushButton("执行多通道联动拟合")
+        style_primary_action_button(self.run_fit_button)
+        add_output_action_row(layout, [self.run_fit_button])
         self.fit_state_label = QLabel("当前显示：模型初值预览")
         layout.addWidget(self.fit_state_label)
         self.fit_figure = Figure(figsize=(8.2, 6.0), dpi=100)
@@ -801,9 +842,7 @@ class NonlinearFitTab(QWidget):
         layout.addWidget(self.result_summary_label)
 
         output_note = QLabel(
-            EFFECTIVE_UNIT_GUIDE
-            + FIT_WAVENUMBER_GUIDE
-            + " 拟合结果和导出文件均使用这些固定单位。"
+            "拟合结果及导出文件的单位以各列标题为准。"
         )
         output_note.setWordWrap(True)
         layout.addWidget(output_note)
@@ -815,63 +854,76 @@ class NonlinearFitTab(QWidget):
             NONLINEAR_TABLE_WIDTHS["metrics"],
             content_columns=(0,),
         )
+        configure_table_height_policy(self.metric_table, populated_min_height=145)
         self.metric_table.setMaximumHeight(180)
         layout.addWidget(self.metric_table)
-        self.result_table = QTableWidget(0, 9)
+        result_channel_row = QHBoxLayout()
+        result_channel_row.addWidget(QLabel("查看拟合通道："))
+        self.result_channel_combo = NoWheelComboBox()
+        self.result_channel_combo.setMinimumWidth(180)
+        result_channel_row.addWidget(self.result_channel_combo)
+        result_channel_row.addStretch()
+        layout.addLayout(result_channel_row)
+
+        self.result_table = QTableWidget(0, 8)
         self.result_table.setHorizontalHeaderLabels(
             [
-                "通道", "参数", "峰型", "峰位 / cm⁻¹", "HWHM Γ / cm⁻¹", "Gaussian σ / cm⁻¹",
+                "参数", "峰型", "峰位 / cm⁻¹", "HWHM Γ / cm⁻¹", "Gaussian σ / cm⁻¹",
                 f"振幅 / {EFFECTIVE_CHI_UNIT}（非共振）；{OSCILLATOR_AMPLITUDE_UNIT}（振子）",
                 "相位 / °", "模式",
             ]
         )
         configure_scrollable_table(
             self.result_table,
-            NONLINEAR_TABLE_WIDTHS["results"],
-            content_columns=(0, 1, 2, 6, 8),
+            {0: 170, 1: 105, 2: 180, 3: 190, 4: 210, 5: 500, 6: 100, 7: 210},
+            content_columns=(0, 1, 5, 7),
         )
-        self.result_table.setMinimumHeight(240)
+        configure_table_height_policy(self.result_table, populated_min_height=240)
         layout.addWidget(self.result_table)
+
+        self.load_fit_as_initial_button = QPushButton("将当前拟合结果作为新初值")
+        self.load_fit_as_initial_button.setToolTip(
+            "将所有通道的拟合结果写回当前模型初值；峰位、HWHM、Gaussian σ 的通道结果取均值"
+            "写入振子表；振幅结果按通道取中位数后作为公共初值，相位仍保留各通道独立结果。"
+        )
+        style_primary_action_button(self.load_fit_as_initial_button)
+        add_output_action_row(layout, [self.load_fit_as_initial_button])
         return group
 
     def _build_export_group(self):
-        group = QGroupBox("I. 输出")
+        group = QGroupBox("I. 输出设置")
         self._style_group(group)
-        layout = QGridLayout(group)
+        layout = create_export_settings_layout(group)
 
-        layout.addWidget(QLabel("导出图片尺寸 / 长宽比："), 0, 0)
         self.fit_image_size = ImageExportSizeWidget(default_width=8.2, default_height=6.2)
-        layout.addWidget(self.fit_image_size, 0, 1, 1, 4)
-
-        layout.addWidget(QLabel("导出内容："), 1, 0)
+        add_labeled_widget_row(layout, "导出图片尺寸 / 长宽比：", self.fit_image_size)
         self.export_fit_excel_check = QCheckBox("拟合参数与曲线 Excel")
         self.export_fit_excel_check.setChecked(True)
         self.export_fit_images_check = QCheckBox("拟合图片")
         self.export_fit_images_check.setChecked(True)
         self.export_fit_json_check = QCheckBox("拟合设置 JSON")
         self.export_fit_json_check.setChecked(True)
-        self.export_fit_origin_check = QCheckBox("在原目录导出当前结果")
+        self.export_fit_origin_check = QCheckBox("优先使用输入文件所在目录")
         self.export_fit_origin_check.setChecked(True)
         self.export_fit_origin_check.setToolTip(
             "勾选后，拟合结果保存到输入 χ² Excel 所在文件夹。"
             "当输入数据来自多个文件夹或没有可确定的输入文件夹时，会请你选择导出位置。"
         )
-        layout.addWidget(self.export_fit_excel_check, 1, 1)
-        layout.addWidget(self.export_fit_images_check, 1, 2)
-        layout.addWidget(self.export_fit_json_check, 1, 3)
-        layout.addWidget(self.export_fit_origin_check, 1, 4)
-
-        self.export_fit_button = QPushButton("导出")
-        self.export_fit_button.setStyleSheet(
-            "QPushButton{background:#43a047;color:white;font-weight:bold;padding:5px 18px;}"
+        add_export_option_rows(
+            layout,
+            [
+                self.export_fit_excel_check, self.export_fit_images_check,
+                self.export_fit_json_check,
+            ],
+            location_checkbox=self.export_fit_origin_check,
         )
+
+        self.export_fit_button = QPushButton("导出结果")
+        style_export_button(self.export_fit_button)
         self.export_fit_button.setToolTip(
             "按上方勾选内容导出当前有效拟合结果。"
         )
-        action = QHBoxLayout()
-        action.addStretch()
-        action.addWidget(self.export_fit_button)
-        layout.addLayout(action, 2, 0, 1, 5)
+        add_output_action_row(layout, [self.export_fit_button])
         return group
 
     def _connect_signals(self):
@@ -917,14 +969,9 @@ class NonlinearFitTab(QWidget):
         self.link_all_centers_check.toggled.connect(lambda checked: self._set_all_modes(2, checked))
         self.link_all_gammas_check.toggled.connect(lambda checked: self._set_all_modes(6, checked))
         self.link_all_sigmas_check.toggled.connect(lambda checked: self._set_all_modes(10, checked))
-        self.oscillator_table.itemChanged.connect(self._on_model_changed)
-        self.model_channel_combo.currentIndexChanged.connect(self._rebuild_channel_parameter_table)
-        self.channel_parameter_table.itemChanged.connect(self._on_channel_parameter_changed)
+        self.oscillator_table.itemChanged.connect(self._on_oscillator_item_changed)
         self.load_fit_as_initial_button.clicked.connect(self._load_fit_as_initial)
-        for edit in (self.amp_lower_edit, self.amp_upper_edit, self.nr_amp_lower_edit, self.nr_amp_upper_edit):
-            edit.editingFinished.connect(self._on_model_changed)
-        self.phase_lower_spin.valueChanged.connect(self._on_model_changed)
-        self.phase_upper_spin.valueChanged.connect(self._on_model_changed)
+        self.result_channel_combo.currentIndexChanged.connect(self._populate_channel_result_table)
 
         self.fit_preview_combo.currentIndexChanged.connect(self._draw_fit_preview)
         self.fit_axis_combo.currentIndexChanged.connect(self._draw_fit_preview)
@@ -1101,7 +1148,7 @@ class NonlinearFitTab(QWidget):
             messages.append(str(exc))
         if non_normalized:
             messages.append(
-                f"当前选中的 {non_normalized} 张谱不是 reference_normalized。程序仍允许继续计算，"
+                f"当前选中的 {non_normalized} 张谱尚未进行参考样品归一化。程序仍允许继续计算，"
                 "但所得曲线未必具有严格的参考法 |χeff⁽²⁾|² 物理意义。"
             )
         if unverified:
@@ -1113,7 +1160,7 @@ class NonlinearFitTab(QWidget):
             self.input_warning.hide()
 
     def _load_spectra(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "读取处理结果 Excel", "", "Excel (*.xlsx *.xls)")
+        paths, _ = get_open_file_names(self, "读取处理结果 Excel", "", "Excel (*.xlsx *.xls)")
         if not paths:
             return
         new_paths = self._unique_new_paths(paths, self.spectrum_paths)
@@ -1162,7 +1209,7 @@ class NonlinearFitTab(QWidget):
 
                 metadata = record.metadata or {}
                 stage = str(metadata.get("processing_stage") or "unknown")
-                self.spectrum_table.setItem(row, 3, self._readonly_item(stage))
+                self.spectrum_table.setItem(row, 3, self._readonly_item(stage_display_name(stage)))
                 warnings = []
                 if channel == "待填写":
                     warnings.append("请填写偏振/通道标签")
@@ -1366,7 +1413,7 @@ class NonlinearFitTab(QWidget):
         input_quantity = str(widgets["quantity"].currentData())
         input_unit = reference_input_unit(input_quantity)
         quantity_label = self._reference_quantity_label(input_quantity)
-        path, _ = QFileDialog.getOpenFileName(
+        path, _ = get_open_file_name(
             self,
             f"选择参考 {quantity_label} Excel（第二列：{input_unit}）",
             "",
@@ -1528,7 +1575,7 @@ class NonlinearFitTab(QWidget):
             if not ask_yes_no(
                 self,
                 "输入尚未参考归一化",
-                f"当前选择中有 {len(non_normalized)} 张谱不是 reference_normalized。\n\n"
+                f"当前选择中有 {len(non_normalized)} 张谱尚未进行参考样品归一化。\n\n"
                 "程序仍允许继续执行数值乘法，但结果未必具有严格的参考法 "
                 "|χeff⁽²⁾|² 物理意义。该警告会写入输出 metadata。\n\n是否继续？",
             ):
@@ -1592,7 +1639,7 @@ class NonlinearFitTab(QWidget):
     def _export_chi2(self):
         if not self.chi2_valid:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "导出样品 χ² Excel", "sample_effective_chi2.xlsx", "Excel (*.xlsx)")
+        path, _ = get_save_file_name(self, "导出样品 χ² Excel", "sample_effective_chi2.xlsx", "Excel (*.xlsx)")
         if not path:
             return
         if not str(path).lower().endswith(".xlsx"):
@@ -1624,7 +1671,7 @@ class NonlinearFitTab(QWidget):
         QMessageBox.information(self, "载入完成", f"已将 {len(self.fit_records)} 个当前 χ² 通道载入拟合模块。")
 
     def _load_chi2(self):
-        paths, _ = QFileDialog.getOpenFileNames(
+        paths, _ = get_open_file_names(
             self,
             f"读取样品 χ² Excel（普通两列第二列：{EFFECTIVE_CHI2_UNIT}）",
             "",
@@ -1714,13 +1761,16 @@ class NonlinearFitTab(QWidget):
         self.fit_config = None
         self.fit_data_table.setRowCount(0)
         self.fit_experiment_type_selector.set_records([])
-        self.model_channel_combo.clear()
         self.fit_preview_combo.clear()
-        self.channel_parameter_table.setRowCount(0)
-        self.fit_chi2_unit_label.setText(f"χ² 数值单位：{EFFECTIVE_CHI2_UNIT}")
+        self.result_channel_combo.clear()
+        self.nr_parameter_table.setRowCount(0)
+        self.result_table.setRowCount(0)
+        self.fit_chi2_unit_label.setText(EFFECTIVE_CHI2_UNIT)
         self.nr_amp_unit_label.setText(EFFECTIVE_CHI_UNIT)
         self.osc_amp_unit_label.setText(OSCILLATOR_AMPLITUDE_UNIT)
-        self._update_input_unit_labels()
+        self.nr_parameter_table.setHorizontalHeaderLabels(
+            ["通道", "非共振振幅初值", "相位 / °"]
+        )
         self._invalidate_fit("拟合数据已清空")
 
     def _on_fit_data_changed(self, item):
@@ -1801,8 +1851,8 @@ class NonlinearFitTab(QWidget):
         return records, rows
 
     def _refresh_fit_channel_combos(self):
-        current_model_text = self.model_channel_combo.currentText().strip()
         current_preview_text = self.fit_preview_combo.currentText().strip()
+        current_result_text = self.result_channel_combo.currentText().strip()
         labels = []
         selected_labels = []
         for row in range(self.fit_data_table.rowCount()):
@@ -1814,21 +1864,43 @@ class NonlinearFitTab(QWidget):
                 selected_labels.append(label)
         self._updating_ui = True
         try:
-            self.model_channel_combo.clear()
             self.fit_preview_combo.clear()
-            self.model_channel_combo.addItems(labels)
+            self.result_channel_combo.clear()
             self.fit_preview_combo.addItems(selected_labels)
-            if current_model_text in labels:
-                self.model_channel_combo.setCurrentIndex(labels.index(current_model_text))
-            elif labels:
-                self.model_channel_combo.setCurrentIndex(0)
+            result_labels = (
+                list(self.fit_result.channels)
+                if self.fit_valid and self.fit_result is not None
+                else []
+            )
+            self.result_channel_combo.addItems(result_labels)
             if current_preview_text in selected_labels:
                 self.fit_preview_combo.setCurrentIndex(selected_labels.index(current_preview_text))
             elif selected_labels:
                 self.fit_preview_combo.setCurrentIndex(0)
+            if current_result_text in result_labels:
+                self.result_channel_combo.setCurrentIndex(result_labels.index(current_result_text))
+            elif result_labels:
+                self.result_channel_combo.setCurrentIndex(0)
         finally:
             self._updating_ui = False
-        self._rebuild_channel_parameter_table()
+        self._refresh_nonres_parameter_table()
+
+    def _refresh_nonres_parameter_table(self):
+        """只读展示各通道非共振项振幅初值及固定相位。"""
+        self.nr_parameter_table.setRowCount(len(self.fit_records))
+        for row, record in enumerate(self.fit_records):
+            item = self.fit_data_table.item(row, 1)
+            channel = item.text().strip() if item else record.channel
+            values = self.channel_initials[row] if row < len(self.channel_initials) else {}
+            amplitude = float(values.get("nr_amplitude", 0.0))
+            self.nr_parameter_table.setItem(row, 0, self._readonly_item(channel))
+            self.nr_parameter_table.setItem(row, 1, self._readonly_item(f"{amplitude:.8g}"))
+            self.nr_parameter_table.setItem(row, 2, self._readonly_item("0（固定）"))
+        apply_table_column_widths(
+            self.nr_parameter_table,
+            {0: 180, 1: 260, 2: 120},
+            content_columns=(0, 1, 2),
+        )
 
     def _set_auto_fit_range(self):
         try:
@@ -1861,14 +1933,12 @@ class NonlinearFitTab(QWidget):
         self._schedule_preview()
 
     def _sync_fixed_fit_units(self):
-        self.fit_chi2_unit_label.setText(f"χ² 数值单位：{EFFECTIVE_CHI2_UNIT}")
+        self.fit_chi2_unit_label.setText(EFFECTIVE_CHI2_UNIT)
         self.nr_amp_unit_label.setText(EFFECTIVE_CHI_UNIT)
         self.osc_amp_unit_label.setText(OSCILLATOR_AMPLITUDE_UNIT)
-        self._update_input_unit_labels()
-
-    def _update_input_unit_labels(self):
-        self.nr_amp_bounds_label.setText(f"非共振振幅 Bounds / {EFFECTIVE_CHI_UNIT}：")
-        self.amp_bounds_label.setText(f"振子振幅 Bounds / {OSCILLATOR_AMPLITUDE_UNIT}：")
+        self.nr_parameter_table.setHorizontalHeaderLabels(
+            ["通道", "非共振振幅初值", "相位 / °"]
+        )
 
     def _normalized_chi2_for_row(self, row):
         return np.asarray(self.fit_records[row].chi2, dtype=float)
@@ -1893,7 +1963,9 @@ class NonlinearFitTab(QWidget):
                     values["peaks"].append({"amplitude": amplitude, "phase_deg": 0.0})
             self.channel_initials.append(values)
         self._ensure_peak_initial_count()
+        self._sync_oscillator_initial_cells_from_channels()
         self._refresh_fit_channel_combos()
+        self._refresh_nonres_parameter_table()
         if self.oscillator_table.rowCount() == 0 and self.fit_records:
             self._add_peak()
 
@@ -1929,11 +2001,30 @@ class NonlinearFitTab(QWidget):
                 existing_centers.append(float(item.text()))
             except Exception:
                 pass
+        # 振幅对所有已载入通道分别估算，即使部分通道暂时未勾选，
+        # 也保留它们自己的初值猜测。峰位优先使用勾选通道；若全部取消勾选，
+        # 则退回所有已载入通道，避免失去数据驱动的峰位猜测。
+        amplitude_records = []
+        for data_row, record in enumerate(self.fit_records):
+            labeled_record = record.copy()
+            label_item = self.fit_data_table.item(data_row, 1)
+            if label_item is not None and label_item.text().strip():
+                labeled_record.channel = label_item.text().strip()
+            amplitude_records.append(labeled_record)
         try:
             selected_records, _ = self._selected_fit_records()
         except Exception:
-            selected_records = list(self.fit_records)
-        center = suggest_peak_center(selected_records, lower, upper, existing_centers)
+            selected_records = []
+        if not selected_records:
+            selected_records = amplitude_records
+        center, amplitude_guesses = suggest_peak_initials(
+            selected_records,
+            lower,
+            upper,
+            existing_centers,
+            gamma_initial=DEFAULT_PEAK_GAMMA_CM,
+            amplitude_records=amplitude_records,
+        )
         span = max(upper - lower, 1.0)
         half_window = max(25.0, min(100.0, 0.12 * span))
         center_lower = max(lower, center - half_window)
@@ -1947,8 +2038,14 @@ class NonlinearFitTab(QWidget):
         values = {
             0: f"Peak {row+1}",
             3: f"{center_lower:.2f}", 4: f"{center:.2f}", 5: f"{center_upper:.2f}",
-            7: "1.0", 8: "10.0", 9: "100.0",
+            7: "1.0", 8: f"{DEFAULT_PEAK_GAMMA_CM:g}", 9: "100.0",
             11: "0.1", 12: "5.0", 13: "100.0",
+            15: "0",
+            16: "1.0",
+            17: "1E12",
+            19: "-180",
+            20: "0.0",
+            21: "180",
         }
         for col, value in values.items():
             self.oscillator_table.setItem(row, col, QTableWidgetItem(value))
@@ -1965,12 +2062,37 @@ class NonlinearFitTab(QWidget):
                              (6, self.link_all_gammas_check.isChecked()),
                              (10, self.link_all_sigmas_check.isChecked())):
             combo = NoWheelComboBox()
-            combo.addItem("Linked", "linked")
-            combo.addItem("Free", "free")
-            combo.addItem("Fixed", "fixed")
+            combo.addItem("联动（Linked）", "linked")
+            combo.addItem("自由（Free）", "free")
+            combo.addItem("固定（Fixed）", "fixed")
             combo.setCurrentIndex(0 if checked else 1)
             combo.currentIndexChanged.connect(lambda _idx, c=col: self._on_mode_combo_changed(c))
             self.oscillator_table.setCellWidget(row, col, combo)
+
+        # 振幅与相位不参与通道间 Linked：仅允许逐通道 Free 或 Fixed，默认 Free。
+        for col, tooltip in (
+            (14, "Free：各通道分别拟合振幅；Fixed：使用该通道当前振幅初值固定。"),
+            (18, "Free：各通道分别拟合相位；Fixed：使用该通道当前相位初值固定。"),
+        ):
+            combo = NoWheelComboBox()
+            combo.addItem("自由（Free）", "free")
+            combo.addItem("固定（Fixed）", "fixed")
+            combo.setCurrentIndex(0)
+            combo.setToolTip(tooltip)
+            combo.currentIndexChanged.connect(self._on_model_changed)
+            self.oscillator_table.setCellWidget(row, col, combo)
+
+        for col, tooltip in (
+            (15, "该振子的振幅优化下限；仅 Free 模式使用。"),
+            (16, "每个振子只有一个公共 A 初值。添加时先按各通道局部谱形估算，再取有效估算值的中位数；编辑后同步写入所有通道。"),
+            (17, "该振子的振幅优化上限；仅 Free 模式使用。"),
+            (19, "该振子的相位优化下限；仅 Free 模式使用，单位为度。"),
+            (20, "相位初值（均值）：编辑后将该初值同步写入所有参与拟合通道。"),
+            (21, "该振子的相位优化上限；仅 Free 模式使用，单位为度。"),
+        ):
+            item = self.oscillator_table.item(row, col)
+            if item is not None:
+                item.setToolTip(tooltip)
 
         self._update_sigma_cells_for_row(row)
         apply_table_column_widths(
@@ -1979,7 +2101,28 @@ class NonlinearFitTab(QWidget):
             content_columns=(0,),
         )
         self._ensure_peak_initial_count()
-        self._rebuild_channel_parameter_table()
+        valid_guesses = [
+            float(value) for value in amplitude_guesses
+            if np.isfinite(value) and float(value) > 0
+        ]
+        # 单一公共初值采用稳健中位数；无效/非正估算不参与统计。
+        # 若估算列表没有有效值，则回退到已有通道初值的稳健中位数。
+        fallback_values = []
+        for channel_values in self.channel_initials:
+            peaks = list(channel_values.get("peaks") or [])
+            if row < len(peaks):
+                fallback_values.append(peaks[row].get("amplitude", np.nan))
+        common_amplitude_guess = summarize_amplitude_initials(
+            valid_guesses,
+            fallback=summarize_amplitude_initials(fallback_values, fallback=1.0),
+        )
+        for channel_values in self.channel_initials:
+            peaks = list(channel_values.get("peaks") or [])
+            if row < len(peaks):
+                peaks[row]["amplitude"] = common_amplitude_guess
+                channel_values["peaks"] = peaks
+        self._sync_oscillator_initial_cells_from_channels()
+        self._refresh_nonres_parameter_table()
         self._invalidate_fit("振子数量已变化")
         self._schedule_preview()
 
@@ -2028,7 +2171,8 @@ class NonlinearFitTab(QWidget):
             if row < len(peaks):
                 peaks.pop(row)
             values["peaks"] = peaks
-        self._rebuild_channel_parameter_table()
+        self._sync_oscillator_initial_cells_from_channels()
+        self._refresh_nonres_parameter_table()
         self._invalidate_fit("振子数量已变化")
         self._schedule_preview()
 
@@ -2071,6 +2215,102 @@ class NonlinearFitTab(QWidget):
             check.blockSignals(False)
         self._on_model_changed()
 
+    def _normalize_common_amplitude_initials(self):
+        """Migrate/normalize each oscillator to one robust shared amplitude seed."""
+        if not self.channel_initials:
+            return
+        peak_count = self.oscillator_table.rowCount()
+        for peak_index in range(peak_count):
+            candidates = []
+            for channel_values in self.channel_initials:
+                peaks = list(channel_values.get("peaks") or [])
+                if peak_index >= len(peaks):
+                    continue
+                try:
+                    value = float(peaks[peak_index].get("amplitude", np.nan))
+                except (TypeError, ValueError):
+                    continue
+                if np.isfinite(value) and value > 0:
+                    candidates.append(value)
+            common_value = summarize_amplitude_initials(candidates, fallback=1.0)
+            for channel_values in self.channel_initials:
+                peaks = list(channel_values.get("peaks") or [])
+                while len(peaks) <= peak_index:
+                    peaks.append({"amplitude": common_value, "phase_deg": 0.0})
+                peaks[peak_index]["amplitude"] = common_value
+                channel_values["peaks"] = peaks
+
+    def _sync_oscillator_initial_cells_from_channels(self):
+        if not self.channel_initials or self.oscillator_table.rowCount() == 0:
+            return
+        was_updating = self._updating_ui
+        self._updating_ui = True
+        try:
+            self._normalize_common_amplitude_initials()
+            for peak_index in range(self.oscillator_table.rowCount()):
+                amplitudes = []
+                phases = []
+                for channel_values in self.channel_initials:
+                    peaks = list(channel_values.get("peaks") or [])
+                    if peak_index >= len(peaks):
+                        continue
+                    peak = peaks[peak_index]
+                    amplitude = float(peak.get("amplitude", 1.0))
+                    phase = float(peak.get("phase_deg", 0.0))
+                    if np.isfinite(amplitude) and amplitude > 0:
+                        amplitudes.append(amplitude)
+                    if np.isfinite(phase):
+                        phases.append(phase)
+                if amplitudes:
+                    item = self.oscillator_table.item(peak_index, 16)
+                    if item is not None:
+                        item.setText(f"{summarize_amplitude_initials(amplitudes):.8g}")
+                if phases:
+                    item = self.oscillator_table.item(peak_index, 20)
+                    if item is not None:
+                        item.setText(f"{float(np.mean(phases)):.8g}")
+        finally:
+            self._updating_ui = was_updating
+
+    def _on_oscillator_item_changed(self, item):
+        if self._updating_ui:
+            return
+        if item is not None and item.column() in {16, 20}:
+            peak_index = int(item.row())
+            parameter_name = "振幅初值" if item.column() == 16 else "相位初值"
+            try:
+                if item.column() == 16:
+                    value = parse_engineering_number(item.text())
+                    value_key = "amplitude"
+                else:
+                    value = float(item.text())
+                    value_key = "phase_deg"
+                if not np.isfinite(value):
+                    raise ValueError("必须是有限数")
+                if value_key == "amplitude" and value < 0:
+                    raise ValueError("必须大于或等于 0")
+            except (TypeError, ValueError) as exc:
+                # 不允许界面显示一个未写入模型的无效初值；恢复为当前公共振幅初值。
+                self._sync_oscillator_initial_cells_from_channels()
+                peak_name_item = self.oscillator_table.item(peak_index, 0)
+                peak_name = peak_name_item.text() if peak_name_item else f"Peak {peak_index + 1}"
+                QMessageBox.warning(
+                    self,
+                    "振子参数输入无效",
+                    f"{peak_name} 的{parameter_name}无效：{exc}\n"
+                    "输入未被采用，已恢复为当前公共振幅初值。",
+                )
+                return
+            self._ensure_peak_initial_count()
+            for channel_values in self.channel_initials:
+                peaks = list(channel_values.get("peaks") or [])
+                if peak_index < len(peaks):
+                    peaks[peak_index][value_key] = float(value)
+            if value_key == "amplitude":
+                self._normalize_common_amplitude_initials()
+            self._refresh_nonres_parameter_table()
+        self._on_model_changed(item)
+
     def _on_model_changed(self, *args):
         if self._updating_ui:
             return
@@ -2083,94 +2323,49 @@ class NonlinearFitTab(QWidget):
         self._invalidate_fit("模型参数或约束已变化")
         self._schedule_preview()
 
-    def _rebuild_channel_parameter_table(self, *_args):
-        if self._updating_ui:
-            return
-        index = self.model_channel_combo.currentIndex()
-        self._ensure_peak_initial_count()
-        if index < 0 or index >= len(self.channel_initials):
-            self.channel_parameter_table.setRowCount(0)
-            return
-        values = self.channel_initials[index]
-        names = ["Non-resonant"] + [
-            (self.oscillator_table.item(row, 0).text() if self.oscillator_table.item(row, 0) else f"Peak {row+1}")
-            for row in range(self.oscillator_table.rowCount())
-        ]
-        self._updating_ui = True
-        try:
-            self.channel_parameter_table.setRowCount(len(names))
-            for row, name in enumerate(names):
-                self.channel_parameter_table.setItem(row, 0, self._readonly_item(name))
-                if row == 0:
-                    amp = values.get("nr_amplitude", 0.0)
-                    phase = values.get("nr_phase_deg", 0.0)
-                else:
-                    peak = values["peaks"][row-1]
-                    amp, phase = peak.get("amplitude", 1.0), peak.get("phase_deg", 0.0)
-                self.channel_parameter_table.setItem(row, 1, QTableWidgetItem(f"{float(amp):.8g}"))
-                unit_text = EFFECTIVE_CHI_UNIT if row == 0 else OSCILLATOR_AMPLITUDE_UNIT
-                self.channel_parameter_table.setItem(row, 2, self._readonly_item(unit_text))
-                phase_item = QTableWidgetItem("0" if row == 0 else f"{float(phase):.6g}")
-                if row == 0:
-                    phase_item.setFlags(phase_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                    phase_item.setToolTip("非共振项相位固定为 0°，用于作为各振子相对相位的参考。")
-                self.channel_parameter_table.setItem(row, 3, phase_item)
-            apply_table_column_widths(
-                self.channel_parameter_table,
-                NONLINEAR_TABLE_WIDTHS["channel_parameters"],
-                content_columns=(0, 1, 2, 3),
-            )
-        finally:
-            self._updating_ui = False
-
-    def _save_channel_parameter_table(self):
-        index = self.model_channel_combo.currentIndex()
-        if index < 0 or index >= len(self.channel_initials):
-            return
-        if self.channel_parameter_table.rowCount() == 0:
-            return
-        try:
-            values = self.channel_initials[index]
-            values["nr_amplitude"] = parse_engineering_number(self.channel_parameter_table.item(0, 1).text())
-            values["nr_phase_deg"] = 0.0
-            for row in range(1, self.channel_parameter_table.rowCount()):
-                values["peaks"][row-1]["amplitude"] = parse_engineering_number(self.channel_parameter_table.item(row, 1).text())
-                values["peaks"][row-1]["phase_deg"] = float(self.channel_parameter_table.item(row, 3).text())
-        except Exception:
-            pass
-
-    def _on_channel_parameter_changed(self, *_args):
-        if self._updating_ui:
-            return
-        self._save_channel_parameter_table()
-        self._invalidate_fit("当前模型初值已变化")
-        self._schedule_preview()
-
     def _collect_fit_config(self):
-        self._save_channel_parameter_table()
         records, rows = self._selected_fit_records()
         if not records:
             raise ValueError("请至少勾选一个参与拟合的 χ² 通道")
         oscillators = []
         selected_labels = [record.channel for record in records]
         for row in range(self.oscillator_table.rowCount()):
-            try:
-                name = self.oscillator_table.item(row, 0).text().strip() or f"Peak {row+1}"
-                line_shape = self._line_shape_for_row(row)
-                center_mode = self.oscillator_table.cellWidget(row, 2).currentData()
-                center_lower = float(self.oscillator_table.item(row, 3).text())
-                center_initial = float(self.oscillator_table.item(row, 4).text())
-                center_upper = float(self.oscillator_table.item(row, 5).text())
-                gamma_mode = self.oscillator_table.cellWidget(row, 6).currentData()
-                gamma_lower = float(self.oscillator_table.item(row, 7).text())
-                gamma_initial = float(self.oscillator_table.item(row, 8).text())
-                gamma_upper = float(self.oscillator_table.item(row, 9).text())
-                sigma_mode = self.oscillator_table.cellWidget(row, 10).currentData()
-                sigma_lower = float(self.oscillator_table.item(row, 11).text())
-                sigma_initial = float(self.oscillator_table.item(row, 12).text())
-                sigma_upper = float(self.oscillator_table.item(row, 13).text())
-            except Exception as exc:
-                raise ValueError(f"振子第 {row+1} 行存在无法解析的参数") from exc
+            name_item = self.oscillator_table.item(row, 0)
+            name = name_item.text().strip() if name_item else f"Peak {row+1}"
+
+            def read_numeric_cell(column, label, parser=float):
+                item = self.oscillator_table.item(row, column)
+                if item is None:
+                    raise ValueError(f"{name} 的{label}输入单元格缺失。")
+                try:
+                    value = parser(item.text())
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{name} 的{label}输入无效：{exc}") from exc
+                if not np.isfinite(value):
+                    raise ValueError(f"{name} 的{label}必须是有限数。")
+                return float(value)
+
+            line_shape = self._line_shape_for_row(row)
+            center_mode = self.oscillator_table.cellWidget(row, 2).currentData()
+            center_lower = read_numeric_cell(3, "峰位下限")
+            center_initial = read_numeric_cell(4, "峰位初值")
+            center_upper = read_numeric_cell(5, "峰位上限")
+            gamma_mode = self.oscillator_table.cellWidget(row, 6).currentData()
+            gamma_lower = read_numeric_cell(7, "HWHM 下限")
+            gamma_initial = read_numeric_cell(8, "HWHM 初值")
+            gamma_upper = read_numeric_cell(9, "HWHM 上限")
+            sigma_mode = self.oscillator_table.cellWidget(row, 10).currentData()
+            amplitude_mode = self.oscillator_table.cellWidget(row, 14).currentData()
+            amplitude_lower = read_numeric_cell(15, "振幅下限", parse_engineering_number)
+            amplitude_initial = read_numeric_cell(16, "振幅初值", parse_engineering_number)
+            amplitude_upper = read_numeric_cell(17, "振幅上限", parse_engineering_number)
+            phase_mode = self.oscillator_table.cellWidget(row, 18).currentData()
+            phase_lower_deg = read_numeric_cell(19, "相位下限")
+            phase_initial_deg = read_numeric_cell(20, "相位初值")
+            phase_upper_deg = read_numeric_cell(21, "相位上限")
+            sigma_lower = read_numeric_cell(11, "Gaussian σ 下限")
+            sigma_initial = read_numeric_cell(12, "Gaussian σ 初值")
+            sigma_upper = read_numeric_cell(13, "Gaussian σ 上限")
             oscillators.append(
                 {
                     "name": name,
@@ -2190,8 +2385,14 @@ class NonlinearFitTab(QWidget):
                     "sigma_initial": sigma_initial,
                     "sigma_upper": sigma_upper,
                     "sigma_initials": {label: sigma_initial for label in selected_labels},
-                    "amplitude_initial": 1.0,
-                    "phase_initial_deg": 0.0,
+                    "amplitude_mode": amplitude_mode,
+                    "amplitude_lower": amplitude_lower,
+                    "amplitude_initial": amplitude_initial,
+                    "amplitude_upper": amplitude_upper,
+                    "phase_mode": phase_mode,
+                    "phase_lower_deg": phase_lower_deg,
+                    "phase_initial_deg": phase_initial_deg,
+                    "phase_upper_deg": phase_upper_deg,
                 }
             )
         channel_initials = {}
@@ -2200,24 +2401,23 @@ class NonlinearFitTab(QWidget):
             values["nr_amplitude"] = float(values.get("nr_amplitude", 0.0))
             for peak_values in values.get("peaks", []):
                 peak_values["amplitude"] = float(peak_values.get("amplitude", 0.0))
+                peak_values["phase_deg"] = float(peak_values.get("phase_deg", 0.0))
             channel_initials[record.channel] = values
-        amp_lower = parse_engineering_number(self.amp_lower_edit.text())
-        amp_upper = parse_engineering_number(self.amp_upper_edit.text())
-        nr_lower = parse_engineering_number(self.nr_amp_lower_edit.text())
-        nr_upper = parse_engineering_number(self.nr_amp_upper_edit.text())
+        # 非共振项不提供可调 Bounds 控件；采用固定的非负振幅搜索区间。
+        nr_lower, nr_upper = 0.0, 1.0e12
         fit_lower = float(self.fit_lower_spin.value())
         fit_upper = float(self.fit_upper_spin.value())
-        phase_lower = float(self.phase_lower_spin.value())
-        phase_upper = float(self.phase_upper_spin.value())
         if not fit_lower < fit_upper:
             raise ValueError("拟合范围需要满足：下限 < 上限")
-        if not 0 <= amp_lower < amp_upper:
-            raise ValueError("振子振幅 Bounds 必须满足 0 ≤ 下限 < 上限")
-        if not 0 <= nr_lower < nr_upper:
-            raise ValueError("非共振振幅 Bounds 必须满足 0 ≤ 下限 < 上限")
-        if not phase_lower < phase_upper:
-            raise ValueError("相位 Bounds 必须满足下限 < 上限")
         for peak_index, osc in enumerate(oscillators, start=1):
+            if not 0 <= osc["amplitude_lower"] < osc["amplitude_upper"]:
+                raise ValueError(f"Peak {peak_index} 的振幅 Bounds 必须满足 0 ≤ 下限 < 上限")
+            if not osc["phase_lower_deg"] < osc["phase_upper_deg"]:
+                raise ValueError(f"Peak {peak_index} 的相位 Bounds 必须满足下限 < 上限")
+            if not np.isfinite(osc["amplitude_initial"]) or osc["amplitude_initial"] < 0:
+                raise ValueError(f"Peak {peak_index} 的振幅初值必须是大于或等于 0 的有限数")
+            if not np.isfinite(osc["phase_initial_deg"]):
+                raise ValueError(f"Peak {peak_index} 的相位初值必须是有限数")
             if osc["center_mode"] != "fixed" and not osc["center_lower"] <= osc["center_initial"] <= osc["center_upper"]:
                 raise ValueError(f"Peak {peak_index} 的峰位初值不在 Bounds 内")
             if osc["gamma_initial"] <= 0:
@@ -2234,12 +2434,19 @@ class NonlinearFitTab(QWidget):
             if not nr_lower <= nr_amp <= nr_upper:
                 raise ValueError(f"通道 {channel} 的非共振振幅初值不在 Bounds 内")
             for peak_index, peak_values in enumerate(values.get("peaks", []), start=1):
+                if peak_index > len(oscillators):
+                    break
+                osc = oscillators[peak_index - 1]
                 amplitude = float(peak_values.get("amplitude", 0.0))
                 phase = float(peak_values.get("phase_deg", 0.0))
-                if not amp_lower <= amplitude <= amp_upper:
-                    raise ValueError(f"通道 {channel} 的 Peak {peak_index} 振幅初值不在 Bounds 内")
-                if not phase_lower <= phase <= phase_upper:
-                    raise ValueError(f"通道 {channel} 的 Peak {peak_index} 相位初值不在 Bounds 内")
+                if not np.isfinite(amplitude) or amplitude < 0:
+                    raise ValueError(f"通道 {channel} 的 Peak {peak_index} 振幅初值必须是大于或等于 0 的有限数")
+                if not np.isfinite(phase):
+                    raise ValueError(f"通道 {channel} 的 Peak {peak_index} 相位初值必须是有限数")
+                if osc["amplitude_mode"] == "free" and not osc["amplitude_lower"] <= amplitude <= osc["amplitude_upper"]:
+                    raise ValueError(f"通道 {channel} 的 Peak {peak_index} 振幅初值不在该振子的 Bounds 内")
+                if osc["phase_mode"] == "free" and not osc["phase_lower_deg"] <= phase <= osc["phase_upper_deg"]:
+                    raise ValueError(f"通道 {channel} 的 Peak {peak_index} 相位初值不在该振子的 Bounds 内")
         return records, {
             "fit_lower": fit_lower,
             "fit_upper": fit_upper,
@@ -2248,12 +2455,13 @@ class NonlinearFitTab(QWidget):
             "max_nfev": int(self.max_nfev_spin.value()),
             "oscillators": oscillators,
             "channel_initials": channel_initials,
-            "amplitude_lower": amp_lower,
-            "amplitude_upper": amp_upper,
+            # 仅作为旧版配置的安全回退值；当前界面每个振子都有独立 Bounds。
+            "amplitude_lower": 0.0,
+            "amplitude_upper": 1.0e12,
             "nr_amplitude_lower": nr_lower,
             "nr_amplitude_upper": nr_upper,
-            "phase_lower_deg": phase_lower,
-            "phase_upper_deg": phase_upper,
+            "phase_lower_deg": -180.0,
+            "phase_upper_deg": 180.0,
             "fit_units": {
                 "chi2_unit": EFFECTIVE_CHI2_UNIT,
                 "nr_amplitude_unit": EFFECTIVE_CHI_UNIT,
@@ -2447,10 +2655,8 @@ class NonlinearFitTab(QWidget):
                 self.load_chi2_button, self.use_current_chi2_button, self.fit_data_table,
                 self.fit_lower_spin, self.fit_upper_spin, self.auto_fit_range_button,
                 self.equal_weight_check, self.multi_start_check, self.max_nfev_spin,
-                self.oscillator_table, self.channel_parameter_table, self.amp_lower_edit, self.amp_upper_edit,
-                self.nr_amp_lower_edit, self.nr_amp_upper_edit,
-                self.phase_lower_spin,
-                self.phase_upper_spin, self.link_all_centers_check, self.link_all_gammas_check, self.link_all_sigmas_check,
+                self.oscillator_table,
+                self.link_all_centers_check, self.link_all_gammas_check, self.link_all_sigmas_check,
             ),
         )
 
@@ -2478,88 +2684,111 @@ class NonlinearFitTab(QWidget):
             self.metric_table.setItem(row, 0, self._readonly_item(channel))
             self.metric_table.setItem(row, 1, self._readonly_item(f"{result.metrics[channel]['r2']:.8g}"))
             self.metric_table.setItem(row, 2, self._readonly_item(f"{result.metrics[channel]['rmse']:.8g}"))
-
-        self.result_table.setHorizontalHeaderLabels(
-            [
-                "通道", "参数", "峰型",
-                f"峰位 / {SPECTRAL_UNIT}", f"HWHM Γ / {SPECTRAL_UNIT}", f"Gaussian σ / {SPECTRAL_UNIT}",
-                f"振幅 / {EFFECTIVE_CHI_UNIT}（非共振）；{OSCILLATOR_AMPLITUDE_UNIT}（振子）",
-                "相位 / °", "模式",
-            ]
-        )
-        rows = []
-        for channel in result.channels:
-            cr = result.channel_results[channel]
-            rows.append([channel, "Non-resonant", "", "", "", "", cr["nr_amplitude"], cr["nr_phase_deg"], "channel-specific"])
-            for peak_index, peak in enumerate(cr["peaks"]):
-                osc = result.oscillator_results[peak_index]
-                shape = str(peak.get("line_shape", "lorentzian")).capitalize()
-                sigma_mode = osc.get("sigma_mode", "n/a")
-                mode = f"center:{osc['center_mode']}, Γ:{osc['gamma_mode']}"
-                if str(peak.get("line_shape", "lorentzian")).lower() == "voigt":
-                    mode += f", σ:{sigma_mode}"
-                rows.append(
-                    [
-                        channel, peak["name"], shape,
-                        peak["center"], peak["gamma"],
-                        peak.get("sigma", 0.0) if shape == "Voigt" else "",
-                        peak["amplitude"], peak["phase_deg"], mode,
-                    ]
-                )
-        self.result_table.setRowCount(len(rows))
-        for r, values in enumerate(rows):
-            for c, value in enumerate(values):
-                text = f"{value:.8g}" if isinstance(value, float) else str(value)
-                self.result_table.setItem(r, c, self._readonly_item(text))
         apply_table_column_widths(
             self.metric_table,
             NONLINEAR_TABLE_WIDTHS["metrics"],
             content_columns=(0, 2),
         )
+
+        current = self.result_channel_combo.currentText().strip()
+        self._updating_ui = True
+        try:
+            self.result_channel_combo.clear()
+            self.result_channel_combo.addItems(result.channels)
+            if current in result.channels:
+                self.result_channel_combo.setCurrentIndex(result.channels.index(current))
+            elif result.channels:
+                self.result_channel_combo.setCurrentIndex(0)
+        finally:
+            self._updating_ui = False
+        self._populate_channel_result_table()
+
+    def _populate_channel_result_table(self, *_args):
+        result = self.fit_result
+        channel = self.result_channel_combo.currentText().strip()
+        if result is None or not channel or channel not in result.channel_results:
+            self.result_table.setRowCount(0)
+            return
+
+        channel_result = result.channel_results[channel]
+        rows = [[
+            "Non-resonant", "固定背景项", "", "", "",
+            channel_result["nr_amplitude"], channel_result["nr_phase_deg"], "A：自由；φ：固定 0°",
+        ]]
+        for peak_index, peak in enumerate(channel_result["peaks"]):
+            osc = result.oscillator_results[peak_index]
+            shape = str(peak.get("line_shape", "lorentzian")).capitalize()
+            sigma_mode = osc.get("sigma_mode", "n/a")
+            mode = f"center:{osc['center_mode']}, Γ:{osc['gamma_mode']}"
+            if str(peak.get("line_shape", "lorentzian")).lower() == "voigt":
+                mode += f", σ:{sigma_mode}"
+            mode += f", A:{osc.get('amplitude_mode', 'free')}, φ:{osc.get('phase_mode', 'free')}"
+            rows.append([
+                peak["name"], shape, peak["center"], peak["gamma"],
+                peak.get("sigma", 0.0) if shape == "Voigt" else "",
+                peak["amplitude"], peak["phase_deg"], mode,
+            ])
+
+        self.result_table.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values):
+                text = f"{value:.8g}" if isinstance(value, (float, np.floating)) else str(value)
+                self.result_table.setItem(row, column, self._readonly_item(text))
         apply_table_column_widths(
             self.result_table,
-            NONLINEAR_TABLE_WIDTHS["results"],
-            content_columns=(0, 1, 2, 6, 8),
+            {0: 170, 1: 105, 2: 180, 3: 190, 4: 210, 5: 500, 6: 100, 7: 210},
+            content_columns=(0, 1, 5, 7),
         )
-        for row in range(self.result_table.rowCount()):
-            for column in (0, 1, 2, 6, 8):
-                item = self.result_table.item(row, column)
-                if item is not None:
-                    item.setToolTip(item.text())
 
     def _load_fit_as_initial(self):
         if not self.fit_valid or self.fit_result is None:
             return
         result = self.fit_result
-        for row in range(len(self.fit_records)):
+
+        # 保持通道数据顺序与 fit_records / channel_initials 一一对应。
+        label_to_row = {}
+        for row in range(self.fit_data_table.rowCount()):
             label_item = self.fit_data_table.item(row, 1)
             label = label_item.text().strip() if label_item else self.fit_records[row].channel
-            if label not in result.channel_results:
-                continue
-            cr = result.channel_results[label]
-            self.channel_initials[row]["nr_amplitude"] = cr["nr_amplitude"]
-            self.channel_initials[row]["nr_phase_deg"] = cr["nr_phase_deg"]
+            if label in result.channel_results:
+                label_to_row[label] = row
+
+        for channel, row in label_to_row.items():
+            channel_result = result.channel_results[channel]
+            self.channel_initials[row]["nr_amplitude"] = float(channel_result["nr_amplitude"])
+            self.channel_initials[row]["nr_phase_deg"] = 0.0
             self._ensure_peak_initial_count()
-            for peak_index, peak in enumerate(cr["peaks"]):
-                self.channel_initials[row]["peaks"][peak_index]["amplitude"] = peak["amplitude"]
-                self.channel_initials[row]["peaks"][peak_index]["phase_deg"] = peak["phase_deg"]
+            for peak_index, peak in enumerate(channel_result["peaks"]):
+                self.channel_initials[row]["peaks"][peak_index]["amplitude"] = float(peak["amplitude"])
+                self.channel_initials[row]["peaks"][peak_index]["phase_deg"] = float(peak["phase_deg"])
+
         self._updating_ui = True
         try:
             for peak_index, osc_result in enumerate(result.oscillator_results):
+                if peak_index >= self.oscillator_table.rowCount():
+                    continue
                 centers = list(osc_result["center_by_channel"].values())
                 gammas = list(osc_result["gamma_by_channel"].values())
-                if peak_index < self.oscillator_table.rowCount():
+                if centers:
                     self.oscillator_table.item(peak_index, 4).setText(f"{float(np.mean(centers)):.8g}")
+                if gammas:
                     self.oscillator_table.item(peak_index, 8).setText(f"{float(np.mean(gammas)):.8g}")
-                    sigmas = list(osc_result.get("sigma_by_channel", {}).values())
-                    if str(osc_result.get("line_shape", "lorentzian")).lower() == "voigt" and sigmas:
-                        self.oscillator_table.item(peak_index, 12).setText(f"{float(np.mean(sigmas)):.8g}")
+                sigmas = list(osc_result.get("sigma_by_channel", {}).values())
+                if str(osc_result.get("line_shape", "lorentzian")).lower() == "voigt" and sigmas:
+                    self.oscillator_table.item(peak_index, 12).setText(f"{float(np.mean(sigmas)):.8g}")
         finally:
             self._updating_ui = False
-        self._rebuild_channel_parameter_table()
+
+        self._sync_oscillator_initial_cells_from_channels()
+        self._refresh_nonres_parameter_table()
         self._invalidate_fit("拟合结果已载入为新的模型初值")
         self._draw_fit_preview()
-        QMessageBox.information(self, "已载入初值", "最近一次拟合参数已写回当前模型初值，可继续人工调整后重新拟合。")
+        QMessageBox.information(
+            self, "已载入初值",
+            "所有通道的拟合结果已写回当前模型初值。"
+            "峰位、HWHM 和 Gaussian σ 已更新为通道结果均值；"
+            "振幅已按通道拟合结果的中位数更新为公共初值；相位仍保留各通道独立结果。",
+        )
 
     def _invalidate_fit(self, *_args):
         if self._updating_ui:
@@ -2651,12 +2880,12 @@ class NonlinearFitTab(QWidget):
                         "请为本次导出手动选择保存位置。",
                     )
                     start = Path.cwd()
-                folder = QFileDialog.getExistingDirectory(
+                folder = get_existing_directory(
                     self, "选择拟合结果导出位置", str(start)
                 )
                 parent = Path(folder) if folder else None
         else:
-            folder = QFileDialog.getExistingDirectory(self, "选择拟合结果导出位置", "")
+            folder = get_existing_directory(self, "选择拟合结果导出位置", "")
             parent = Path(folder) if folder else None
         if parent is None:
             return

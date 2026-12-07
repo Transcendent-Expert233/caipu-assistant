@@ -2,10 +2,13 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+import numpy as np
+
+from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QGridLayout,
+    QHBoxLayout,
     QLabel,
     QPushButton,
     QListWidget,
@@ -13,10 +16,25 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QMessageBox,
-    QFileDialog,
     QSizePolicy,
+    QVBoxLayout,
     QWidget,
 )
+
+from gui.widgets.table_layout import configure_scrollable_table, configure_table_scrollbars
+from gui.widgets.button_styles import (
+    PRIMARY_ACTION_BUTTON_STYLE,
+    style_primary_action_button,
+    style_workflow_skip_button,
+)
+
+from gui.widgets.file_dialogs import get_existing_directory
+
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.figure import Figure
+
+from gui.widgets.matplotlib_toolbar import SvgPreferredNavigationToolbar
+from processing.plot_style import configure_matplotlib_chinese
 
 from gui.widgets.message_boxes import ask_yes_no
 from processing.experiment_type import record_experiment_type_number
@@ -26,21 +44,20 @@ from gui.widgets.no_wheel_spinbox import (
 )
 
 
-STANDARD_SOURCE_BUTTON_WIDTH = 170
-EXPORT_BUTTON_STYLE = (
-    "QPushButton {background:#2e7d32;color:white;font-size:11.25pt;"
-    "font-weight:bold;padding:8px 22px;border-radius:5px;}"
-)
+# Backward-compatible name; primary actions and exports now share one style source.
+EXPORT_BUTTON_STYLE = PRIMARY_ACTION_BUTTON_STYLE
 
 
 STAGE_DISPLAY_NAMES = {
     "imported": "SPE 已载入",
     "imported_excel": "Excel 原始数据",
     "cosmic_cleaned": "宇宙射线去除",
-    "cosmic_time_normalized": "时间归一化与帧平均",
+    "cosmic_time_normalized": "宇宙射线去除、时间归一化与帧平均",
+    "excluded_no_valid_frames": "无有效帧（已排除）",
+    "unknown": "未知",
     "time_normalized": "时间归一化与帧平均",
     "background_corrected": "背景扣除",
-    "smoothed": "光谱平滑",
+    "smoothed": "光谱平滑与缩放",
     "reference_normalized": "参考样品归一化",
 }
 
@@ -48,6 +65,18 @@ STAGE_DISPLAY_NAMES = {
 def stage_display_name(stage):
     value = str(stage or "").strip()
     return STAGE_DISPLAY_NAMES.get(value, value or "未知")
+
+
+_METADATA_DISPLAY_NAMES = {
+    "nir_wavelength_source": {"SPE": "SPE 文件", "JSON": "JSON 元数据", "Manifest": "采集清单", "acquisition_setting": "采集时配置", "manual_override": "手动覆盖", "configured_default": "程序默认配置", "unavailable_in_spe": "SPE 未提供", "SPE XML:WavelengthMapping@laserLine": "SPE 波长映射", "": "未知来源"},
+    "frame_combination": {"average": "平均", "sum": "求和", "none": "不合并"},
+    "field": {"nir_wavelength_nm": "NIR 波长", "exposure_seconds": "曝光时间", "exposures_per_frame": "每帧曝光次数", "frame_combination": "帧合并方式", "background_type": "背景类型", "round_number": "实验轮数编号", "experiment_type_number": "实验类型编号", "sidecar_identity": "JSON 文件身份"},
+}
+
+
+def metadata_display_value(field, value):
+    text = str(value if value is not None else "")
+    return _METADATA_DISPLAY_NAMES.get(field, {}).get(text, text)
 
 
 def records_stage(records, default=""):
@@ -72,17 +101,18 @@ def workflow_source_text(records, source_mode=None, input_stage=""):
 
 
 def set_skip_button_state(button, step_name, processed=False, next_name="下一步"):
-    """统一可选处理步骤的跳过按钮文案。"""
+    """统一可选处理步骤的跳过按钮文案、说明和橙色样式。"""
     if processed:
-        button.setText(f"放弃{step_name}结果并跳过")
-        button.setToolTip(f"放弃本次已经生成的{step_name}结果，改用处理前数据进入{next_name}。")
-        button.setStyleSheet(
-            "QPushButton{background:#ef6c00;color:white;font-weight:bold;padding:7px 12px;}"
+        button.setText("放弃本步骤")
+        button.setToolTip(
+            f"放弃本次已经生成的{step_name}结果，改用处理前数据进入{next_name}。"
         )
     else:
         button.setText("跳过本步骤")
-        button.setToolTip(f"不执行{step_name}，直接使用当前输入数据进入{next_name}。")
-        button.setStyleSheet("")
+        button.setToolTip(
+            f"不执行{step_name}，直接使用当前输入数据进入{next_name}。"
+        )
+    style_workflow_skip_button(button)
 
 PROCESSING_STAGE_ORDER = {
     "imported": 0,
@@ -97,9 +127,9 @@ PROCESSING_STAGE_ORDER = {
 
 
 def style_export_button(button):
-    """让各分析阶段的导出按钮与第一阶段保持一致的绿色样式。"""
+    """兼容旧调用；导出按钮复用全工程统一的主要操作按钮样式。"""
 
-    button.setStyleSheet(EXPORT_BUTTON_STYLE)
+    style_primary_action_button(button)
 
 
 def processing_stage(record):
@@ -256,7 +286,7 @@ def choose_original_export_parent(
             f"{source_description}来自多个文件夹。\n"
             "请选择本次结果的导出位置。",
         )
-    folder = QFileDialog.getExistingDirectory(
+    folder = get_existing_directory(
         parent_widget, dialog_title, str(start)
     )
     return Path(folder) if folder else None
@@ -287,15 +317,23 @@ class ImageExportSizeWidget(QWidget):
         self.height_spin.setToolTip("设置导出图片高度；与宽度共同决定图片长宽比。")
         self.ratio_label = QLabel()
 
-        layout = QGridLayout(self)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.use_default_check, 0, 0, 1, 4)
-        layout.addWidget(QLabel("宽度："), 1, 0)
-        layout.addWidget(self.width_spin, 1, 1)
-        layout.addWidget(QLabel("高度："), 1, 2)
-        layout.addWidget(self.height_spin, 1, 3)
-        layout.addWidget(QLabel("宽高比："), 2, 0)
-        layout.addWidget(self.ratio_label, 2, 1, 1, 3)
+        layout.setSpacing(4)
+        layout.addWidget(self.use_default_check)
+        dimensions_row = QHBoxLayout()
+        dimensions_row.addWidget(QLabel("宽度："))
+        dimensions_row.addWidget(self.width_spin)
+        dimensions_row.addSpacing(12)
+        dimensions_row.addWidget(QLabel("高度："))
+        dimensions_row.addWidget(self.height_spin)
+        dimensions_row.addStretch(1)
+        layout.addLayout(dimensions_row)
+        ratio_row = QHBoxLayout()
+        ratio_row.addWidget(QLabel("宽高比："))
+        ratio_row.addWidget(self.ratio_label)
+        ratio_row.addStretch(1)
+        layout.addLayout(ratio_row)
 
         self.use_default_check.toggled.connect(self._update_state)
         self.width_spin.valueChanged.connect(self._update_ratio)
@@ -392,22 +430,55 @@ def filter_new_import_paths(paths, existing_paths):
     return new_paths, duplicates
 
 
-def set_uniform_button_width(*buttons, width=STANDARD_SOURCE_BUTTON_WIDTH):
-    """让各分析阶段的数据来源按钮保持一致宽度。"""
+def set_uniform_button_width(*buttons, width=None):
+    """让同组按钮等宽，并确保完整文字及样式内边距均有足够空间。
 
-    for button in buttons:
-        button.setFixedWidth(int(width))
+    默认宽度按控件实际 sizeHint 和文字宽度计算；显式 width 只作为最小
+    宽度，不允许它把较长的按钮文字裁切。
+    """
+    valid_buttons = [button for button in buttons if button is not None]
+    if not valid_buttons:
+        return
+
+    required_widths = []
+    for button in valid_buttons:
+        button.ensurePolished()
+        margins = button.contentsMargins()
+        text_width = button.fontMetrics().horizontalAdvance(button.text())
+        text_width += margins.left() + margins.right() + 40
+        required_widths.append(max(button.sizeHint().width() + 8, text_width))
+
+    target_width = max(required_widths)
+    if width is not None:
+        target_width = max(target_width, int(width))
+
+    for button in valid_buttons:
+        button.setFixedWidth(target_width)
+
+
+def create_or_separator(text="OR", parent=None):
+    """Create the shared, visually prominent separator for alternative actions."""
+    label = QLabel(str(text), parent)
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    label.setFixedSize(38, 28)
+    label.setStyleSheet(
+        "font-size:9.5pt;font-weight:bold;color:#1b5e20;"
+        "background-color:#e8f5e9;border:1px solid #81c784;"
+        "border-radius:10px;padding:2px 6px;"
+    )
+    return label
 
 
 class PlotRangeWidget(QWidget):
-    """管理导出图的横坐标类型、显示方向和横坐标范围。"""
+    """管理导出图的横坐标类型、显示方向及可选的横纵坐标范围。"""
 
     range_changed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, include_y_range=False):
         super().__init__(parent)
         self._axis_syncing = False
         self._last_unit_index = 0
+        self.include_y_range = bool(include_y_range)
 
         self.unit_combo = NoWheelComboBox()
         self.unit_combo.addItem("红外波数 / cm⁻¹", "ir_wavenumber_cm")
@@ -430,24 +501,60 @@ class PlotRangeWidget(QWidget):
         self.upper_spin = NoWheelDoubleSpinBox()
         for spin in (self.lower_spin, self.upper_spin):
             spin.setRange(-1000000.0, 1000000.0)
-            spin.setDecimals(3)
+            spin.setDecimals(2)
             spin.setSingleStep(10.0)
+            spin.setFixedWidth(145)
         self.lower_spin.setValue(800.0)
         self.upper_spin.setValue(1800.0)
+        if self.include_y_range:
+            # 坐标范围只控制绘图视窗，不需要以六位小数显示。
+            self.lower_spin.setDecimals(2)
+            self.upper_spin.setDecimals(2)
         self.lower_spin.setToolTip("取消“使用文件完整横坐标范围”后，可设置正式导出图的 X 下限。")
         self.upper_spin.setToolTip("取消“使用文件完整横坐标范围”后，可设置正式导出图的 X 上限。")
 
-        layout = QGridLayout(self)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(QLabel("横坐标类型："), 0, 0)
-        layout.addWidget(self.unit_combo, 0, 1)
-        layout.addWidget(self.high_on_left_check, 0, 2, 1, 2)
-        layout.addWidget(self.full_range_check, 1, 0, 1, 4)
-        layout.addWidget(QLabel("X 下限："), 2, 0)
-        layout.addWidget(self.lower_spin, 2, 1)
-        layout.addWidget(QLabel("X 上限："), 2, 2)
-        layout.addWidget(self.upper_spin, 2, 3)
-        layout.setColumnStretch(3, 1)
+        layout.setSpacing(4)
+        axis_row = QHBoxLayout()
+        axis_row.addWidget(QLabel("横坐标类型："))
+        axis_row.addWidget(self.unit_combo)
+        axis_row.addSpacing(12)
+        axis_row.addWidget(self.high_on_left_check)
+        axis_row.addStretch(1)
+        layout.addLayout(axis_row)
+        layout.addWidget(self.full_range_check)
+        range_row = QHBoxLayout()
+        range_row.addWidget(QLabel("X 下限："))
+        range_row.addWidget(self.lower_spin)
+        range_row.addSpacing(12)
+        range_row.addWidget(QLabel("X 上限："))
+        range_row.addWidget(self.upper_spin)
+        range_row.addStretch(1)
+        layout.addLayout(range_row)
+
+        self.y_lower_spin = None
+        self.y_upper_spin = None
+        if self.include_y_range:
+            self.y_lower_spin = NoWheelDoubleSpinBox()
+            self.y_upper_spin = NoWheelDoubleSpinBox()
+            for spin in (self.y_lower_spin, self.y_upper_spin):
+                spin.setRange(-1.0e100, 1.0e100)
+                spin.setDecimals(3)
+                spin.setSingleStep(0.1)
+                spin.setFixedWidth(145)
+            self.y_lower_spin.setValue(0.0)
+            self.y_upper_spin.setValue(1.0)
+            self.y_lower_spin.setToolTip("设置正式导出图的 Y 轴下限；只影响图像显示，不改变光谱数据。")
+            self.y_upper_spin.setToolTip("设置正式导出图的 Y 轴上限；只影响图像显示，不改变光谱数据。")
+            y_range_row = QHBoxLayout()
+            y_range_row.addWidget(QLabel("Y 下限："))
+            y_range_row.addWidget(self.y_lower_spin)
+            y_range_row.addSpacing(12)
+            y_range_row.addWidget(QLabel("Y 上限："))
+            y_range_row.addWidget(self.y_upper_spin)
+            y_range_row.addStretch(1)
+            layout.addLayout(y_range_row)
 
         self._last_unit_index = self.unit_combo.currentIndex()
         self.full_range_check.toggled.connect(self._update_state)
@@ -455,6 +562,9 @@ class PlotRangeWidget(QWidget):
         self.upper_spin.valueChanged.connect(self.range_changed)
         self.unit_combo.currentIndexChanged.connect(self._on_unit_changed)
         self.high_on_left_check.toggled.connect(self.range_changed)
+        if self.include_y_range:
+            self.y_lower_spin.valueChanged.connect(self.range_changed)
+            self.y_upper_spin.valueChanged.connect(self.range_changed)
         self._update_state()
         self._update_axis_state()
 
@@ -529,6 +639,452 @@ class PlotRangeWidget(QWidget):
             high_left,
         )
 
+    def y_values(self):
+        """返回导出图纵坐标范围；未启用纵坐标设置时返回 None。"""
+        if not self.include_y_range:
+            return None
+        return float(self.y_lower_spin.value()), float(self.y_upper_spin.value())
+
+
+class SpectrumPreviewToolbar(SvgPreferredNavigationToolbar):
+    """统一光谱预览工具栏；移除可修改曲线颜色的 Customize 功能。"""
+
+    def __init__(self, canvas, parent, reset_callback):
+        self._reset_callback = reset_callback
+        super().__init__(canvas, parent)
+        for action in self.actions():
+            description = f"{action.text()} {action.toolTip()}".casefold()
+            if "customize" in description or "edit axis, curve and image parameters" in description:
+                self.removeAction(action)
+
+    def home(self, *args):
+        if callable(self._reset_callback):
+            self._reset_callback()
+            return
+        super().home(*args)
+
+
+class SpectrumPreviewWidget(QWidget):
+    """跨处理阶段复用的光谱预览组件。
+
+    组件只绘制调用方提供的完整 x/y 数组，并通过 Matplotlib 坐标轴设置
+    显示范围。坐标范围绝不用于切片、筛选或改写输入数组。
+    """
+
+    axis_display_changed = Signal(str, bool)
+    ranges_changed = Signal(float, float, float, float)
+
+    def __init__(self, parent=None, *, default_aspect_ratio=10.0 / 4.4):
+        super().__init__(parent)
+        configure_matplotlib_chinese()
+        self._data_key = None
+        self._full_ranges = None
+        self._setting_controls = False
+        self._applying_axis_limits = False
+        self._bound_plot_range = None
+        self._bound_refresh_callback = None
+        self._syncing_bound_range = False
+        self._scroll_area = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+
+        axis_row = QHBoxLayout()
+        axis_row.addWidget(QLabel("预览横坐标："))
+        self.axis_combo = NoWheelComboBox()
+        self.axis_combo.addItem("红外波数 / cm⁻¹", "ir_wavenumber_cm")
+        self.axis_combo.addItem("SFG 波长 / nm", "wavelength_nm")
+        self.axis_combo.setToolTip("选择预览横坐标；该选择会同步到当前页面的导出设置。")
+        axis_row.addWidget(self.axis_combo)
+        self.high_left_check = QCheckBox("高波数在左侧")
+        self.high_left_check.setToolTip("仅在红外波数横坐标下生效；只改变显示方向。")
+        axis_row.addWidget(self.high_left_check)
+        self.reset_range_button = QPushButton("恢复当前谱完整范围")
+        self.reset_range_button.setToolTip("将预览 X/Y 范围恢复为当前预览数据的完整有限值范围。")
+        axis_row.addWidget(self.reset_range_button)
+        axis_row.addSpacing(12)
+        axis_row.addWidget(QLabel("绘图宽高比："))
+        self.aspect_spin = NoWheelDoubleSpinBox()
+        self.aspect_spin.setRange(0.7, 4.0)
+        self.aspect_spin.setDecimals(3)
+        self.aspect_spin.setSingleStep(0.1)
+        self.aspect_spin.setValue(float(default_aspect_ratio))
+        self.aspect_spin.setToolTip(
+            "调整实时预览画布的宽/高比例；只改变预览布局，不影响数据和导出图尺寸。"
+        )
+        axis_row.addWidget(self.aspect_spin)
+        axis_row.addStretch(1)
+        layout.addLayout(axis_row)
+
+        range_row = QHBoxLayout()
+        range_row.addWidget(QLabel("X 下限："))
+        self.x_lower_spin = self._make_range_spin(800.0, decimals=2, width=145)
+        range_row.addWidget(self.x_lower_spin)
+        range_row.addWidget(QLabel("X 上限："))
+        self.x_upper_spin = self._make_range_spin(1800.0, decimals=2, width=145)
+        range_row.addWidget(self.x_upper_spin)
+        range_row.addSpacing(12)
+        range_row.addWidget(QLabel("Y 下限："))
+        self.y_lower_spin = self._make_range_spin(0.0, decimals=3, width=145, single_step=0.1)
+        range_row.addWidget(self.y_lower_spin)
+        range_row.addWidget(QLabel("Y 上限："))
+        self.y_upper_spin = self._make_range_spin(1.0, decimals=3, width=145, single_step=0.1)
+        range_row.addWidget(self.y_upper_spin)
+        range_row.addStretch(1)
+        layout.addLayout(range_row)
+
+        self.status_label = QLabel("载入数据后可实时预览。")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet(
+            "QLabel{background:#eef6ff;border:1px solid #90caf9;padding:6px;}"
+        )
+        layout.addWidget(self.status_label)
+
+        self.figure = Figure(figsize=(10, 4.4), dpi=100)
+        self.canvas = FigureCanvas(self.figure)
+        self.canvas.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.canvas.setAutoFillBackground(True)
+        self.toolbar = SpectrumPreviewToolbar(self.canvas, self, self.reset_ranges)
+        self.toolbar.setToolTip("使用放大、平移和复位工具观察光谱局部细节；曲线颜色采用程序统一配色。")
+        layout.addWidget(self.toolbar)
+        layout.addWidget(self.canvas, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+
+        self.axis_combo.currentIndexChanged.connect(self._on_axis_display_changed)
+        self.high_left_check.toggled.connect(self._on_axis_display_changed)
+        for spin in (self.x_lower_spin, self.x_upper_spin, self.y_lower_spin, self.y_upper_spin):
+            spin.valueChanged.connect(self._on_ranges_changed)
+        self.reset_range_button.clicked.connect(self.reset_ranges)
+        self.aspect_spin.valueChanged.connect(self.update_canvas_size)
+        self.update_canvas_size()
+
+    @staticmethod
+    def _make_range_spin(value, *, decimals=2, width=145, single_step=10.0):
+        spin = NoWheelDoubleSpinBox()
+        spin.setRange(-1.0e100, 1.0e100)
+        spin.setDecimals(int(decimals))
+        spin.setSingleStep(float(single_step))
+        spin.setFixedWidth(int(width))
+        spin.setValue(float(value))
+        return spin
+
+    def set_scroll_area(self, scroll_area):
+        self._scroll_area = scroll_area
+        QTimer.singleShot(0, self.update_canvas_size)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self.update_canvas_size)
+
+    def update_canvas_size(self, *_args):
+        viewport_width = 0
+        if self._scroll_area is not None:
+            try:
+                viewport_width = int(self._scroll_area.viewport().width())
+            except Exception:
+                viewport_width = 0
+        available_width = max(
+            560,
+            viewport_width - 70 if viewport_width > 0 else int(self.width()) - 40,
+        )
+        canvas_width = max(560, min(1000, available_width))
+        ratio = max(0.7, float(self.aspect_spin.value()))
+        canvas_height = max(180, min(1000, int(round(canvas_width / ratio))))
+        self.canvas.setFixedSize(canvas_width, canvas_height)
+        self.canvas.updateGeometry()
+        QTimer.singleShot(0, self._sync_figure_size)
+
+    def _sync_figure_size(self):
+        width = max(1, int(self.canvas.width()))
+        height = max(1, int(self.canvas.height()))
+        dpi = float(self.figure.get_dpi() or 100.0)
+        target = (width / dpi, height / dpi)
+        current = tuple(float(value) for value in self.figure.get_size_inches())
+        if abs(current[0] - target[0]) > 1e-6 or abs(current[1] - target[1]) > 1e-6:
+            self.figure.set_size_inches(*target, forward=False)
+        self.canvas.draw_idle()
+
+    def axis_display(self):
+        unit = str(self.axis_combo.currentData() or "ir_wavenumber_cm")
+        return unit, bool(unit == "ir_wavenumber_cm" and self.high_left_check.isChecked())
+
+    def set_axis_display(self, unit, high_left=False):
+        unit = str(unit or "ir_wavenumber_cm")
+        self._setting_controls = True
+        try:
+            index = self.axis_combo.findData(unit)
+            if index >= 0:
+                self.axis_combo.setCurrentIndex(index)
+            self.high_left_check.setChecked(
+                unit == "ir_wavenumber_cm" and bool(high_left)
+            )
+        finally:
+            self._setting_controls = False
+        self._update_axis_control_state()
+
+    def _update_axis_control_state(self):
+        self.high_left_check.setEnabled(
+            str(self.axis_combo.currentData() or "ir_wavenumber_cm") == "ir_wavenumber_cm"
+        )
+
+    def set_ranges(self, x_lower, x_upper, y_lower, y_upper):
+        self._setting_controls = True
+        try:
+            self.x_lower_spin.setValue(float(x_lower))
+            self.x_upper_spin.setValue(float(x_upper))
+            self.y_lower_spin.setValue(float(y_lower))
+            self.y_upper_spin.setValue(float(y_upper))
+        finally:
+            self._setting_controls = False
+        self._apply_axis_limits()
+
+    def ranges(self):
+        return (
+            float(self.x_lower_spin.value()),
+            float(self.x_upper_spin.value()),
+            float(self.y_lower_spin.value()),
+            float(self.y_upper_spin.value()),
+        )
+
+    @staticmethod
+    def _finite_range(values, margin_fraction=0.03):
+        array = np.asarray(values, dtype=float)
+        finite = array[np.isfinite(array)]
+        if finite.size == 0:
+            return 0.0, 1.0
+        lower = float(np.min(finite))
+        upper = float(np.max(finite))
+        span = upper - lower
+        margin = max(abs(upper) * 0.02, 1.0) if span <= 0 else span * margin_fraction
+        return lower - margin, upper + margin
+
+    def _apply_axis_limits(self):
+        if not self.figure.axes:
+            return
+        x_lower, x_upper, y_lower, y_upper = self.ranges()
+        if x_lower >= x_upper or y_lower >= y_upper:
+            self.status_label.setText("预览范围无效：请保证 X/Y 下限分别小于上限。")
+            return
+        axis = self.figure.axes[0]
+        _unit, high_left = self.axis_display()
+        self._applying_axis_limits = True
+        try:
+            axis.set_xlim(x_upper, x_lower) if high_left else axis.set_xlim(x_lower, x_upper)
+            axis.set_ylim(y_lower, y_upper)
+        finally:
+            self._applying_axis_limits = False
+        self.canvas.draw_idle()
+
+    def _on_axes_limits_changed(self, axis):
+        """将工具栏缩放/平移得到的坐标范围同步回输入框和导出设置。"""
+        if self._setting_controls or self._applying_axis_limits:
+            return
+        x_lower, x_upper = sorted(float(value) for value in axis.get_xlim())
+        y_lower, y_upper = sorted(float(value) for value in axis.get_ylim())
+        if x_lower >= x_upper or y_lower >= y_upper:
+            return
+        self._setting_controls = True
+        try:
+            self.x_lower_spin.setValue(x_lower)
+            self.x_upper_spin.setValue(x_upper)
+            self.y_lower_spin.setValue(y_lower)
+            self.y_upper_spin.setValue(y_upper)
+        finally:
+            self._setting_controls = False
+        self.ranges_changed.emit(*self.ranges())
+
+    def _on_ranges_changed(self, *_args):
+        if self._setting_controls:
+            return
+        self._apply_axis_limits()
+        self.ranges_changed.emit(*self.ranges())
+
+    def _on_axis_display_changed(self, *_args):
+        if self._setting_controls:
+            return
+        self._update_axis_control_state()
+        unit, high_left = self.axis_display()
+        self.axis_display_changed.emit(unit, high_left)
+
+    def reset_ranges(self, *_args):
+        if self._full_ranges is None:
+            return
+        self.set_ranges(*self._full_ranges)
+        self.ranges_changed.emit(*self.ranges())
+
+    def clear(self, message="载入数据后可实时预览。"):
+        self._data_key = None
+        self._full_ranges = None
+        self.figure.clear()
+        self.status_label.setText(str(message))
+        self.toolbar.update()
+        self.canvas.draw_idle()
+
+    def set_plot_data(
+        self,
+        x,
+        series,
+        *,
+        xlabel="IR Wavenumber / cm$^{-1}$",
+        ylabel="Intensity",
+        status="",
+        data_key=None,
+        force_reset_range=False,
+    ):
+        """绘制完整数组；x/y 范围只设置 Axes limits，不筛选任何数据点。"""
+        x_values = np.asarray(x, dtype=float).reshape(-1)
+        prepared_series = []
+        y_arrays = []
+        for item in series or []:
+            if not isinstance(item, dict) or "y" not in item:
+                continue
+            y_values = np.asarray(item["y"], dtype=float).reshape(-1)
+            if y_values.shape != x_values.shape:
+                raise ValueError("预览曲线的 X/Y 数据点数量不一致。")
+            prepared = dict(item)
+            prepared["y"] = y_values
+            prepared_series.append(prepared)
+            y_arrays.append(y_values)
+
+        if not prepared_series or x_values.size == 0:
+            self.clear("当前光谱没有可用于预览的数据。")
+            return
+
+        if force_reset_range or data_key != self._data_key or self._full_ranges is None:
+            # Matplotlib 默认自动缩放留出约 5% 边距；统一采用相同边距，
+            # 使“完整范围”预览与不限制 X 轴的正式导出保持一致。
+            x_lower, x_upper = self._finite_range(x_values, 0.05)
+            finite_y = [values[np.isfinite(values)] for values in y_arrays]
+            finite_y = [values for values in finite_y if values.size]
+            y_lower, y_upper = self._finite_range(
+                np.concatenate(finite_y) if finite_y else np.asarray([], dtype=float),
+                0.05,
+            )
+            self._full_ranges = (x_lower, x_upper, y_lower, y_upper)
+            self.set_ranges(*self._full_ranges)
+            self._data_key = data_key
+
+        self.figure.clear()
+        axis = self.figure.add_subplot(111)
+        for item in prepared_series:
+            plot_kwargs = {
+                key: value for key, value in item.items()
+                if key not in {"y"}
+            }
+            axis.plot(x_values, item["y"], **plot_kwargs)
+        axis.set_xlabel(str(xlabel))
+        axis.set_ylabel(str(ylabel))
+        axis.grid(True, alpha=0.22)
+        if any(item.get("label") for item in prepared_series):
+            axis.legend(loc="best")
+        self._apply_axis_limits()
+        axis.callbacks.connect("xlim_changed", self._on_axes_limits_changed)
+        axis.callbacks.connect("ylim_changed", self._on_axes_limits_changed)
+        self.figure.tight_layout()
+        self.toolbar.update()
+        self.canvas.draw_idle()
+        self.status_label.setText(str(status or "实时预览。"))
+        if self._bound_plot_range is not None:
+            self._sync_bound_output_from_preview()
+
+    def bind_plot_range(self, plot_range, refresh_callback=None):
+        """建立预览与本页导出坐标设置的双向同步。"""
+        if self._bound_plot_range is not None:
+            try:
+                self._bound_plot_range.range_changed.disconnect(self._sync_preview_from_output)
+                self._bound_plot_range.full_range_check.toggled.disconnect(self._sync_preview_from_output)
+            except (RuntimeError, TypeError):
+                pass
+        self._bound_plot_range = plot_range
+        self._bound_refresh_callback = refresh_callback
+        self.axis_display_changed.connect(self._sync_output_axis_from_preview)
+        self.ranges_changed.connect(self._sync_output_ranges_from_preview)
+        plot_range.range_changed.connect(self._sync_preview_from_output)
+        plot_range.full_range_check.toggled.connect(self._sync_preview_from_output)
+        self._sync_preview_from_output()
+
+    def _sync_output_axis_from_preview(self, unit, high_left):
+        if self._bound_plot_range is None:
+            return
+        self._syncing_bound_range = True
+        try:
+            self._bound_plot_range.set_axis_display(unit, high_left)
+        finally:
+            self._syncing_bound_range = False
+        if callable(self._bound_refresh_callback):
+            self._bound_refresh_callback()
+
+    def _sync_output_ranges_from_preview(self, x_lower, x_upper, y_lower, y_upper):
+        plot_range = self._bound_plot_range
+        if plot_range is None or self._syncing_bound_range:
+            return
+        self._syncing_bound_range = True
+        try:
+            current_x = (float(plot_range.lower_spin.value()), float(plot_range.upper_spin.value()))
+            if plot_range.full_range_check.isChecked() and (
+                abs(current_x[0] - x_lower) > 1e-9 or abs(current_x[1] - x_upper) > 1e-9
+            ):
+                plot_range.full_range_check.setChecked(False)
+            plot_range.lower_spin.setValue(float(x_lower))
+            plot_range.upper_spin.setValue(float(x_upper))
+            if plot_range.include_y_range:
+                plot_range.y_lower_spin.setValue(float(y_lower))
+                plot_range.y_upper_spin.setValue(float(y_upper))
+        finally:
+            self._syncing_bound_range = False
+
+    def _sync_bound_output_from_preview(self):
+        plot_range = self._bound_plot_range
+        if plot_range is None:
+            return
+        self._syncing_bound_range = True
+        try:
+            unit, high_left = self.axis_display()
+            plot_range.set_axis_display(unit, high_left)
+            x_lower, x_upper, y_lower, y_upper = self.ranges()
+            plot_range.lower_spin.setValue(x_lower)
+            plot_range.upper_spin.setValue(x_upper)
+            if plot_range.include_y_range:
+                plot_range.y_lower_spin.setValue(y_lower)
+                plot_range.y_upper_spin.setValue(y_upper)
+        finally:
+            self._syncing_bound_range = False
+
+    def _sync_preview_from_output(self, *_args):
+        if self._syncing_bound_range or self._bound_plot_range is None:
+            return
+        plot_range = self._bound_plot_range
+        old_unit, _old_high_left = self.axis_display()
+        lower, upper, unit, high_left = plot_range.values()
+        axis_changed = str(unit or "ir_wavenumber_cm") != old_unit
+        self._syncing_bound_range = True
+        try:
+            self.set_axis_display(unit, high_left)
+            if axis_changed:
+                # 单位改变后旧数值不再具有相同物理含义；刷新后按新坐标自动确定完整范围。
+                pass
+            elif plot_range.full_range_check.isChecked():
+                if self._full_ranges is not None:
+                    self.set_ranges(
+                        self._full_ranges[0], self._full_ranges[1],
+                        float(plot_range.y_lower_spin.value()) if plot_range.include_y_range else self._full_ranges[2],
+                        float(plot_range.y_upper_spin.value()) if plot_range.include_y_range else self._full_ranges[3],
+                    )
+            elif lower is not None:
+                y_lower, y_upper = self.ranges()[2:]
+                if plot_range.include_y_range:
+                    y_lower, y_upper = plot_range.y_values()
+                self.set_ranges(float(lower), float(upper), y_lower, y_upper)
+            if plot_range.include_y_range:
+                y_lower, y_upper = plot_range.y_values()
+                if y_lower < y_upper:
+                    x_lower, x_upper = self.ranges()[:2]
+                    self.set_ranges(x_lower, x_upper, y_lower, y_upper)
+        finally:
+            self._syncing_bound_range = False
+        if axis_changed and callable(self._bound_refresh_callback):
+            self._bound_refresh_callback()
+
 
 
 class ExperimentTypeQuickSelector(QWidget):
@@ -560,13 +1116,15 @@ class ExperimentTypeQuickSelector(QWidget):
         self.unrecognized_label.setStyleSheet("color:#777777;")
         self.unrecognized_label.setWordWrap(True)
 
-        layout = QGridLayout(self)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.title_label, 0, 0)
-        layout.addWidget(self.hint_label, 0, 1)
-        layout.addWidget(self.button_container, 1, 0, 1, 2)
-        layout.addWidget(self.unrecognized_label, 2, 0, 1, 2)
-        layout.setColumnStretch(1, 1)
+        layout.setSpacing(4)
+        heading_row = QHBoxLayout()
+        heading_row.addWidget(self.title_label)
+        heading_row.addWidget(self.hint_label, 1)
+        layout.addLayout(heading_row)
+        layout.addWidget(self.button_container)
+        layout.addWidget(self.unrecognized_label)
         self.setVisible(False)
 
     def _clear_buttons(self):
@@ -712,18 +1270,55 @@ class RecordListWidget(QListWidget):
 class MetadataConflictDialogTable(QTableWidget):
     HEADERS = ["文件", "参数", "SPE", "JSON", "Manifest", "文件名", "最终采用", "说明"]
 
+    def __init__(self, parent=None):
+        super().__init__(0, len(self.HEADERS), parent)
+        configure_scrollable_table(
+            self,
+            {0: 260, 1: 150, 2: 105, 3: 105, 4: 105, 5: 150, 6: 110, 7: 360},
+            no_elide_columns=(0, 5),
+        )
+        self.setToolTip(
+            "灰色细滚动条用于浏览冲突表格的其他行和列；"
+            "文件名列保留完整文本；其他较长单元格可通过悬停查看完整内容。"
+        )
+
     def set_records(self, records):
         rows = []
         for record in records:
             for conflict in record.conflicts:
                 rows.append((record, conflict))
+            metadata = record.metadata or {}
+            has_nir_conflict_row = any(conflict.field == "nir_wavelength_nm" for conflict in record.conflicts)
+            if (not has_nir_conflict_row) and any(metadata.get(key) is not None for key in (
+                "nir_wavelength_spe_nm", "nir_wavelength_json_nm", "nir_wavelength_manifest_nm", "nir_wavelength_nm"
+            )):
+                from processing.spectrum_models import MetadataConflict
+                if metadata.get("nir_wavelength_conflict"):
+                    status = "Laser Line 来源不一致"
+                elif (
+                    metadata.get("nir_wavelength_spe_nm") is None
+                    and metadata.get("nir_wavelength_source") == "acquisition_setting"
+                ):
+                    status = "SPE 未记录；使用采集时配置"
+                else:
+                    status = "Laser Line 来源一致"
+                if metadata.get("nir_wavelength_manual_override"):
+                    status += "；当前分析已手动覆盖"
+                rows.append((record, MetadataConflict(
+                    field="nir_wavelength_nm",
+                    spe_value=metadata.get("nir_wavelength_spe_nm"),
+                    json_value=metadata.get("nir_wavelength_json_nm"),
+                    manifest_value=metadata.get("nir_wavelength_manifest_nm"),
+                    chosen_value=metadata.get("nir_wavelength_nm"),
+                    message=f"{status}；采用来源：{metadata_display_value('nir_wavelength_source', metadata.get('nir_wavelength_source', ''))}"
+                )))
         self.setColumnCount(len(self.HEADERS))
         self.setHorizontalHeaderLabels(self.HEADERS)
         self.setRowCount(len(rows))
         for row, (record, conflict) in enumerate(rows):
             values = [
                 record.display_name,
-                conflict.field,
+                metadata_display_value("field", conflict.field),
                 conflict.spe_value,
                 conflict.json_value,
                 conflict.manifest_value,
@@ -732,5 +1327,54 @@ class MetadataConflictDialogTable(QTableWidget):
                 conflict.message,
             ]
             for column, value in enumerate(values):
-                self.setItem(row, column, QTableWidgetItem("" if value is None else str(value)))
-        self.resizeColumnsToContents()
+                item = QTableWidgetItem("" if value is None else str(value))
+                item.setToolTip("" if value is None else str(value))
+                self.setItem(row, column, item)
+
+
+def confirm_processing_input_compatibility(parent, records, operation_name):
+    """Warn before combining imported/unknown-stage Excel spectra.
+
+    Legacy v1.0.4 workbooks remain readable; the user explicitly confirms when
+    processing-stage or normalization provenance is incomplete.
+    """
+    records = list(records or [])
+    unknown = []
+    target_times = []
+    for record in records:
+        metadata = record.metadata or {}
+        stage = processing_stage(record)
+        if stage in {"", "imported_excel", "unknown"} or stage_rank(stage) < stage_rank("time_normalized"):
+            unknown.append(record.display_name)
+        value = metadata.get("target_normalization_seconds")
+        if stage_rank(stage) >= stage_rank("time_normalized") and value in (None, ""):
+            unknown.append(record.display_name)
+        try:
+            if value not in (None, ""):
+                target_times.append(float(value))
+        except (TypeError, ValueError):
+            unknown.append(record.display_name)
+    inconsistent = bool(target_times) and any(
+        abs(value - target_times[0]) > max(1e-9, abs(target_times[0]) * 1e-6)
+        for value in target_times[1:]
+    )
+    if not unknown and not inconsistent:
+        return True
+    details = []
+    if unknown:
+        details.append(
+            f"有 {len(set(unknown))} 张光谱缺少可确认的处理阶段/归一化来源信息（可能来自旧版 Excel 或普通两列 Excel）。"
+        )
+    if inconsistent:
+        details.append("所选光谱的目标时间归一化秒数不一致。")
+    details.append(
+        "程序无法仅凭光谱曲线判断原始计数是否已经按曝光时间归一化。"
+        "如果混合原始计数与归一化结果，可能造成背景扣除或参考归一化结果错误。"
+    )
+    details.append("请确认所选数据在物理量纲和时间归一化状态上兼容后再继续。")
+    answer = QMessageBox.question(
+        parent, f"确认{operation_name}输入数据", "\n\n".join(details),
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No,
+    )
+    return answer == QMessageBox.StandardButton.Yes

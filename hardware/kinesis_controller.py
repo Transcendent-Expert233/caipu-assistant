@@ -331,8 +331,8 @@ class KinesisController:
 
             configuration_message = ""
             try:
-                # 保留 v1.0.3 已在实机验证可连接的 KDC101 + PRM1Z8 初始化方式。
-                # v1.0.4 只读取并记录 RotationMode/RotationDirection，不主动
+                # 保留已验证的 KDC101 + PRM1Z8 初始化方式。
+                # 只读取并记录 RotationMode/RotationDirection，不主动
                 # 把设备切换到 RotationalUnlimited 或其他旋转模式。
                 use_file_settings = (
                     self._DeviceConfiguration
@@ -353,7 +353,7 @@ class KinesisController:
                     parts.append(f"RotationMode={rotation_mode}")
                 if rotation_direction:
                     parts.append(f"RotationDirection={rotation_direction}")
-                parts.append("v1.0.4 不主动切换 RotationMode")
+                parts.append("程序不会主动切换 RotationMode")
                 configuration_message = "；".join(parts)
             except Exception as exc:
                 # 配置加载失败时不伪装成其他型号；保留控制器已有配置，

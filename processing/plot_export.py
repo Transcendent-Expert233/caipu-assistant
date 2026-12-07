@@ -64,7 +64,6 @@ def export_record_plots(
     x_high_on_left=False,
     peak_points: dict[str, list[dict]] | None = None,
     figure_size: tuple[float, float] | None = None,
-    line_color: str | None = None,
     x_axis_mode: str = "ir_wavenumber_cm",
     y_lower: float | None = None,
     y_upper: float | None = None,
@@ -85,10 +84,7 @@ def export_record_plots(
         figure = Figure(figsize=figsize, dpi=150)
         FigureCanvasAgg(figure)
         axis = figure.add_subplot(111)
-        plot_kwargs = {"linewidth": 1.0}
-        if line_color:
-            plot_kwargs["color"] = str(line_color)
-        spectrum_line, = axis.plot(x, y, **plot_kwargs)
+        spectrum_line, = axis.plot(x, y, linewidth=1.0)
         if x_axis_mode == "wavelength_nm":
             axis.set_xlabel("SFG Wavelength (nm)")
         else:

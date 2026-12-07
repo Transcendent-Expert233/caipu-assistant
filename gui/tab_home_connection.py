@@ -9,10 +9,10 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
+    QGridLayout,
     QLabel,
     QPushButton,
     QLineEdit,
-    QFileDialog,
     QGroupBox,
     QRadioButton,
     QButtonGroup,
@@ -22,12 +22,22 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
+from gui.widgets.button_styles import (
+    style_primary_action_button,
+    style_safe_exit_button,
+)
+
+from gui.widgets.scroll_layout import configure_page_scroll_area
+
+from gui.widgets.file_dialogs import get_existing_directory
+
 from gui.widgets.log_panel import LogPanel
 from gui.widgets.no_wheel_spinbox import (
     NoWheelComboBox,
     NoWheelDoubleSpinBox,
 )
 from gui.device_connect_thread import DeviceConnectThread
+from gui.widgets.ui_layouts import add_left_aligned_action_row, add_safe_exit_footer
 
 
 class HomeConnectionTab(QWidget):
@@ -107,9 +117,20 @@ class HomeConnectionTab(QWidget):
 
         self.lightfield_browse_button = QPushButton("浏览...")
         self.kinesis_browse_button = QPushButton("浏览...")
+        for browse_button in (
+            self.lightfield_browse_button,
+            self.kinesis_browse_button,
+        ):
+            browse_button.setFixedWidth(76)
+            browse_button.setSizePolicy(
+                QSizePolicy.Policy.Fixed,
+                QSizePolicy.Policy.Fixed,
+            )
 
         self.lightfield_connect_button = QPushButton("连接 LightField")
         self.kinesis_connect_button = QPushButton("连接 Kinesis")
+        style_primary_action_button(self.lightfield_connect_button)
+        style_primary_action_button(self.kinesis_connect_button)
 
         # ============================================================
         # LightField 实验管理控件
@@ -118,14 +139,18 @@ class HomeConnectionTab(QWidget):
         self.experiment_combo = NoWheelComboBox()
         self.refresh_experiment_button = QPushButton("刷新实验列表")
         self.load_experiment_button = QPushButton("加载所选实验")
+        style_primary_action_button(self.load_experiment_button)
 
         # ============================================================
         # LightField 光谱仪设置控件
         # ============================================================
 
         self.grating_combo = NoWheelComboBox()
+        # Grating 选项只需容纳型号文本，不应占据整行剩余宽度。
+        self.grating_combo.setFixedWidth(320)
         self.refresh_grating_button = QPushButton("刷新 Grating")
         self.set_grating_button = QPushButton("设置 Grating")
+        style_primary_action_button(self.set_grating_button)
 
         # 当前近红外波长
         self.nir_wavelength_spin = NoWheelDoubleSpinBox()
@@ -141,6 +166,7 @@ class HomeConnectionTab(QWidget):
             )
         )
         self.nir_wavelength_spin.setSuffix(" nm")
+        self.nir_wavelength_spin.setFixedWidth(150)
 
         # 光谱中心位置的设置方式
         self.center_wavelength_radio = QRadioButton(
@@ -175,6 +201,7 @@ class HomeConnectionTab(QWidget):
             )
         )
         self.sfg_center_wavelength_spin.setSuffix(" nm")
+        self.sfg_center_wavelength_spin.setFixedWidth(220)
 
         # 红外中心波数输入框
         self.ir_center_wavenumber_spin = NoWheelDoubleSpinBox()
@@ -190,8 +217,10 @@ class HomeConnectionTab(QWidget):
             )
         )
         self.ir_center_wavenumber_spin.setSuffix(" cm⁻¹")
+        self.ir_center_wavenumber_spin.setFixedWidth(220)
 
         self.apply_center_button = QPushButton("设置光谱中心位置")
+        style_primary_action_button(self.apply_center_button)
 
 
 
@@ -200,26 +229,7 @@ class HomeConnectionTab(QWidget):
         # ============================================================
 
         self.safe_exit_button = QPushButton("安全退出并释放资源")
-        self.safe_exit_button.setStyleSheet(
-            """
-            QPushButton {
-                background-color: #c62828;
-                color: white;
-                font-size: 11.25pt;
-                font-weight: bold;
-                padding: 8px 14px;
-                border-radius: 6px;
-            }
-
-            QPushButton:hover {
-                background-color: #b71c1c;
-            }
-
-            QPushButton:pressed {
-                background-color: #8e0000;
-            }
-            """
-        )
+        style_safe_exit_button(self.safe_exit_button)
 
         # ============================================================
         # 日志
@@ -241,29 +251,22 @@ class HomeConnectionTab(QWidget):
     def _build_ui(self):
         # 整个标签页的最外层布局
         outer_layout = QVBoxLayout(self)
-        outer_layout.setContentsMargins(0, 0, 0, 0)
-        outer_layout.setSpacing(6)
+        outer_layout.setContentsMargins(8, 8, 8, 8)
+        outer_layout.setSpacing(8)
+
+        # 标题和说明直接放入页面主布局，与普通采谱等页面保持一致。
+        title = QLabel("硬件连接设置")
+        title.setStyleSheet("font-size: 14.25pt; font-weight: bold;")
+        description = QLabel(
+            "配置 LightField、管理实验与光谱仪参数，并设置 Kinesis 设备连接。"
+        )
+        description.setWordWrap(True)
+        outer_layout.addWidget(title)
+        outer_layout.addWidget(description)
 
         # 可上下滚动的区域
         scroll_area = QScrollArea(self)
-        scroll_area.setWidgetResizable(True)
-
-        # 不显示左右滚动条，只允许上下滚动
-        scroll_area.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        scroll_area.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded
-        )
-
-        scroll_area.setStyleSheet(
-            """
-            QScrollArea {
-                border: none;
-                background: transparent;
-            }
-            """
-        )
+        configure_page_scroll_area(scroll_area)
 
         # 页面内容统一放入滚动区域的内容容器。
         scroll_content = QWidget()
@@ -273,164 +276,6 @@ class HomeConnectionTab(QWidget):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-
-        title = QLabel("程序说明与连接设置")
-        title.setStyleSheet(
-            "font-size: 13.5pt; font-weight: bold;"
-        )
-
-        description = QLabel(
-            "本页用于查看程序说明，并设置 LightField 和 Kinesis 的安装路径。"
-            "没有连接仪器时，仍然可以使用后续 SPE 数据分析功能。"
-        )
-        description.setWordWrap(True)
-
-        layout.addWidget(title)
-        layout.addWidget(description)
-
-        # ============================================================
-        # 程序说明区域
-        # ============================================================
-
-        intro_group = QGroupBox("程序说明")
-        intro_group.setStyleSheet(
-            """
-            QGroupBox {
-                font-size: 12pt;
-                font-weight: bold;
-            }
-
-            QGroupBox QLabel {
-                font-size: 9.75pt;
-                font-weight: normal;
-            }
-            """
-        )
-
-        intro_outer_layout = QVBoxLayout(intro_group)
-        intro_outer_layout.setContentsMargins(12, 18, 18, 12)
-
-        intro_content_layout = QHBoxLayout()
-
-        intro_text = QLabel(
-            "本程序基于 Python 和 PySide6 在 ChatGPT 辅助下开发，"
-            "用于 LightField 自动化采谱、Kinesis 波片控制以及 "
-            "SPE 光谱数据分析。\n\n"
-
-            "程序分为两个主要功能模块：\n"
-
-            "1. LightField 自动化采谱：需要安装 LightField，"
-            "可完成采谱工作；安装 Kinesis 后，可实现对应电动波片架的"
-            "角度扫描采谱等功能。\n"
-
-            "2. SPE 光谱数据分析：可在未安装 LightField 的电脑上独立运行，"
-            "用于宇宙射线去除、时间归一化、背景扣除、光谱平滑、波数转换、"
-            "椭圆偏振光分析和非线性极化率计算与峰拟合。\n\n"
-
-            "使用时，请优先检查路径设置和连接状态。运行涉及仪器的功能前，"
-            "请确认 LightField 和 Kinesis 已正确连接。\n\n"
-
-            "结束采谱时，请一定使用安全退出按钮，否则可能会导致进程卡死，"
-            "影响下次使用。\n\n"
-
-            f"当前版本：{APP_VERSION}"
-        )
-
-        intro_text.setWordWrap(True)
-        intro_text.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-
-        intro_text.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Preferred,
-        )
-        intro_text.setMinimumWidth(0)
-
-        manual_link = QLabel(
-            '<a href="manual" style="color:red;">'
-            "点击此处查看说明书"
-            "</a>"
-        )
-        manual_link.setOpenExternalLinks(False)
-        manual_link.linkActivated.connect(self.open_user_manual)
-        manual_link.setToolTip("点击后打开程序说明书 PDF。")
-
-        intro_text_layout = QVBoxLayout()
-        intro_text_layout.addWidget(intro_text)
-        intro_text_layout.addWidget(manual_link)
-        intro_text_layout.addStretch()
-
-        image_label = QLabel()
-        image_label.setFixedSize(185, 195)
-        image_label.setSizePolicy(
-            QSizePolicy.Policy.Fixed,
-            QSizePolicy.Policy.Fixed,
-        )
-        image_label.setAlignment(Qt.AlignCenter)
-        image_label.setStyleSheet(
-            """
-            QLabel {
-                border: 1px solid #cccccc;
-                background-color: #f7f7f7;
-            }
-            """
-        )
-
-        image_path = resource_path("images", "intro_decor.png")
-
-        if image_path.exists():
-            pixmap = QPixmap(str(image_path))
-            pixmap = pixmap.scaled(
-                image_label.size(),
-                Qt.KeepAspectRatio,
-                Qt.SmoothTransformation,
-            )
-            image_label.setPixmap(pixmap)
-        else:
-            image_label.setText("装饰图片\n未找到")
-            image_label.setToolTip(
-                "请将图片放到 "
-                "resources\\images\\intro_decor.png"
-            )
-
-        intro_content_layout.addLayout(
-            intro_text_layout,
-            stretch=3,
-        )
-        intro_content_layout.addWidget(
-            image_label,
-            stretch=1,
-        )
-
-        # 左侧文字允许伸缩，右侧图片保持固定尺寸
-        intro_content_layout.setStretch(0, 1)
-        intro_content_layout.setStretch(1, 0)
-
-        signature_label = QLabel(
-            "开发者：EXPERT233\n"
-            f"{APP_NAME} {APP_VERSION}\n"
-            "2026.9.4"
-        )
-
-        signature_label.setAlignment(
-            Qt.AlignRight | Qt.AlignBottom
-        )
-
-        signature_label.setStyleSheet(
-            """
-            QLabel {
-                font-size: 10.5pt;
-                color: #666666;
-                font-style: italic;
-                padding-right: 18px;
-                padding-bottom: 4px;
-            }
-            """
-        )
-
-        intro_outer_layout.addLayout(intro_content_layout)
-        intro_outer_layout.addWidget(signature_label)
-
-        layout.addWidget(intro_group)
 
         # ============================================================
         # LightField 连接设置
@@ -465,12 +310,15 @@ class HomeConnectionTab(QWidget):
         lf_layout.addWidget(lf_note)
 
         lf_path_layout = QHBoxLayout()
+        lf_path_layout.setSpacing(8)
         lf_path_layout.addWidget(QLabel("LightField 路径："))
-        lf_path_layout.addWidget(self.lightfield_path_edit)
+        lf_path_layout.addWidget(self.lightfield_path_edit, 1)
         lf_path_layout.addWidget(self.lightfield_browse_button)
-        lf_path_layout.addWidget(self.lightfield_connect_button)
-
         lf_layout.addLayout(lf_path_layout)
+        add_left_aligned_action_row(
+            lf_layout, [self.lightfield_connect_button],
+            spacing=8, top_margin=0,
+        )
         lf_layout.addWidget(self.lightfield_status)
         lf_layout.addWidget(
             self.lightfield_connect_progress
@@ -509,13 +357,28 @@ class HomeConnectionTab(QWidget):
 
         experiment_layout.addWidget(experiment_note)
 
-        experiment_row = QHBoxLayout()
-        experiment_row.addWidget(QLabel("已保存实验："))
-        experiment_row.addWidget(self.experiment_combo)
-        experiment_row.addWidget(self.refresh_experiment_button)
-        experiment_row.addWidget(self.load_experiment_button)
-
+        # 使用网格明确分配列宽，避免窗口尺寸变化时实验选择控件挤压换行。
+        experiment_row = QGridLayout()
+        experiment_label = QLabel("已保存实验：")
+        experiment_label.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Preferred,
+        )
+        self.experiment_combo.setFixedWidth(420)
+        self.experiment_combo.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Fixed,
+        )
+        experiment_row.addWidget(experiment_label, 0, 0)
+        experiment_row.addWidget(self.experiment_combo, 0, 1)
+        experiment_row.addWidget(self.refresh_experiment_button, 0, 2)
+        experiment_row.setColumnStretch(3, 1)
         experiment_layout.addLayout(experiment_row)
+        add_left_aligned_action_row(
+            experiment_layout,
+            [self.load_experiment_button],
+            spacing=8, top_margin=0,
+        )
 
         layout.addWidget(experiment_group)
 
@@ -571,15 +434,16 @@ class HomeConnectionTab(QWidget):
         grating_row.addWidget(
             self.grating_combo
         )
-        grating_row.addWidget(
-            self.refresh_grating_button
-        )
-        grating_row.addWidget(
-            self.set_grating_button
-        )
+        grating_row.addWidget(self.refresh_grating_button)
+        grating_row.addStretch(1)
 
         spectrometer_layout.addLayout(
             grating_row
+        )
+        add_left_aligned_action_row(
+            spectrometer_layout,
+            [self.set_grating_button],
+            spacing=8, top_margin=0,
         )
 
         # ------------------------------------------------------------
@@ -662,15 +526,13 @@ class HomeConnectionTab(QWidget):
         )
 
         center_choice_row.addSpacing(20)
-
-        center_choice_row.addWidget(
-            self.apply_center_button
-        )
-
-        center_choice_row.addStretch()
+        center_choice_row.addStretch(1)
 
         spectrometer_layout.addLayout(
             center_choice_row
+        )
+        add_left_aligned_action_row(
+            spectrometer_layout, [self.apply_center_button], spacing=8, top_margin=0
         )
 
         # ------------------------------------------------------------
@@ -698,7 +560,7 @@ class HomeConnectionTab(QWidget):
         # Kinesis 连接设置
         # ============================================================
 
-        kin_group = QGroupBox("Kinesis 设置")
+        kin_group = QGroupBox("Kinesis 设置（使用 PRM1Z8 电动波片架时进行设置）")
         kin_group.setStyleSheet(
             """
             QGroupBox {
@@ -727,21 +589,28 @@ class HomeConnectionTab(QWidget):
         kin_layout.addWidget(kin_note)
 
         kin_path_layout = QHBoxLayout()
+        kin_path_layout.setSpacing(8)
         kin_path_layout.addWidget(QLabel("Kinesis 路径："))
-        kin_path_layout.addWidget(self.kinesis_path_edit)
+        kin_path_layout.addWidget(self.kinesis_path_edit, 1)
         kin_path_layout.addWidget(self.kinesis_browse_button)
-        kin_path_layout.addWidget(self.kinesis_connect_button)
-
         kin_layout.addLayout(kin_path_layout)
+        add_left_aligned_action_row(
+            kin_layout, [self.kinesis_connect_button],
+            spacing=8, top_margin=0,
+        )
 
         kin_serial_layout = QHBoxLayout()
         kin_serial_layout.addWidget(QLabel("电动波片架序列号："))
         kin_serial_layout.addWidget(self.kinesis_serial_edit)
         kin_serial_note = QLabel(
             '<span style="color:red;">*</span> '
-            "默认序列号一般正确，不需要修改。"
+            "连接前请填写控制器标签上的实际序列号。"
         )
-        kin_serial_note.setWordWrap(True)
+        kin_serial_note.setWordWrap(False)
+        kin_serial_note.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Preferred,
+        )
         kin_serial_layout.addWidget(kin_serial_note)
         kin_serial_layout.addStretch()
         kin_layout.addLayout(kin_serial_layout)
@@ -761,12 +630,15 @@ class HomeConnectionTab(QWidget):
         # 日志区域：放在滚动页面内
         # ============================================================
 
-        layout.addWidget(QLabel("日志："))
+        log_title = QLabel("日志：")
+        log_title.setWordWrap(False)
+        log_title.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Fixed,
+        )
+        layout.addWidget(log_title)
 
-        # 日志框设置最大高度，使窗口空间优先分配给连接与实验设置区域。
-        self.log_panel.setMinimumHeight(180)
-        self.log_panel.setMaximumHeight(280)
-
+        # 与普通采谱、联动采谱页面一致，不额外限制日志框最大高度。
         layout.addWidget(self.log_panel)
 
         # 把全部页面内容放入滚动区域
@@ -779,11 +651,7 @@ class HomeConnectionTab(QWidget):
         # 安全退出按钮：固定在窗口底部，不随页面滚动
         # ============================================================
 
-        safe_exit_layout = QHBoxLayout()
-        safe_exit_layout.setContentsMargins(12, 0, 12, 12)
-        safe_exit_layout.addWidget(self.safe_exit_button)
-
-        outer_layout.addLayout(safe_exit_layout)
+        add_safe_exit_footer(outer_layout, self.safe_exit_button)
 
     # ================================================================
     # 信号连接
@@ -861,8 +729,7 @@ class HomeConnectionTab(QWidget):
         )
 
         self.kinesis_serial_edit.setToolTip(
-            "填写本机实际连接的电动波片架控制器序列号。"
-            "源码包不预置任何设备唯一标识。"
+            "填写当前连接的电动波片架控制器序列号。源码包不预置设备唯一标识。"
         )
 
         self.kinesis_browse_button.setToolTip(
@@ -904,14 +771,12 @@ class HomeConnectionTab(QWidget):
         )
 
         self.safe_exit_button.setToolTip(
-            "请一定使用此按钮释放 LightField 和 Kinesis 资源后再结束程序。"
-            "如果直接关闭窗口或强制退出，可能导致 LightField、相机或 "
-            "Kinesis 进程卡住。"
+            "释放 LightField、相机和 Kinesis 资源后再关闭程序；直接强制结束进程可能导致相关进程残留。"
         )
 
         self.nir_wavelength_spin.setToolTip(
             "填写当前实验所用的近红外光波长。"
-            "首次使用请按当前实验填写实际波长。"
+            "首次使用时请按当前实验填写实际 NIR 波长。"
             "该值用于把红外中心波数换算成 SFG 中心波长。"
         )
 
@@ -979,7 +844,7 @@ class HomeConnectionTab(QWidget):
             widget.setEnabled(enabled)
 
     def browse_lightfield_path(self):
-        folder = QFileDialog.getExistingDirectory(
+        folder = get_existing_directory(
             self,
             "选择 LightField 安装目录",
             self.lightfield_path_edit.text(),
@@ -996,7 +861,7 @@ class HomeConnectionTab(QWidget):
             )
 
     def browse_kinesis_path(self):
-        folder = QFileDialog.getExistingDirectory(
+        folder = get_existing_directory(
             self,
             "选择 Kinesis 安装目录",
             self.kinesis_path_edit.text(),

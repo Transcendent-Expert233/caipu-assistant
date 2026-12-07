@@ -11,13 +11,13 @@ DEFAULT_CONFIG = {
     "lightfield_root": r"C:\Program Files\Princeton Instruments\LightField",
     "kinesis_root": r"C:\Program Files\Thorlabs\Kinesis",
     "default_data_root": "",
-    "nir_wavelength_nm": 800.0,  # 通用占位值；首次使用请填写实际 NIR 波长
+    "nir_wavelength_nm": 800.0,
     "kinesis_serial_number": "",
 
     "default_lightfield_experiment": "",
 
-    "default_center_wavelength_nm": 600.0,  # 通用占位值；采谱前按实际实验设置
-    "default_center_ir_wavenumber_cm": 1000.0,  # 通用占位值；采谱前按实际实验设置
+    "default_center_wavelength_nm": 600.0,
+    "default_center_ir_wavenumber_cm": 1000.0,
     "current_grating_display": "",
 
     # 普通编号采谱默认值
@@ -38,6 +38,8 @@ DEFAULT_CONFIG = {
     "default_ir_power_location": "",
     "default_nir_power_mw": 0.0,
     "default_nir_power_location": "",
+    "default_od_value": "",
+    "default_filter_value": "",
     "default_delay": 0.0,
 
     # 电动波片架联动采谱默认值

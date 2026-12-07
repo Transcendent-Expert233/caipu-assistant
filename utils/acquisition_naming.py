@@ -165,6 +165,16 @@ def build_structured_tokens(values):
                 token += f"({nir_location})"
             tokens.append(token)
 
+    if values.get("include_od", False):
+        od_value = str(values.get("od_value", "") or "").strip()
+        if od_value:
+            tokens.append(f"od {od_value}")
+
+    if values.get("include_filter", False):
+        filter_value = str(values.get("filter_value", "") or "").strip()
+        if filter_value:
+            tokens.append(f"filter {filter_value}")
+
     if values.get("include_delay", True):
         delay = values.get("delay")
         if delay is not None:
@@ -215,6 +225,8 @@ def extract_free_naming_metadata(suffix, structured_values=None):
         "ir_center_wavenumber_cm": "",
         "nir_power_mw": "",
         "nir_power_location": "",
+        "od_value": "",
+        "filter_value": "",
         "delay": "",
         "acquisition_summary": "",
     }
@@ -265,6 +277,20 @@ def extract_free_naming_metadata(suffix, structured_values=None):
     if wavenumber:
         raw = float(wavenumber.group(1))
         result["ir_center_wavenumber_cm"] = int(raw) if raw.is_integer() else raw
+
+    od_value = _unique_regex_value(
+        r"(?:^|-)od\s+([A-Za-z0-9_.]+)(?=$|-)",
+        text,
+    )
+    if od_value:
+        result["od_value"] = od_value
+
+    filter_value = _unique_regex_value(
+        r"(?:^|-)filter\s+([A-Za-z0-9_.]+(?:-\d+(?:\.\d+)?)?)(?=$|-)",
+        text,
+    )
+    if filter_value:
+        result["filter_value"] = filter_value
 
     delay = re.search(
         r"(?:^|-)delay\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)(?=$|-)",
@@ -356,6 +382,16 @@ def structured_naming_metadata(values):
         "nir_power_location": (
             str(values.get("nir_power_location", "") or "").strip()
             if values.get("include_nir_power", False)
+            else ""
+        ),
+        "od_value": (
+            str(values.get("od_value", "") or "").strip()
+            if values.get("include_od", False)
+            else ""
+        ),
+        "filter_value": (
+            str(values.get("filter_value", "") or "").strip()
+            if values.get("include_filter", False)
             else ""
         ),
         "delay": values.get("delay", "") if values.get("include_delay", False) else "",
@@ -521,7 +557,10 @@ def scan_next_round_number(folder, experiment_type_number, start_number=1):
 def format_angle_token(angle_deg):
     """将目标角度格式化为适合 Windows 文件名的动态词组。"""
 
-    return f"{compact_number(angle_deg, decimals=3)}deg"
+    value = float(angle_deg)
+    magnitude = compact_number(abs(value), decimals=3)
+    # 使用 m 前缀编码负角度，避免连字符分隔清理时丢失负号。
+    return f"{'m' if value < 0 else ''}{magnitude}deg"
 
 
 def format_waveplate_angle_token(angle_deg, waveplate_type=""):
