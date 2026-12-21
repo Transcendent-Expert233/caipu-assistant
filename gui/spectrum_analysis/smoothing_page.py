@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+from gui.spectrum_analysis.step_feedback import show_feedback, show_preview, start_step_task
+from gui.widgets import theme
 from gui.widgets.button_styles import (
     style_primary_action_button,
     style_workflow_continue_button,
@@ -23,7 +25,6 @@ from gui.widgets.ui_layouts import (
     add_labeled_widget_row,
     add_output_action_row,
     add_workflow_action_row,
-    apply_group_box_style,
     create_export_settings_layout,
 )
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -46,6 +47,11 @@ from PySide6.QtWidgets import (
 from gui.widgets.file_dialogs import get_open_file_names, get_existing_directory
 
 from gui.spectrum_analysis.analysis_worker import start_analysis_task
+from gui.spectrum_analysis.project_export_actions import export_failed, has_extra_output, pick_export_parent, project_export_call
+from gui.spectrum_analysis.project_runs import effective_preview_parameters, show_saved_record
+from gui.spectrum_analysis.project_runs import (
+    accept_project_batch, can_start_project_step, project_call, project_skip, result_payload,
+)
 from gui.spectrum_analysis.common_widgets import (
     ExperimentTypeQuickSelector,
     ImageExportSizeWidget,
@@ -60,6 +66,7 @@ from gui.spectrum_analysis.common_widgets import (
     distinct_parent_directories,
     set_uniform_button_width,
     split_records_before_stage,
+    explicit_project_input,
     records_stage,
     workflow_source_text,
     set_skip_button_state,
@@ -123,7 +130,9 @@ def _smooth_records_task(records, method, parameters, optical_density=0.0, progr
         values = record.spectrum_for_stage()
         scaled_values = np.asarray(values, dtype=float) * scale_factor
         smoothed, used = smooth_spectrum(scaled_values, method, **parameters)
+        from processing.scan_basis import KEY, encode, infer
         metadata = {
+            KEY: encode(infer(record.metadata)),
             "smoothing_method": used.get("method", method),
             "smoothing_parameters": dict(used),
             "collection_path_od": optical_density,
@@ -211,9 +220,12 @@ class SmoothingPage(QWidget):
         self._build_ui()
         self._connect_signals()
 
-    @staticmethod
-    def _style_group(group):
-        apply_group_box_style(group)
+    def compact_layout(self):
+        self.source_label.setWordWrap(True)
+        self.collection_scale_factor_label.setMinimumWidth(64)
+        for caption in self._export_captions:
+            caption.setWordWrap(True)
+            caption.setFixedWidth(136)
 
     def _build_ui(self):
         configure_matplotlib_chinese()
@@ -235,15 +247,15 @@ class SmoothingPage(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         source_group = QGroupBox("A. 选择数据来源")
-        self._style_group(source_group)
         source_layout = QVBoxLayout(source_group)
         source_layout.setSpacing(6)
         self.refresh_button = QPushButton("载入当前流程结果")
         self.import_button = QPushButton("读取处理结果 Excel")
+        theme.style_button(self.import_button, "auxiliary")
         self.clear_button = QPushButton("清空本页数据")
         set_uniform_button_width(self.refresh_button, self.import_button, self.clear_button)
-        self.refresh_button.setToolTip("载入当前处理流程正在向后传递的数据。")
-        self.import_button.setToolTip("读取前面任一分析阶段导出的结果 Excel。读取在后台执行。")
+        self.refresh_button.setToolTip("使用当前处理流程传入的结果。")
+        self.import_button.setToolTip("读取前面任一分析阶段导出的光谱结果 Excel。")
         self.clear_button.setToolTip("清空本页已载入数据和本页生成的结果，不影响上一步数据。")
         self.source_label = QLabel("尚未载入数据")
         source_action_row = QHBoxLayout()
@@ -256,7 +268,7 @@ class SmoothingPage(QWidget):
         self.sample_list = RecordListWidget()
         self.sample_list.setMinimumHeight(150)
         self.sample_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.sample_list.setToolTip("勾选需要真正执行光谱平滑与缩放的光谱。默认全部勾选；可逐项取消。")
+        self.sample_list.setToolTip("勾选要平滑与缩放的光谱。默认全选。")
         sample_title_row = QHBoxLayout()
         sample_title_row.addWidget(QLabel("待平滑光谱："))
         self.select_all_button = QPushButton("全选")
@@ -273,7 +285,6 @@ class SmoothingPage(QWidget):
         layout.addWidget(source_group)
 
         setting_group = QGroupBox("B. 光谱缩放、平滑方法、参数与实时预览")
-        self._style_group(setting_group)
         setting_layout = QVBoxLayout(setting_group)
 
         method_row = QHBoxLayout()
@@ -318,9 +329,11 @@ class SmoothingPage(QWidget):
         self.collection_scale_factor_label.setMinimumWidth(100)
         self.collection_scale_factor_label.setText(f"{10.0 ** self.collection_od_spin.value():.6g}")
         scaling_row.addWidget(self.collection_scale_factor_label)
-        scaling_row.addWidget(QLabel("真实 counts = 测量 counts × 10^OD"))
+        self._scaling_note = QLabel("真实 counts = 测量 counts × 10^OD")
+        self._scaling_note.setWordWrap(False)
         scaling_row.addStretch()
         setting_layout.addLayout(scaling_row)
+        setting_layout.addWidget(self._scaling_note)
 
         display_row = QHBoxLayout()
         display_row.addWidget(QLabel("预览线宽："))
@@ -364,12 +377,12 @@ class SmoothingPage(QWidget):
         layout.addWidget(setting_group)
 
         output_group = QGroupBox("C. 输出与后续步骤")
-        self._style_group(output_group)
         output_layout = create_export_settings_layout(output_group)
         self.plot_range = PlotRangeWidget(include_y_range=True)
-        add_labeled_widget_row(output_layout, "导出图坐标范围：", self.plot_range)
+        range_row = add_labeled_widget_row(output_layout, "导出图坐标范围：", self.plot_range)
         self.export_image_size = ImageExportSizeWidget(8.2, 5.2)
-        add_labeled_widget_row(output_layout, "导出图片尺寸 / 长宽比：", self.export_image_size)
+        size_row = add_labeled_widget_row(output_layout, "导出图片尺寸 / 长宽比：", self.export_image_size)
+        self._export_captions = tuple(row.layout().itemAt(0).widget() for row in (range_row, size_row))
         self.export_processed_check = QCheckBox("处理结果 Excel")
         self.export_processed_check.setChecked(True)
         self.export_processed_check.setToolTip(
@@ -398,8 +411,9 @@ class SmoothingPage(QWidget):
         self.next_button.setEnabled(False)
         style_workflow_continue_button(self.next_button)
         self.next_button.setToolTip("把已完成光谱缩放与平滑的结果传递到下一阶段。")
-        self.result_state_label = QLabel("当前结果：尚未执行光谱平滑与缩放")
-        self.result_state_label.setStyleSheet("color:#555555;")
+        self.result_state_label = QLabel()
+        self.result_state_label.setWordWrap(True)
+        show_feedback(self.result_state_label, "idle", "尚未执行")
         output_layout.addWidget(self.result_state_label)
         add_workflow_action_row(
             output_layout,
@@ -529,7 +543,8 @@ class SmoothingPage(QWidget):
         self.process_button.clicked.connect(self._process)
         self.export_button.clicked.connect(self._export)
         self.skip_button.clicked.connect(self._skip)
-        self.next_button.clicked.connect(lambda _checked=False: self.request_next_page.emit())
+        from .project_export_actions import confirm_step
+        self.next_button.clicked.connect(lambda _checked=False: confirm_step(self) and self.request_next_page.emit())
 
     def _on_method_changed(self, index):
         self.parameter_stack.setCurrentIndex(max(0, int(index)))
@@ -544,23 +559,23 @@ class SmoothingPage(QWidget):
             if record.is_valid and record.spectrum_for_stage() is not None
         ]
 
-    def _set_result_valid(self, valid):
+    def _set_result_valid(self, valid, *, feedback=True):
         self._result_valid = bool(valid)
         self.export_button.setEnabled(self._result_valid)
         self.next_button.setEnabled(self._result_valid)
         set_skip_button_state(
             self.skip_button, "光谱平滑与缩放", processed=self._result_valid, next_name="参考样品归一化"
         )
-        if hasattr(self, "result_state_label"):
-            self.result_state_label.setText(
-                "当前结果：✓ 光谱平滑与缩放结果有效" if self._result_valid else "当前结果：尚未执行光谱平滑与缩放"
-            )
-            self.result_state_label.setStyleSheet(
-                "color:#2e7d32;font-weight:bold;" if self._result_valid else "color:#555555;"
-            )
+        if feedback and hasattr(self, "result_state_label"):
+            show_feedback(self.result_state_label, "success" if self._result_valid else "idle",
+                          "已完成" if self._result_valid else "尚未执行")
 
     def _mark_result_dirty(self, *_args):
-        if self._suspend_dirty or not self._result_valid:
+        if self._suspend_dirty:
+            return
+        if not self._result_valid:
+            if self.result_state_label.property("caipuStepState") in {"error", "preview"}:
+                show_feedback(self.result_state_label, "idle", "尚未执行")
             return
         records = self._input_records()
         input_stage = records_stage(
@@ -568,8 +583,7 @@ class SmoothingPage(QWidget):
         )
         self.session.invalidate_from_stage("smoothed", records, input_stage=input_stage)
         self._set_result_valid(False)
-        self.result_state_label.setText("当前结果：⚠ 平滑方法、参数或光谱选择已修改，需要重新执行")
-        self.result_state_label.setStyleSheet("color:#ef6c00;font-weight:bold;")
+        show_feedback(self.result_state_label, "attention", "输入或参数已变更 · 待重新执行")
         self.records_changed.emit()
         self.log_panel.append("平滑方法、参数或待处理光谱已修改，平滑结果已重置，请重新执行。")
 
@@ -606,7 +620,8 @@ class SmoothingPage(QWidget):
             record for record in self.session.current_records
             if record.is_valid and record.spectrum_for_stage() is not None
         ]
-        accepted, rejected = split_records_before_stage(records, "smoothed")
+        accepted, rejected = ((records, []) if explicit_project_input(self)
+                              else split_records_before_stage(records, "smoothed"))
         if rejected:
             QMessageBox.warning(self, "部分数据阶段不适用", f"有 {len(rejected)} 张光谱已经到达本步骤输出阶段或更后阶段，本页只载入其余可处理数据。")
         self.records = accepted
@@ -674,7 +689,7 @@ class SmoothingPage(QWidget):
             list(paths),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "Excel 读取失败", message),
-            on_finished=lambda: self._set_result_valid(self._result_valid),
+            on_finished=lambda: self._set_result_valid(self._result_valid, feedback=False),
             progress_bar=self.progress,
             busy_widgets=(self.import_button, self.refresh_button, self.clear_button, self.process_button, self.export_button, self.next_button, self.skip_button),
         )
@@ -754,8 +769,16 @@ class SmoothingPage(QWidget):
             "collection_path_od": float(self.collection_od_spin.value()),
         }
 
+    def show_saved_project_results(self, records):
+        self._saved_preview_records = tuple(records)
+        self.records = list(records)
+        self._refresh_views()
+        self._schedule_preview()
+
     def _update_preview(self):
         record = self.preview_combo.currentData()
+        if self._result_valid and show_saved_record(self, record):
+            return
         axis_mode, high_left = self.preview_widget.axis_display()
         if record is None:
             self.preview_widget.clear("载入数据后可实时预览。")
@@ -766,7 +789,12 @@ class SmoothingPage(QWidget):
             return
         try:
             method, parameters = self._current_settings()
-            scale_factor = self._collection_scale_factor()
+            settings = effective_preview_parameters(self, "smoothed", record, {
+                "method": method, "smoothing": parameters, "optical_density": self.collection_od_spin.value(),
+            })
+            method, parameters = settings["method"], settings["smoothing"]
+            optical_density = settings["optical_density"]
+            scale_factor = 10.0 ** float(optical_density)
             scaled_values = np.asarray(values, dtype=float) * scale_factor
             smoothed, used = smooth_spectrum(scaled_values, method, **parameters)
             x = np.asarray(
@@ -820,14 +848,17 @@ class SmoothingPage(QWidget):
             ),
             ylabel="Intensity",
             status=(
-                f"实时预览：{record.display_name}；OD={self.collection_od_spin.value():g}，"
-                f"缩放因子={self._collection_scale_factor():.6g}；{label}；{details}。"
+                f"实时预览：{record.display_name}；OD={optical_density:g}，"
+                f"缩放因子={scale_factor:.6g}；{label}；{details}。"
                 "预览范围只影响图像显示，不改变传递给后续页面的完整光谱数据。"
             ),
             data_key=record_key,
         )
+        show_preview(self.result_state_label)
 
     def _process(self):
+        if not can_start_project_step(self):
+            return
         records = self.sample_list.checked_records()
         if not records:
             QMessageBox.warning(self, "未选择光谱", "请至少勾选一张需要平滑的光谱。")
@@ -851,6 +882,9 @@ class SmoothingPage(QWidget):
                 self, self.log_panel, self.session, start_revision, "光谱平滑与缩放"
             ):
                 return
+            if not accept_project_batch(self, output):
+                return
+            output = result_payload(output)
             if self._source_mode == "excel":
                 self.session.clear_pipeline_history()
             self.session.set_stage("smoothed", output)
@@ -861,16 +895,17 @@ class SmoothingPage(QWidget):
             )
             QMessageBox.information(self, "光谱平滑与缩放完成", f"已生成 {len(output)} 张结果谱。")
 
-        start_analysis_task(
+        start_step_task(
             self,
-            _smooth_records_task,
-            list(records),
-            method,
-            dict(parameters),
-            optical_density,
+            *project_call(self, "smoothed", _smooth_records_task,
+                list(records),
+                method,
+                dict(parameters),
+                optical_density,
+            ),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "光谱平滑与缩放失败", message),
-            on_finished=lambda: self._set_result_valid(self._result_valid),
+            on_finished=lambda: self._set_result_valid(self._result_valid, feedback=False),
             progress_bar=self.progress,
             busy_widgets=(
                 self.process_button, self.import_button, self.refresh_button, self.clear_button,
@@ -897,6 +932,8 @@ class SmoothingPage(QWidget):
             ):
                 return
         if records:
+            if not project_skip(self, "smoothed", records, records_stage(records)):
+                return
             if self._source_mode == "excel" and not had_result:
                 self.session.clear_pipeline_history()
             pass_through_stage = records_stage(
@@ -952,10 +989,22 @@ class SmoothingPage(QWidget):
         if not records:
             QMessageBox.warning(self, "没有结果", "请先执行光谱平滑与缩放。")
             return None
-        if not self.export_processed_check.isChecked() and not self.export_plot_check.isChecked():
+        if not self.export_processed_check.isChecked() and not self.export_plot_check.isChecked() and not has_extra_output(self):
             QMessageBox.warning(self, "未选择导出内容", "请至少勾选“处理结果 Excel”或“处理后谱图”。")
             return None
-        if self.auto_export_check.isChecked():
+        limits, high_left, axis_mode = self._plot_limits(records[0])
+        y_limits = self.plot_range.y_values()
+        if self.export_plot_check.isChecked() and (
+            y_limits is None or y_limits[0] >= y_limits[1]
+        ):
+            QMessageBox.warning(self, "纵坐标范围错误", "请保证导出图 Y 下限小于 Y 上限。")
+            return None
+
+        if getattr(self.session, "project_processing", None) is not None:
+            parent = pick_export_parent(self)
+            if parent is None:
+                return None
+        elif self.auto_export_check.isChecked():
             parent = self._automatic_export_parent_or_prompt(records)
             if parent is None:
                 return None
@@ -969,13 +1018,6 @@ class SmoothingPage(QWidget):
                 return None
             parent = Path(folder)
         output = unique_timestamped_output_dir(parent, "smoothed")
-        limits, high_left, axis_mode = self._plot_limits(records[0])
-        y_limits = self.plot_range.y_values()
-        if self.export_plot_check.isChecked() and (
-            y_limits is None or y_limits[0] >= y_limits[1]
-        ):
-            QMessageBox.warning(self, "纵坐标范围错误", "请保证导出图 Y 下限小于 Y 上限。")
-            return None
         settings = self._settings_payload()
         settings["export_image_size_inches"] = self.export_image_size.value()
         settings["export_x_axis"] = axis_mode
@@ -996,21 +1038,23 @@ class SmoothingPage(QWidget):
             self.log_panel.append(f"光谱平滑与缩放结果已输出：{result_path}")
             QMessageBox.information(self, "输出完成", str(result_path))
 
-        start_analysis_task(
+        start_step_task(
             self,
-            _export_smoothing_task,
-            records,
-            output,
-            limits,
-            y_limits,
-            high_left,
-            settings,
-            bool(self.export_processed_check.isChecked()),
-            bool(self.export_plot_check.isChecked()),
-            self.export_image_size.value(),
-            axis_mode,
+            *project_export_call(self, "smoothed", _export_smoothing_task,
+                records,
+                output,
+                limits,
+                y_limits,
+                high_left,
+                settings,
+                bool(self.export_processed_check.isChecked()),
+                bool(self.export_plot_check.isChecked()),
+                self.export_image_size.value(),
+                axis_mode,
+            ),
             on_result=on_result,
-            on_error=lambda message: QMessageBox.critical(self, "输出失败", message),
+            on_error=lambda message: export_failed(self, message),
+            exporting=True,
             progress_bar=self.progress,
             busy_widgets=(self.export_button, self.process_button),
         )

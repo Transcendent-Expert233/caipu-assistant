@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from utils.windows_paths import resolved
 from pathlib import Path
 import sys
 
@@ -12,17 +13,17 @@ def application_base_dir() -> Path:
     """返回用户可编辑文件所在的程序目录。"""
 
     if bool(getattr(sys, "frozen", False)):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parents[1]
+        return resolved(sys.executable).parent
+    return resolved(__file__).parents[1]
 
 
 def packaged_resource_root() -> Path:
     """返回程序内置只读资源目录。"""
 
     if bool(getattr(sys, "frozen", False)):
-        bundle_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        bundle_root = Path(getattr(sys, "_MEIPASS", resolved(sys.executable).parent))
         return bundle_root / "resources"
-    return Path(__file__).resolve().parents[1] / "resources"
+    return resolved(__file__).parents[1] / "resources"
 
 
 def resource_path(*parts: str) -> Path:

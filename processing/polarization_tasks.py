@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from processing.figure_export import images_enabled, save_figure
 from app_info import APP_VERSION
 
 import json
@@ -55,6 +56,9 @@ def load_peak_workbooks(paths, progress=None):
     return loaded, successful_paths, errors
 
 
+from application.analysis_display import source_fields
+
+
 def fit_selected_peak_data(
     selected_data,
     angle_mapping,
@@ -93,7 +97,7 @@ def fit_selected_peak_data(
             source_names.append(datum.source_key)
             input_rows.append(
                 {
-                    "workbook": str(datum.workbook_path),
+                    **source_fields(datum),
                     "source_file": datum.source_file,
                     "display_name": datum.display_name,
                     "range_name": datum.range_name,
@@ -331,6 +335,17 @@ def draw_ellipse(figure, result, ellipse_color=None, axis_color=None):
     if handles:
         ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0)
     figure.subplots_adjust(left=0.12, right=0.76, top=0.84, bottom=0.12)
+
+
+def handedness_arrow(result, handedness):
+    """Return a short directed segment on the normalized s/x–p/y ellipse."""
+    if handedness not in {"RCP / 右旋", "LCP / 左旋"}:
+        return (), ()
+    x, y = normalized_ellipse_xy(result)
+    if len(x) < 90 or not np.isfinite(result.axis_ratio_b_over_a) or result.axis_ratio_b_over_a <= 1e-6:
+        return (), ()
+    start, stop = (85, 45) if handedness == "RCP / 右旋" else (45, 85)
+    return (float(x[start]), float(x[stop])), (float(y[start]), float(y[stop]))
 
 
 def draw_overlay_polar(figure, results, normalize_intensity=True, line_colors=None):
@@ -599,12 +614,12 @@ def export_polarization_excel(
             writer, sheet_name="HandednessResults", index=False
         )
         pd.DataFrame(qwp_rows).to_excel(writer, sheet_name="QWPSelectedData", index=False)
+    from processing.excel_guide import explain
+    explain(path,"椭圆偏振与 QWP 旋性结果")
 
 
-def export_handedness_plot(path, handedness_results, figure_size=None):
+def draw_handedness_comparison(figure, handedness_results):
     configure_matplotlib_chinese()
-    default_size = (max(6.5, len(handedness_results) * 1.6), 5.2)
-    figure = Figure(figsize=default_size if figure_size is None else tuple(float(v) for v in figure_size))
     ax = figure.add_subplot(111)
     labels = [_mpl_text(result.peak_label) for result in handedness_results]
     x = np.arange(len(labels), dtype=float)
@@ -620,7 +635,13 @@ def export_handedness_plot(path, handedness_results, figure_size=None):
     ax.set_title(f"QWP ±45° {analysis_metric_short_label(metric)}比较")
     ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0)
     figure.subplots_adjust(left=0.12, right=0.78, top=0.90, bottom=0.20)
-    figure.savefig(path, dpi=180)
+
+
+def export_handedness_plot(path, handedness_results, figure_size=None):
+    default_size = (max(6.5, len(handedness_results) * 1.6), 5.2)
+    figure = Figure(figsize=default_size if figure_size is None else tuple(float(v) for v in figure_size))
+    draw_handedness_comparison(figure, handedness_results)
+    save_figure(figure, path, dpi=180)
 
 
 def export_polarization_package(
@@ -641,7 +662,7 @@ def export_polarization_package(
     image_size=None,
     color_overrides=None,
     analysis_metric=ANALYSIS_METRIC_PEAK_HEIGHT,
-    progress=None,
+    progress=None,*,legacy_links=None,
 ):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -693,7 +714,7 @@ def export_polarization_package(
             polar_name = _safe_image_name(
                 f"{index:02d}-{base_name}-polar", f"Peak_{index:02d}_polar", image_dir
             ) + ".png"
-            figure.savefig(image_dir / polar_name, dpi=180)
+            save_figure(figure, image_dir / polar_name, dpi=180)
             current += 1
         if export_fit_curve:
             if progress:
@@ -703,17 +724,20 @@ def export_polarization_package(
             fit_name = _safe_image_name(
                 f"{index:02d}-{base_name}-fit", f"Peak_{index:02d}_fit", image_dir
             ) + ".png"
-            figure.savefig(image_dir / fit_name, dpi=180)
+            save_figure(figure, image_dir / fit_name, dpi=180)
             current += 1
         if export_ellipse:
             if progress:
                 progress(current, tasks, f"正在导出理论椭圆图 {index}/{len(fit_results)}")
             figure = Figure(figsize=_figure_size((7.4, 5.4)))
             draw_ellipse(figure, result, ellipse_color=_color("ellipse", result), axis_color=_color("ellipse_axis", result))
+            if legacy_links:
+                judgement=legacy_links.get(result.peak_key);x,y=handedness_arrow(result,judgement)
+                if x:figure.axes[0].annotate(judgement,xy=(x[-1],y[-1]),xytext=(x[0],y[0]),arrowprops={"arrowstyle":"->","color":"#245970"},color="#245970")
             ellipse_name = _safe_image_name(
                 f"{index:02d}-{base_name}-ellipse", f"Peak_{index:02d}_ellipse", image_dir
             ) + ".png"
-            figure.savefig(image_dir / ellipse_name, dpi=180)
+            save_figure(figure, image_dir / ellipse_name, dpi=180)
             current += 1
 
     if export_overlay and selected_overlay:
@@ -722,21 +746,21 @@ def export_polarization_package(
         figure = Figure(figsize=_figure_size((9.4, 6.8)))
         draw_overlay_polar(figure, selected_overlay, normalize_intensity=normalize_intensity, line_colors=_colors("overlay_polar"))
         overlay_name = "overlay_polar_half_area.png" if analysis_metric == ANALYSIS_METRIC_HALF_AREA else "overlay_polar_intensity.png"
-        figure.savefig(image_dir / overlay_name, dpi=180)
+        save_figure(figure, image_dir / overlay_name, dpi=180)
         current += 1
 
         if progress:
             progress(current, tasks, "正在导出多峰拟合曲线重合图")
         figure = Figure(figsize=_figure_size((9.8, 6.8)))
         draw_overlay_fit(figure, selected_overlay, normalize_intensity=normalize_intensity, line_colors=_colors("overlay_fit"))
-        figure.savefig(image_dir / "overlay_fit_curves.png", dpi=180)
+        save_figure(figure, image_dir / "overlay_fit_curves.png", dpi=180)
         current += 1
 
         if progress:
             progress(current, tasks, "正在导出多峰理论椭圆重合图")
         figure = Figure(figsize=_figure_size((9.4, 6.8)))
         draw_overlay_ellipse(figure, selected_overlay, ellipse_colors=_colors("overlay_ellipse"), axis_colors=_colors("overlay_ellipse_axis"))
-        figure.savefig(image_dir / "overlay_ellipses.png", dpi=180)
+        save_figure(figure, image_dir / "overlay_ellipses.png", dpi=180)
         current += 1
 
     if export_handedness and handedness_results:
@@ -745,10 +769,12 @@ def export_polarization_package(
         export_handedness_plot(
             image_dir / "handedness_comparison.png", handedness_results, figure_size=image_size
         )
-        if not export_excel:
+        if not export_excel and images_enabled():
             handedness_frame = pd.DataFrame(_handedness_rows(handedness_results))
             handedness_frame["app_version"] = APP_VERSION
             handedness_frame.to_excel(output / "handedness_results.xlsx", index=False)
+            from processing.excel_guide import explain
+            explain(output / "handedness_results.xlsx","独立 QWP 旋性判定")
         current += 1
 
     if progress:

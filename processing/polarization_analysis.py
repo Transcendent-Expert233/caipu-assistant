@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from utils.windows_paths import disk
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -23,6 +24,9 @@ from processing.metadata_resolver import parse_filename_metadata
 
 
 PEAK_COLUMN_ALIASES = {
+    "peak_intensity_basis": ("peak_intensity_basis",),
+    "target_normalization_seconds": ("target_normalization_seconds", "目标归一化时间（秒）"),
+    "processing_stage": ("processing_stage", "处理阶段"),
     "file": ("file", "文件", "display_name", "source_name"),
     "source_file": ("source_file", "来源文件", "source_path"),
     "range_name": ("range_name", "范围名称", "peak_name", "峰区间"),
@@ -93,6 +97,12 @@ class PeakDatum:
 
     @property
     def source_key(self) -> tuple[str, str]:
+        version = self.metadata.get("project_peak_version")
+        if version:
+            return (version, self.display_name)
+        reference = self.metadata.get("analysis_source") or {}
+        if reference.get("workbook"):
+            return (reference["workbook"], str(reference["locator"]["spectrum_group"]))
         return (str(self.workbook_path), self.source_file or self.display_name)
 
     @property
@@ -212,33 +222,46 @@ def _find_column(columns: Iterable[str], logical_name: str) -> str | None:
     return None
 
 
-def _select_peak_sheet(path: Path) -> tuple[str, pd.DataFrame]:
-    workbook = pd.ExcelFile(path)
-    best = None
-    for sheet in workbook.sheet_names:
-        frame = pd.read_excel(path, sheet_name=sheet)
-        intensity_col = _find_column(frame.columns, "peak_intensity")
-        range_col = _find_column(frame.columns, "range_name")
-        file_col = _find_column(frame.columns, "file")
-        if intensity_col and range_col and file_col:
-            return sheet, frame
-        if best is None and intensity_col and range_col:
-            best = (sheet, frame)
-    if best is not None:
-        return best
-    raise ValueError(
-        f"{path.name} 中没有找到区间寻峰结果表。需要至少包含 file、range_name、peak_intensity 列。"
-    )
+def _select_peak_sheet(path: Path, checkpoint=None) -> tuple[str, pd.DataFrame]:
+    with disk(path).open("rb") as input_stream, pd.ExcelFile(input_stream) as workbook:
+        best = None
+        for sheet in workbook.sheet_names:
+            if sheet == "说明":
+                continue
+            if checkpoint:
+                checkpoint()
+            frame = workbook.parse(sheet_name=sheet)
+            intensity_col = _find_column(frame.columns, "peak_intensity")
+            range_col = _find_column(frame.columns, "range_name")
+            file_col = _find_column(frame.columns, "file")
+            if intensity_col and range_col and file_col:
+                return sheet, frame
+            if best is None and intensity_col and range_col:
+                best = (sheet, frame)
+        if best is not None:
+            return best
+        raise ValueError(
+            f"{path.name} 中没有找到区间寻峰结果表。需要至少包含 file、range_name、peak_intensity 列。"
+        )
 
 
-def load_peak_results_excel(path) -> list[PeakDatum]:
+def load_peak_results_excel(path, *, checkpoint=None, logical_source=None) -> list[PeakDatum]:
     """读取区间寻峰结果 Excel，并补全偏振分析所需的角度与波片元数据。
 
     表格列中的元数据具有最高优先级；缺失项可由标准文件名解析结果补全。
     """
 
     path = Path(path)
-    sheet, frame = _select_peak_sheet(path)
+    sheet, frame = _select_peak_sheet(path, checkpoint)
+    return _peak_data_from_frame(Path(logical_source) if logical_source is not None else path, sheet, frame, checkpoint)
+
+
+def peak_data_from_project_rows(path, rows):
+    """Interpret in-project peak records with the same column and filename rules as Excel."""
+    return _peak_data_from_frame(Path(path), "项目区间寻峰", pd.DataFrame(rows))
+
+
+def _peak_data_from_frame(path, sheet, frame, checkpoint=None):
     columns = {
         key: _find_column(frame.columns, key)
         for key in PEAK_COLUMN_ALIASES
@@ -246,6 +269,8 @@ def load_peak_results_excel(path) -> list[PeakDatum]:
     results: list[PeakDatum] = []
 
     for row_index, row in frame.iterrows():
+        if checkpoint and row_index % 128 == 0:
+            checkpoint()
         intensity = _as_float(row.get(columns["peak_intensity"])) if columns["peak_intensity"] else None
         if intensity is None:
             continue
@@ -267,6 +292,7 @@ def load_peak_results_excel(path) -> list[PeakDatum]:
 
         metadata: dict[str, Any] = {}
         for key in (
+            "processing_stage", "peak_intensity_basis", "target_normalization_seconds",
             "experiment_type_number",
             "round_number",
             "polarization",

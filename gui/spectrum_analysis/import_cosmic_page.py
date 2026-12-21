@@ -6,6 +6,8 @@ from app_info import APP_VERSION
 
 import json
 import os
+import stat
+from utils.windows_paths import children, disk, external, logical, problem
 from datetime import datetime
 from pathlib import Path
 
@@ -14,10 +16,9 @@ import pandas as pd
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
-    QGridLayout,
     QGroupBox,
     QHeaderView,
     QHBoxLayout,
@@ -26,7 +27,6 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
-    QRadioButton,
     QScrollArea,
     QTableWidget,
     QTableWidgetItem,
@@ -34,7 +34,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.spectrum_analysis.step_feedback import show_feedback
 from gui.widgets.button_styles import (
+    style_auxiliary_action_button,
     style_primary_action_button,
     style_workflow_continue_button,
     style_workflow_export_button,
@@ -74,7 +76,6 @@ from gui.widgets.ui_layouts import (
     add_labeled_widget_row,
     add_output_action_row,
     add_workflow_action_row,
-    apply_group_box_style,
     apply_subgroup_box_style,
     create_export_settings_layout,
 )
@@ -91,7 +92,16 @@ from processing.axis_conversion import (
     ir_limits_to_display_limits,
     spectrum_display_axis,
 )
-from processing.cosmic_ray import correct_cosmic_rays, detect_cosmic_rays
+from processing.cosmic_ray import (
+    DEFAULT_KERNEL_SIZE,
+    DEFAULT_MAX_WIDTH,
+    DEFAULT_SIGMA_THRESHOLD,
+    correct_cosmic_rays,
+    cosmic_review_reasons,
+    detect_cosmic_rays,
+)
+from gui.spectrum_analysis.project_export_actions import export_failed, has_extra_output, pick_export_parent, project_export_call
+from gui.spectrum_analysis.project_runs import accept_project_batch, can_start_project_step, project_call, result_payload
 from processing.excel_io import export_records_to_excel
 from processing.plot_export import export_record_plots
 from processing.spectrum_importer import load_spe_records
@@ -110,34 +120,34 @@ def _discover_spe_files(folders, recursive=True):
     errors = []
 
     def add_candidate(path):
-        path = Path(path).expanduser()
+        path = external(path)
         if path.suffix.casefold() != ".spe":
             return
         try:
-            if not path.is_file():
+            if not stat.S_ISREG(disk(path).stat().st_mode):
                 return
             key = os.path.normcase(os.path.abspath(os.fspath(path)))
             discovered.setdefault(key, path)
-        except OSError as exc:
-            errors.append(f"{path}: {exc}")
+        except (OSError, ValueError) as exc:
+            errors.append(problem("检查 SPE 文件失败", path, exc))
 
     for folder_value in folders:
-        folder = Path(folder_value).expanduser()
-        if recursive:
-            def on_walk_error(error, base_folder=folder):
-                errors.append(f"{base_folder}: {error}")
+        folder = external(folder_value)
+        try:
+            if recursive:
+                def on_walk_error(error):
+                    errors.append(problem("扫描目录失败", error.filename or folder, error))
 
-            for current_root, _directories, filenames in os.walk(
-                folder, onerror=on_walk_error, followlinks=False
-            ):
-                for filename in filenames:
-                    add_candidate(Path(current_root) / filename)
-        else:
-            try:
-                for path in folder.iterdir():
+                for current_root, _directories, filenames in os.walk(
+                    disk(folder), onerror=on_walk_error, followlinks=False
+                ):
+                    for filename in filenames:
+                        add_candidate(logical(current_root) / filename)
+            else:
+                for path in children(folder):
                     add_candidate(path)
-            except OSError as exc:
-                errors.append(f"{folder}: {exc}")
+        except (OSError, ValueError) as exc:
+            errors.append(problem("扫描目录失败", folder, exc))
 
     ordered = sorted(
         discovered.values(),
@@ -200,8 +210,11 @@ def _detect_batch(
             kernel_size=kernel_size,
             max_width=max_width,
         )
+        record.metadata["cosmic_review_reasons"] = cosmic_review_reasons(
+            record.raw_frames, record.cosmic_masks
+        )
         record.metadata["cosmic_detection_algorithm"] = (
-            "shared_peak_consistency_cross_frame_v5"
+            "local_peak_excess_cross_frame_v7"
             if record.frame_count > 1
             else "thumbnail_salience_single_frame_v4"
         )
@@ -306,6 +319,7 @@ def _normalize_batch(
             target_seconds=float(target_seconds),
         )
         record_normalization_parameters(record.metadata, parameters)
+        record.metadata.pop("peak_intensity_basis", None)  # New measurement basis replaces any earlier scale.
         record.metadata["target_normalization_seconds"] = float(target_seconds)
         record.metadata["processing_stage"] = "cosmic_time_normalized"
 
@@ -383,6 +397,8 @@ def _export_first_stage_bundle(
         error_frame = pd.DataFrame(error_rows)
         error_frame["app_version"] = APP_VERSION
         error_frame.to_excel(output_folder / "import_errors.xlsx", index=False)
+        from processing.excel_guide import explain
+        explain(output_folder / "import_errors.xlsx","光谱导入错误")
     current += 1
     if progress:
         progress(current, total, "第一阶段结果导出完成")
@@ -404,6 +420,8 @@ class ImportCosmicPage(QWidget):
         self.config_manager = config_manager
         self.session = session
         self.pending_paths: list[Path] = []
+        self.registered_inputs = ()
+        self.confirmed_project_default = None
         self.worker = None
         self._worker_task = None
         self._worker_expected_revision = None
@@ -422,10 +440,6 @@ class ImportCosmicPage(QWidget):
         self._connect_signals()
         self._update_manual_default_controls()
         self._update_action_states()
-
-    @staticmethod
-    def _style_group(group):
-        apply_group_box_style(group)
 
     def _build_ui(self):
         outer = QVBoxLayout(self)
@@ -446,15 +460,14 @@ class ImportCosmicPage(QWidget):
 
         # A. SPE 导入：文件与文件夹是两个并列入口，选择后均自动读取。
         file_group = QGroupBox("A. 读取 SPE")
-        self._style_group(file_group)
         file_layout = QVBoxLayout(file_group)
         file_buttons = QHBoxLayout()
         file_buttons.setSpacing(8)
 
         self.load_files_button = QPushButton("读取 SPE 文件")
         self.load_folder_button = QPushButton("读取 SPE 文件夹")
-        style_primary_action_button(self.load_files_button)
-        style_primary_action_button(self.load_folder_button)
+        style_auxiliary_action_button(self.load_files_button)
+        style_auxiliary_action_button(self.load_folder_button)
         set_uniform_button_width(self.load_files_button, self.load_folder_button)
         self.read_or_label = create_or_separator()
 
@@ -485,7 +498,7 @@ class ImportCosmicPage(QWidget):
         file_layout.addLayout(file_buttons)
 
         nir_override_row = QHBoxLayout()
-        self.nir_override_check = QCheckBox("手动覆盖文件中的 NIR Laser Line")
+        self.nir_override_check = QCheckBox("手动设置 NIR Laser Line")
         self.nir_override_check.setChecked(False)
         self.nir_override_check.setToolTip(
             "默认逐文件读取 SPE/JSON/manifest 中的 Laser Line。"
@@ -519,6 +532,12 @@ class ImportCosmicPage(QWidget):
         nir_override_row.addSpacing(12)
         nir_override_row.addWidget(self.nir_label)
         nir_override_row.addWidget(self.nir_spin)
+        self.nir_scope_combo = NoWheelComboBox()
+        self.nir_scope_combo.addItem("仅补充缺失值", False)
+        self.nir_scope_combo.addItem("覆盖全部光谱", True)
+        self.nir_scope_combo.setCurrentIndex(0)
+        self.nir_scope_combo.setEnabled(False)
+        nir_override_row.addWidget(self.nir_scope_combo)
         nir_override_row.addStretch(1)
         file_layout.addLayout(nir_override_row)
 
@@ -542,8 +561,7 @@ class ImportCosmicPage(QWidget):
         self.file_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         configure_table_height_policy(self.file_table, populated_min_height=230)
         self.file_table.setToolTip(
-            "勾选需要处理的文件。文件名保留完整文本，不使用省略号缩写；"
-            "列宽不足时可拖动表头分隔线或横向滚动，并可将鼠标停留在单元格上查看完整内容。"
+            "勾选要处理的光谱。列宽不足时可调整表头，或悬停查看完整内容。"
             "采集参数发生冲突时，最终值优先采用 SPE 直接读取结果。"
         )
         configure_scrollable_table(
@@ -578,92 +596,25 @@ class ImportCosmicPage(QWidget):
 
         # B. 宇宙射线去除
         cosmic_group = QGroupBox("B. 宇宙射线去除")
-        self._style_group(cosmic_group)
         cosmic_layout = QVBoxLayout(cosmic_group)
 
-        mode_box = QGroupBox("处理模式")
-        apply_subgroup_box_style(mode_box)
-        mode_layout = QHBoxLayout(mode_box)
-        self.auto_radio = QRadioButton("信任程序自动处理")
-        self.review_radio = QRadioButton("自动判定后人工核验")
-        self.review_radio.setChecked(True)
-        self.mode_group = QButtonGroup(self)
-        self.mode_group.addButton(self.auto_radio)
-        self.mode_group.addButton(self.review_radio)
-        self.auto_radio.setToolTip(
-            "自动判定并修复候选点，不打开人工核验窗口。单 Frame 数据误判风险更高。"
+        cosmic_note = QLabel(
+            "程序会自动识别并修复光谱中的宇宙射线尖点。"
+            "核验窗口默认显示疑难帧及同一文件的参考帧，也可切换为显示全部帧。"
         )
-        self.review_radio.setToolTip(
-            "自动判定后打开人工核验窗口，可逐点增删候选点或直接弃用失效 Frame。"
-        )
-        mode_layout.addWidget(self.auto_radio)
-        mode_layout.addSpacing(24)
-        mode_layout.addWidget(self.review_radio)
-        mode_layout.addStretch()
-        cosmic_layout.addWidget(mode_box)
+        cosmic_note.setWordWrap(True)
+        cosmic_layout.addWidget(cosmic_note)
 
-        parameter_box = QGroupBox("宇宙射线去除参数设置")
-        apply_subgroup_box_style(parameter_box)
-        parameter_layout = QGridLayout(parameter_box)
-        self.sigma_label = QLabel("检测阈值 / robust σ：")
-        self.sigma_spin = NoWheelDoubleSpinBox()
-        self.sigma_spin.setRange(2.0, 100.0)
-        self.sigma_spin.setDecimals(1)
-        self.sigma_spin.setValue(10.0)
-        self.sigma_spin.setFixedWidth(95)
-        sigma_tip = (
-            "控制宇宙射线候选需要达到的异常显著程度。多 Frame 数据会同时比较其他 Frame："
-            "在多张 Frame 中重复出现的真实尖锐谱峰会结合局部峰面积和峰形进行保护，"
-            "当前 Frame 独有的窄尖异常才会继续进入候选。调低可检出更多较弱异常，"
-            "调高会优先保留更突出的异常。推荐默认 10.0。"
-        )
-        self.sigma_label.setToolTip(sigma_tip)
-        self.sigma_spin.setToolTip(sigma_tip)
-
-        self.kernel_label = QLabel("局部中值窗口：")
-        self.kernel_spin = NoWheelSpinBox()
-        self.kernel_spin.setRange(3, 51)
-        self.kernel_spin.setSingleStep(2)
-        self.kernel_spin.setValue(15)
-        self.kernel_spin.setFixedWidth(85)
-        kernel_tip = (
-            "局部基线估计窗口。较小值更保留窄结构，较大值更强调孤立尖峰；过大会增加误判风险。默认 15 点。"
-        )
-        self.kernel_label.setToolTip(kernel_tip)
-        self.kernel_spin.setToolTip(kernel_tip)
-
-        self.max_width_label = QLabel("宇宙射线最大连续宽度：")
-        self.max_width_spin = NoWheelSpinBox()
-        self.max_width_spin.setRange(1, 31)
-        self.max_width_spin.setValue(15)
-        self.max_width_spin.setFixedWidth(85)
-        width_tip = (
-            "限制单个宇宙射线最多连续修复的数据点数。过小可能残留尖峰两侧，过大可能误伤真实结构。默认 15 点。"
-        )
-        self.max_width_label.setToolTip(width_tip)
-        self.max_width_spin.setToolTip(width_tip)
-
-        parameter_layout.addWidget(self.sigma_label, 0, 0)
-        parameter_layout.addWidget(self.sigma_spin, 0, 1)
-        parameter_layout.addWidget(self.kernel_label, 0, 2)
-        parameter_layout.addWidget(self.kernel_spin, 0, 3)
-        parameter_layout.addWidget(self.max_width_label, 0, 4)
-        parameter_layout.addWidget(self.max_width_spin, 0, 5)
-        parameter_layout.setColumnStretch(6, 1)
-        cosmic_layout.addWidget(parameter_box)
-
-        self.cosmic_process_button = QPushButton("开始宇宙射线处理")
+        self.cosmic_process_button = QPushButton("开启宇宙射线处理")
         style_primary_action_button(self.cosmic_process_button)
         self.cosmic_process_button.setToolTip(
-            "按当前参数检测宇宙射线。人工核验模式下会先打开核验窗口；"
-            "确认后只执行宇宙射线修复，不进行时间归一化。"
+            "自动检测宇宙射线，确认核验结果后修复光谱。"
         )
         add_output_action_row(cosmic_layout, [self.cosmic_process_button])
         layout.addWidget(cosmic_group)
 
         # C. 时间归一化与帧平均
         normalize_group = QGroupBox("C. 时间归一化与帧平均")
-        self._style_group(normalize_group)
         # 该区域的参数数量固定，使用紧凑的水平分组行而非六列网格。
         # 原 QGridLayout 会把列的剩余宽度分配给输入控件，窗口较宽时
         # 造成标签与输入框之间出现异常空隙、数值框被拉得过长。
@@ -759,7 +710,6 @@ class ImportCosmicPage(QWidget):
 
         # D. 时间归一化结果预览
         preview_group = QGroupBox("D. 时间归一化结果预览")
-        self._style_group(preview_group)
         preview_layout = QVBoxLayout(preview_group)
         preview_select_row = QHBoxLayout()
         preview_select_row.addWidget(QLabel("预览光谱："))
@@ -774,7 +724,6 @@ class ImportCosmicPage(QWidget):
 
         # E. 输出与下一阶段
         output_group = QGroupBox("E. 输出与后续步骤")
-        self._style_group(output_group)
         output_layout = create_export_settings_layout(output_group)
         self.output_plot_range = PlotRangeWidget(include_y_range=True)
         add_labeled_widget_row(output_layout, "导出图坐标范围：", self.output_plot_range)
@@ -814,7 +763,11 @@ class ImportCosmicPage(QWidget):
         self.next_button = QPushButton("继续进行背景扣除")
         self.next_button.setEnabled(False)
         style_workflow_continue_button(self.next_button)
-        self.next_button.setToolTip("把当前最终谱传递到第二阶段背景扣除页面。")
+        self.next_button.setToolTip("使用本步骤的输出继续背景扣除。")
+        self.result_state_label = QLabel()
+        self.result_state_label.setWordWrap(True)
+        show_feedback(self.result_state_label, "idle", "尚未执行")
+        output_layout.addWidget(self.result_state_label)
         add_workflow_action_row(output_layout, [self.export_button, self.next_button])
         layout.addWidget(output_group)
 
@@ -841,7 +794,8 @@ class ImportCosmicPage(QWidget):
         self.cosmic_process_button.clicked.connect(self._start_detection)
         self.normalize_button.clicked.connect(self._start_normalization)
         self.export_button.clicked.connect(self._export_current)
-        self.next_button.clicked.connect(lambda _checked=False: self.request_next_page.emit())
+        from .project_export_actions import confirm_step
+        self.next_button.clicked.connect(lambda _checked=False: confirm_step(self) and self.request_next_page.emit())
         self.preview_combo.currentIndexChanged.connect(self._update_preview)
         self.preview_widget.bind_plot_range(self.output_plot_range, self._update_preview)
         self.file_table.itemChanged.connect(self._table_item_changed)
@@ -849,13 +803,8 @@ class ImportCosmicPage(QWidget):
         self.manual_default_epf_spin.valueChanged.connect(self._update_manual_default_controls)
         self.nir_override_check.toggled.connect(self._on_nir_override_toggled)
         self.nir_spin.valueChanged.connect(self._on_nir_override_value_changed)
+        self.nir_scope_combo.currentIndexChanged.connect(self._on_nir_override_value_changed)
 
-        # 参数变更按处理依赖关系重置结果：宇宙射线设置重建第一阶段结果，
-        # 时间归一化设置保留 cosmic_cleaned，并从归一化阶段重新计算。
-        for widget in (self.sigma_spin, self.kernel_spin, self.max_width_spin):
-            widget.valueChanged.connect(self._invalidate_cosmic_settings)
-        self.auto_radio.toggled.connect(self._invalidate_cosmic_settings)
-        self.review_radio.toggled.connect(self._invalidate_cosmic_settings)
         self.target_time_spin.valueChanged.connect(self._invalidate_normalization_settings)
         self.manual_default_enable_check.toggled.connect(self._invalidate_normalization_settings)
         self.manual_default_exposure_spin.valueChanged.connect(self._invalidate_normalization_settings)
@@ -863,24 +812,11 @@ class ImportCosmicPage(QWidget):
         self.manual_default_mode_combo.currentIndexChanged.connect(self._invalidate_normalization_settings)
 
 
-    def _invalidate_cosmic_settings(self, *_args):
-        """宇宙射线参数或核验模式变化后重置第一阶段处理结果。"""
-        if self._busy:
-            return
-        if not (self.session.cosmic_cleaned_records or self.session.time_normalized_records):
-            return
-        self.session.set_stage("imported", self.session.imported_records)
-        self._refresh_preview_records()
-        self.records_changed.emit()
-        self._update_action_states()
-        self.log_panel.append(
-            "宇宙射线参数或核验模式已修改，第一阶段结果已重置，请重新处理。"
-        )
-
     def _invalidate_normalization_settings(self, *_args):
         """目标时间或人工默认参数变化后重置时间归一化及其下游结果。"""
         if self._busy or not self.session.time_normalized_records:
             return
+        show_feedback(self.result_state_label, "attention", "归一化参数已变更 · 待重新执行")
         cosmic_records = list(self.session.cosmic_cleaned_records)
         if cosmic_records:
             self.session.set_stage("cosmic_cleaned", cosmic_records)
@@ -890,29 +826,41 @@ class ImportCosmicPage(QWidget):
         self.records_changed.emit()
         self._update_action_states()
         self.log_panel.append(
-            "时间归一化参数已修改，当前归一化结果已重置，请重新执行 C 区域。"
+            "时间归一化参数已更改，当前归一化结果已重置。请重新执行时间归一化。"
         )
+
+    def set_nir_selection(self, value, manual):
+        from PySide6.QtCore import QSignalBlocker
+        with QSignalBlocker(self.nir_override_check), QSignalBlocker(self.nir_spin), QSignalBlocker(self.nir_scope_combo):
+            self.nir_override_check.setChecked(value is not None)
+            if value is not None:
+                self.nir_spin.setValue(value)
+            self.nir_scope_combo.setCurrentIndex(1 if manual else 0)
+        self.nir_spin.setEnabled(value is not None and not self._busy)
+        self.nir_scope_combo.setEnabled(value is not None and not self._busy)
+        self._committed_nir_selection = (value, bool(manual) if value is not None else False)
 
     def _on_nir_override_toggled(self, checked):
         self.nir_spin.setEnabled(bool(checked) and not self._busy)
-        if self._busy or not self.pending_paths:
-            return
-        self.log_panel.append(
-            "手动 NIR Laser Line 覆盖状态已改变，正在按当前设置重新读取 SPE。"
-        )
-        self._load()
+        self.nir_scope_combo.setEnabled(bool(checked) and not self._busy)
+        self._request_nir_reload()
 
     def _on_nir_override_value_changed(self, _value):
-        if (
-            self._busy
-            or not self.nir_override_check.isChecked()
-            or not self.pending_paths
-        ):
+        if self.nir_override_check.isChecked():
+            self._request_nir_reload()
+
+    def _request_nir_reload(self):
+        if self._busy or not self.pending_paths:
             return
-        self.config_manager.set("nir_wavelength_nm", float(self.nir_spin.value()))
-        self.log_panel.append(
-            f"手动 NIR Laser Line 已更新为 {self.nir_spin.value():g} nm，正在重新读取 SPE。"
-        )
+        previous = getattr(self, "_committed_nir_selection", (None, False))
+        current = (self.nir_spin.value() if self.nir_override_check.isChecked() else None,
+                   bool(self.nir_scope_combo.currentData()) if self.nir_override_check.isChecked() else False)
+        if current == previous:
+            return
+        if self.session.imported_records and not confirm_clear_loaded_data(
+                self, True, "当前光谱的坐标及下游处理结果"):
+            self.set_nir_selection(*previous)
+            return
         self._load()
 
     def _update_manual_default_controls(self):
@@ -1033,14 +981,13 @@ class ImportCosmicPage(QWidget):
         self.clear_button.setEnabled(not busy)
         self.file_table.setEnabled(not busy)
         for widget in (
-            self.nir_override_check,
-            self.auto_radio, self.review_radio,
-            self.sigma_spin, self.kernel_spin, self.max_width_spin,
+            self.nir_override_check, self.nir_scope_combo,
             self.target_time_spin, self.manual_default_enable_check,
             self.manual_default_exposure_spin, self.manual_default_epf_spin, self.manual_default_mode_combo,
         ):
             widget.setEnabled(not busy)
         self.nir_spin.setEnabled((not busy) and self.nir_override_check.isChecked())
+        self.nir_scope_combo.setEnabled((not busy) and self.nir_override_check.isChecked())
         if not busy:
             self._update_manual_default_controls()
         self._update_action_states()
@@ -1070,10 +1017,6 @@ class ImportCosmicPage(QWidget):
             for value in selected_folders
             if value
         ]
-        folders = [folder for folder in folders if folder.is_dir()]
-        if not folders:
-            return
-
         recursive = self.recursive_check.isChecked()
         discovered, scan_errors = _discover_spe_files(folders, recursive=recursive)
         before = len(self.pending_paths)
@@ -1110,10 +1053,10 @@ class ImportCosmicPage(QWidget):
         missing = []
         accepted_count = 0
         for value in paths:
-            path = Path(value).expanduser()
+            path = external(value)
             if path.suffix.casefold() != ".spe":
                 continue
-            if not path.is_file():
+            if not disk(path).is_file():
                 missing.append(str(path))
                 continue
             accepted_count += 1
@@ -1146,7 +1089,10 @@ class ImportCosmicPage(QWidget):
             self, has_data, "第一阶段已选择文件、处理结果以及由本阶段产生的下游流程状态"
         ):
             return
+        show_feedback(self.result_state_label, "idle", "尚未执行")
         self.pending_paths = []
+        self.registered_inputs = ()
+        self.confirmed_project_default = None
         self.session.set_stage("imported", [])
         self._refresh_preview_records()
         self.records_changed.emit()
@@ -1156,6 +1102,19 @@ class ImportCosmicPage(QWidget):
         self._update_action_states()
         self.log_panel.append("已清空第一阶段文件与处理结果。")
 
+    def load_registered_selection(self, inputs, confirmed_project_default=None):
+        if not inputs or self._busy:
+            return
+        if not confirm_clear_loaded_data(
+            self, bool(self.session.imported_records), "当前光谱处理数据及其下游流程状态",
+        ):
+            return
+        self.registered_inputs = tuple(inputs)
+        self.confirmed_project_default = confirmed_project_default
+        self.set_nir_selection(confirmed_project_default, False)
+        self.pending_paths = [item.path for item in inputs]
+        self._load()
+
     def _load(self):
         if not self.pending_paths:
             QMessageBox.warning(
@@ -1163,7 +1122,7 @@ class ImportCosmicPage(QWidget):
                 "请先选择 SPE 文件或包含 SPE 文件的文件夹。",
             )
             return
-        missing = [str(path) for path in self.pending_paths if not Path(path).is_file()]
+        missing = [str(path) for path in self.pending_paths if not disk(path).is_file()]
         if missing:
             QMessageBox.warning(
                 self,
@@ -1174,9 +1133,9 @@ class ImportCosmicPage(QWidget):
                 + "\n\n请点击“清空”后重新选择正确文件。",
             )
             return
-        manual_override = bool(self.nir_override_check.isChecked())
-        if manual_override:
-            self.config_manager.set("nir_wavelength_nm", float(self.nir_spin.value()))
+        manual_set = self.nir_override_check.isChecked()
+        manual_override = manual_set and bool(self.nir_scope_combo.currentData())
+        fallback = float(self.nir_spin.value()) if manual_set and not manual_override else None
         self._set_busy(True, "正在读取 SPE 文件……")
         self._worker_task = "load"
         self._worker_expected_revision = session_revision(self.session)
@@ -1184,9 +1143,11 @@ class ImportCosmicPage(QWidget):
         self.worker = AnalysisWorker(
             load_spe_records,
             self.pending_paths,
-            float(self.nir_spin.value()) if manual_override else None,
+            float(self.nir_spin.value()) if manual_set else None,
             parent=self,
             manual_override=manual_override,
+            registered_inputs=self.registered_inputs,
+            confirmed_project_default=fallback,
         )
         self.worker.progress_changed.connect(self._on_progress)
         self._connect_guarded_worker_result(
@@ -1208,6 +1169,7 @@ class ImportCosmicPage(QWidget):
                 if expected_revision is not None and not accept_analysis_result_for_revision(
                     self, self.log_panel, self.session, expected_revision, task_label
                 ):
+                    show_feedback(self.result_state_label, "attention", "输入已变更 · 待重新执行")
                     return
                 handler(result)
             except Exception as exc:
@@ -1235,12 +1197,78 @@ class ImportCosmicPage(QWidget):
             self._last_progress_log_key = key
 
     def _on_loaded(self, records):
+        if not self.registered_inputs:
+            missing = [record for record in records if "没有有效 NIR Laser Line" in (record.error or "")]
+            if missing:
+                from gui.widgets.nir_confirmation import confirm_nir
+                candidates = [record for record in records if record.is_valid or "没有有效 NIR Laser Line" in (record.error or "")]
+                selection = confirm_nir(self, candidates, self.nir_spin.value())
+                if selection is None:
+                    self.log_panel.append("已取消补充 NIR，保留当前处理结果。")
+                    self.pending_paths = [record.source_path for record in self.session.imported_records]
+                    self.set_nir_selection(*getattr(self, "_committed_nir_selection", (None, False)))
+                    return
+                value, manual = selection
+                self._pending_nir_retry = (records, missing, value, manual)
+                return
+        if not all(record.is_valid for record in records) and self.session.imported_records:
+            QMessageBox.warning(self, "读取失败", "部分光谱读取失败，已保留当前处理结果。请核对所选文件后重试。")
+            self.pending_paths = [record.source_path for record in self.session.imported_records]
+            self.set_nir_selection(*getattr(self, "_committed_nir_selection", (None, False)))
+            return
+        self._commit_loaded(records)
+
+    def _retry_missing_nir(self):
+        records, missing, value, manual = self._pending_nir_retry
+        self._pending_nir_retry = None
+        selected = records if manual else missing
+        self._set_busy(True, "正在补充 NIR 波长……")
+        self._worker_task = "load"
+        self._worker_expected_revision = session_revision(self.session)
+        self.worker = AnalysisWorker(load_spe_records, [record.source_path for record in selected],
+                                     value, parent=self, manual_override=manual)
+        def complete(updated):
+            if not all(record.is_valid for record in updated):
+                QMessageBox.warning(self, "读取失败", "补充波长后仍有光谱读取失败，已保留当前处理结果。")
+                self.pending_paths = [record.source_path for record in self.session.imported_records]
+                return
+            by_path = {record.source_path: record for record in updated}
+            self.set_nir_selection(value, manual)
+            self._commit_loaded([by_path.get(record.source_path, record) for record in records])
+        self.worker.progress_changed.connect(self._on_progress)
+        self._connect_guarded_worker_result(self.worker, complete, expected_revision=self._worker_expected_revision,
+                                            task_label="NIR 补参")
+        self.worker.error_occurred.connect(self._on_worker_error)
+        self.worker.finished.connect(self._worker_finished)
+        self.worker.start()
+
+    def _commit_loaded(self, records):
+        previous_nir = getattr(self, "_committed_nir_selection", (None, False))
+        self._committed_nir_selection = (self.nir_spin.value() if self.nir_override_check.isChecked() else None,
+                                         bool(self.nir_scope_combo.currentData()) if self.nir_override_check.isChecked() else False)
+        show_feedback(self.result_state_label, "idle", "尚未执行")
         self.session.set_stage("imported", records)
         self.records_changed.emit()
         valid = sum(record.is_valid for record in records)
         errors = len(records) - valid
         conflicts = sum(len(record.conflicts) for record in records)
-        self._pending_load_summary = (len(records), valid, errors, conflicts)
+        affected = sum(bool(record.conflicts) for record in records)
+        self._pending_load_summary = (len(records), valid, errors, affected, conflicts)
+        binding = getattr(self.session, "project_processing", None)
+        if binding is not None and self.registered_inputs:
+            value, manual = self._committed_nir_selection
+            if previous_nir != self._committed_nir_selection and binding.branch_id and not binding.pending_raw:
+                binding.pending_raw = tuple(item.spectrum_id for item in self.registered_inputs)
+                binding.branch_id = None
+                binding.task_id = None
+                binding.history_step = None
+                binding.view_only = False
+                binding.restored_output_page = None
+                binding._override_draft = {}
+            if binding.pending_raw:
+                binding.pending_nir = value
+                binding.pending_manual_nir = value if manual else None
+                binding._step_actions()
         self._begin_populate_table(records)
 
     def _begin_populate_table(self, records):
@@ -1257,7 +1285,7 @@ class ImportCosmicPage(QWidget):
         self.file_table.setRowCount(len(records))
         self.progress.setRange(0, max(1, len(records)))
         self.progress.setValue(0)
-        QTimer.singleShot(0, self._populate_table_chunk)
+        QTimer.singleShot(0, self, self._populate_table_chunk)
 
     def _populate_table_chunk(self):
         records = self._table_population_records
@@ -1309,7 +1337,7 @@ class ImportCosmicPage(QWidget):
             f"正在更新文件列表：{end}/{len(records)}"
         )
         if end < len(records):
-            QTimer.singleShot(0, self._populate_table_chunk)
+            QTimer.singleShot(0, self, self._populate_table_chunk)
             return
 
         self.file_table.setUpdatesEnabled(True)
@@ -1328,14 +1356,14 @@ class ImportCosmicPage(QWidget):
         self._table_population_records = []
 
         if self._pending_load_summary is not None:
-            total, valid, errors, conflicts = self._pending_load_summary
+            total, valid, errors, affected, conflicts = self._pending_load_summary
             self._pending_load_summary = None
             self.file_count_label.setText(
-                f"共 {total} 个：正常 {valid}，错误 {errors}，元数据冲突 {conflicts}"
+                f"共 {total} 个：正常 {valid}，错误 {errors}，{affected} 个文件有元数据冲突（{conflicts} 项）"
             )
             self.log_panel.append(
                 f"SPE 读取完成：正常 {valid} 个，错误 {errors} 个，"
-                f"冲突 {conflicts} 项。"
+                f"{affected} 个文件有元数据冲突，共 {conflicts} 项。"
             )
         self.experiment_type_selector.set_records(self.session.imported_records)
         self._set_busy(False)
@@ -1343,6 +1371,7 @@ class ImportCosmicPage(QWidget):
 
     def _invalidate_processed_results(self):
         if self.session.cosmic_cleaned_records or self.session.time_normalized_records:
+            show_feedback(self.result_state_label, "attention", "光谱选择已变更 · 待重新执行")
             self.session.set_stage("imported", self.session.imported_records)
             self.records_changed.emit()
             self.log_panel.append("文件勾选状态已改变，请重新执行宇宙射线处理。")
@@ -1407,16 +1436,29 @@ class ImportCosmicPage(QWidget):
         )
         note.setWordWrap(True)
         table = MetadataConflictDialogTable()
-        table.set_records(self.session.imported_records)
+        selector = QComboBox()
+        selector.addItems(["仅显示冲突", "显示全部元数据检查记录"])
+        summary = QLabel()
+        summary.setWordWrap(True)
+        def refresh():
+            table.set_records(self.session.imported_records, conflicts_only=selector.currentIndex() == 0)
+            files, conflicted, items = table.summary
+            summary.setText(f"已检查 {files} 个光谱文件，{conflicted} 个文件存在元数据冲突，共 {items} 项冲突。")
+        selector.currentIndexChanged.connect(refresh)
+        refresh()
         close_button = QPushButton("关闭")
         close_button.setToolTip("关闭元数据冲突查看窗口。")
         close_button.clicked.connect(dialog.accept)
         layout.addWidget(note)
+        layout.addWidget(selector)
+        layout.addWidget(summary)
         layout.addWidget(table)
         layout.addWidget(close_button)
         dialog.exec()
 
     def _start_detection(self):
+        if not can_start_project_step(self):
+            return
         selected = [
             record
             for record in self.session.imported_records
@@ -1425,15 +1467,20 @@ class ImportCosmicPage(QWidget):
         if not selected:
             QMessageBox.warning(self, "没有可处理文件", "请至少勾选一个正常 SPE。")
             return
-        kernel = int(self.kernel_spin.value())
-        if kernel % 2 == 0:
-            kernel += 1
-            self.kernel_spin.setValue(kernel)
+        single_frame_count = sum(record.frame_count == 1 for record in selected)
+        if single_frame_count >= 2:
+            QMessageBox.warning(
+                self, "单帧光谱核验",
+                f"本批选中的光谱中有 {single_frame_count} 个单帧 SPE。"
+                "程序会逐条检测尖点，建议在核验窗口切换到“显示全部帧”，"
+                "查看这些光谱的峰形。",
+            )
 
         # 每次检测都从已载入的原始记录建立新的第一阶段处理链。
         self.session.set_stage("imported", self.session.imported_records)
         self.records_changed.emit()
         self._set_busy(True, "正在自动判定宇宙射线……")
+        show_feedback(self.result_state_label, "running", "正在检测宇宙射线…")
         self._worker_task = "detect"
         self._worker_expected_revision = session_revision(self.session)
         self._pending_detected_records = None
@@ -1441,9 +1488,9 @@ class ImportCosmicPage(QWidget):
         self.worker = AnalysisWorker(
             _detect_batch,
             self.session.imported_records,
-            float(self.sigma_spin.value()),
-            kernel,
-            int(self.max_width_spin.value()),
+            DEFAULT_SIGMA_THRESHOLD,
+            DEFAULT_KERNEL_SIZE,
+            DEFAULT_MAX_WIDTH,
             parent=self,
         )
         self.worker.progress_changed.connect(self._on_progress)
@@ -1477,6 +1524,7 @@ class ImportCosmicPage(QWidget):
     def _on_detected(self, records):
         """保存检测结果，并在检测任务结束后进入核验与修复阶段。"""
 
+        show_feedback(self.result_state_label, "attention", "检测已完成 · 等待人工核验")
         self._pending_detected_records = records
 
     def _open_pending_detection_review(self):
@@ -1486,7 +1534,7 @@ class ImportCosmicPage(QWidget):
         self._pending_detected_records = None
         if records is None:
             return
-        QTimer.singleShot(0, lambda data=records: self._review_and_start_correction(data))
+        QTimer.singleShot(0, self, lambda data=records: self._review_and_start_correction(data))
 
     def _review_and_start_correction(self, records):
         selected = [
@@ -1497,42 +1545,41 @@ class ImportCosmicPage(QWidget):
             QMessageBox.warning(self, "没有可处理文件", "没有正常且已勾选的 SPE。")
             return
 
-        if self.review_radio.isChecked():
-            dialog = CosmicReviewDialog(
-                selected,
-                x_limits=None,
-                high_on_left=self._review_high_on_left,
-                axis_mode=self._review_axis_mode,
-                parent=self,
+        dialog = CosmicReviewDialog(
+            selected,
+            x_limits=None,
+            high_on_left=self._review_high_on_left,
+            axis_mode=self._review_axis_mode,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self.log_panel.append(
+                "用户取消了宇宙射线人工核验，未执行修复。"
             )
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                self.log_panel.append(
-                    "用户取消了宇宙射线人工核验，未执行修复。"
-                )
-                self._set_busy(False)
-                self._update_action_states()
-                return
+            self._set_busy(False)
+            self._update_action_states()
+            return
 
-            # 核验窗口中的横坐标类型/方向同步到第一阶段正式导出。
-            # “使用文件完整横坐标范围”只控制 X 范围，不因预览设置变化而改变。
-            self._review_axis_mode = dialog.axis_mode()
-            self._review_high_on_left = dialog.high_wavenumber_on_left()
-            self.output_plot_range.set_axis_display(
-                self._review_axis_mode,
-                self._review_axis_mode == "ir_wavenumber_cm"
-                and self._review_high_on_left,
-            )
+        # 核验窗口中的横坐标类型/方向同步到第一阶段正式导出。
+        # “使用文件完整横坐标范围”只控制 X 范围，不因预览设置变化而改变。
+        self._review_axis_mode = dialog.axis_mode()
+        self._review_high_on_left = dialog.high_wavenumber_on_left()
+        self.output_plot_range.set_axis_display(
+            self._review_axis_mode,
+            self._review_axis_mode == "ir_wavenumber_cm"
+            and self._review_high_on_left,
+        )
 
         self._start_correction(records)
 
     def _start_correction(self, records):
         self._set_busy(True, "正在修复宇宙射线……")
+        show_feedback(self.result_state_label, "running", "正在修复宇宙射线…")
         self._worker_task = "correct"
         self._worker_expected_revision = session_revision(self.session)
         self._last_progress_log_key = None
         self.worker = AnalysisWorker(
-            _correct_batch,
-            records,
+            *project_call(self, "cosmic_cleaned", _correct_batch, records),
             parent=self,
         )
         self.worker.progress_changed.connect(self._on_progress)
@@ -1548,15 +1595,19 @@ class ImportCosmicPage(QWidget):
     def _on_cosmic_corrected(self, result):
         """接收修复结果，并用完整核验记录生成处理摘要。"""
 
-        records, reviewed_records = result
+        status = getattr(result, "status", None)
+        if not accept_project_batch(self, result):
+            show_feedback(self.result_state_label, "error", "执行失败" if status == "failed" else "执行已中止")
+            return
+        records, reviewed_records = result_payload(result)
+        show_feedback(self.result_state_label, "attention" if status == "partial" else "idle",
+                      "部分光谱已修复 · 请核查" if status == "partial" else "宇宙射线已修复 · 待时间归一化")
         self.session.settings.update(
             {
-                "cosmic_sigma_threshold": float(self.sigma_spin.value()),
-                "cosmic_kernel_size": int(self.kernel_spin.value()),
-                "cosmic_max_width": int(self.max_width_spin.value()),
-                "cosmic_review_mode": (
-                    "manual_review" if self.review_radio.isChecked() else "automatic"
-                ),
+                "cosmic_sigma_threshold": DEFAULT_SIGMA_THRESHOLD,
+                "cosmic_kernel_size": DEFAULT_KERNEL_SIZE,
+                "cosmic_max_width": DEFAULT_MAX_WIDTH,
+                "cosmic_review_mode": "targeted_review",
                 "default_nir_wavelength_nm": float(self.nir_spin.value()),
             }
         )
@@ -1618,12 +1669,14 @@ class ImportCosmicPage(QWidget):
         return issues
 
     def _start_normalization(self):
+        if not can_start_project_step(self):
+            return
         records = list(self.session.cosmic_cleaned_records)
         if not records:
             QMessageBox.warning(self, "尚未处理宇宙射线", "请先完成 B 区域的宇宙射线处理。")
             return
         issues = self._normalization_issues(records)
-        if issues:
+        if issues and getattr(self.session, "project_processing", None) is None:
             preview = "\n".join(issues[:12])
             if len(issues) > 12:
                 preview += f"\n……另有 {len(issues) - 12} 个文件"
@@ -1643,17 +1696,19 @@ class ImportCosmicPage(QWidget):
         )
         self._pending_normalization_count = 0
         self._set_busy(True, "正在时间归一化与帧平均……")
+        show_feedback(self.result_state_label, "running", "正在时间归一化与帧平均…")
         self._worker_task = "normalize"
         self._worker_expected_revision = session_revision(self.session)
         self._last_progress_log_key = None
         self.worker = AnalysisWorker(
-            _normalize_batch,
+            *project_call(self, "time_normalized", _normalize_batch,
             records,
             bool(self.manual_default_enable_check.isChecked()),
             float(self.manual_default_exposure_spin.value()),
             int(self.manual_default_epf_spin.value()),
             manual_mode,
             float(self.target_time_spin.value()),
+            ),
             parent=self,
         )
         self.worker.progress_changed.connect(self._on_progress)
@@ -1667,6 +1722,11 @@ class ImportCosmicPage(QWidget):
         self.worker.start()
 
     def _on_normalized(self, records):
+        status = getattr(records, "status", None)
+        if not accept_project_batch(self, records):
+            show_feedback(self.result_state_label, "error", "执行失败" if status == "failed" else "执行已中止")
+            return
+        records = result_payload(records)
         self.session.settings.update(
             {
                 "target_normalization_seconds": float(self.target_time_spin.value()),
@@ -1681,6 +1741,10 @@ class ImportCosmicPage(QWidget):
         self.records_changed.emit()
         self._update_action_states()
         self._pending_normalization_count = len(records)
+        if not records or status == "partial":
+            show_feedback(self.result_state_label, "attention", "部分完成 · 请核查结果" if records else "未生成结果")
+        else:
+            show_feedback(self.result_state_label, "success", "已完成时间归一化与帧平均")
         self.log_panel.append(
             f"时间归一化与帧平均完成：得到 {len(records)} 张最终谱。"
         )
@@ -1708,11 +1772,25 @@ class ImportCosmicPage(QWidget):
 
         export_processed = bool(self.export_processed_check.isChecked())
         export_plots = bool(self.export_plot_check.isChecked())
-        if not (export_processed or export_plots):
+        if not (export_processed or export_plots or has_extra_output(self)):
             QMessageBox.warning(self, "未选择导出内容", "请至少勾选一种导出内容。")
             return
 
-        if self.export_to_source_check.isChecked():
+        _lower, _upper, export_axis_mode, _output_high_left = self.output_plot_range.values()
+        export_axis_mode = str(export_axis_mode or "ir_wavenumber_cm")
+        limits, high_left = self._plot_limits_for_record(
+            records[0], self.output_plot_range, export_axis_mode
+        )
+        y_limits = self.output_plot_range.y_values()
+        if export_plots and (y_limits is None or y_limits[0] >= y_limits[1]):
+            QMessageBox.warning(self, "纵坐标范围错误", "请保证导出图 Y 下限小于 Y 上限。")
+            return
+
+        if getattr(self.session, "project_processing", None) is not None:
+            parent = pick_export_parent(self)
+            if parent is None:
+                return
+        elif self.export_to_source_check.isChecked():
             parent = choose_original_export_parent(
                 self,
                 records=records,
@@ -1732,29 +1810,16 @@ class ImportCosmicPage(QWidget):
             parent = Path(folder)
         output_folder = unique_timestamped_output_dir(parent, "cosmic_time_processed")
 
-        _lower, _upper, export_axis_mode, _output_high_left = self.output_plot_range.values()
-        export_axis_mode = str(export_axis_mode or "ir_wavenumber_cm")
-        limits, high_left = self._plot_limits_for_record(
-            records[0], self.output_plot_range, export_axis_mode
-        )
-        y_limits = self.output_plot_range.y_values()
-        if export_plots and (y_limits is None or y_limits[0] >= y_limits[1]):
-            QMessageBox.warning(self, "纵坐标范围错误", "请保证导出图 Y 下限小于 Y 上限。")
-            return
         settings_payload = {
             "app_version": APP_VERSION,
             "stage": "cosmic_time_normalized",
             "target_normalization_seconds": float(
                 self.target_time_spin.value()
             ),
-            "cosmic_sigma_threshold": float(self.sigma_spin.value()),
-            "cosmic_kernel_size": int(self.kernel_spin.value()),
-            "cosmic_max_width": int(self.max_width_spin.value()),
-            "review_mode": (
-                "manual_review"
-                if self.review_radio.isChecked()
-                else "automatic"
-            ),
+            "cosmic_sigma_threshold": DEFAULT_SIGMA_THRESHOLD,
+            "cosmic_kernel_size": DEFAULT_KERNEL_SIZE,
+            "cosmic_max_width": DEFAULT_MAX_WIDTH,
+            "review_mode": "targeted_review",
             "export_x_axis": export_axis_mode,
             "export_high_wavenumber_on_left": bool(
                 export_axis_mode == "ir_wavenumber_cm" and high_left
@@ -1783,21 +1848,23 @@ class ImportCosmicPage(QWidget):
         ]
 
         self._set_busy(True, "正在后台导出第一阶段结果……")
+        show_feedback(self.result_state_label, "running", "导出中…")
         self._worker_task = "export"
         self._last_progress_log_key = None
         self.worker = AnalysisWorker(
-            _export_first_stage_bundle,
-            records,
-            output_folder,
-            export_processed,
-            export_plots,
-            limits,
-            y_limits,
-            bool(high_left),
-            settings_payload,
-            error_rows,
-            self.export_image_size.value(),
-            export_axis_mode,
+            *project_export_call(self, "time_normalized", _export_first_stage_bundle,
+                records,
+                output_folder,
+                export_processed,
+                export_plots,
+                limits,
+                y_limits,
+                bool(high_left),
+                settings_payload,
+                error_rows,
+                self.export_image_size.value(),
+                export_axis_mode,
+            ),
             parent=self,
         )
         self.worker.progress_changed.connect(self._on_progress)
@@ -1807,6 +1874,7 @@ class ImportCosmicPage(QWidget):
         self.worker.start()
 
     def _on_exported(self, output_folder):
+        show_feedback(self.result_state_label, "success", "已导出")
         self._pending_normalization_count = 0
         self.log_panel.append(f"第一阶段结果已输出：{output_folder}")
         QMessageBox.information(self, "导出完成", str(output_folder))
@@ -1824,8 +1892,15 @@ class ImportCosmicPage(QWidget):
         )
 
     def _on_worker_error(self, message):
-        self.log_panel.append(f"处理失败：{message}")
-        QMessageBox.critical(self, "处理失败", message)
+        if self._worker_task == "load":
+            self.set_nir_selection(*getattr(self, "_committed_nir_selection", (None, False)))
+        show_feedback(self.result_state_label, "error", "导出失败" if self._worker_task == "export" else "执行失败")
+        if self._worker_task == "export":
+            self.log_panel.append(f"导出失败：{message}")
+            export_failed(self, message)
+        else:
+            self.log_panel.append(f"处理失败：{message}")
+            QMessageBox.critical(self, "处理失败", message)
 
     def _worker_finished(self):
         finished_worker = self.sender()
@@ -1842,13 +1917,17 @@ class ImportCosmicPage(QWidget):
             self._open_pending_detection_review()
             return
 
+        if finished_task == "load" and getattr(self, "_pending_nir_retry", None):
+            self._retry_missing_nir()
+            return
+
         if finished_task == "load" and self._table_population_active:
             # 表格仍在分批更新，完成后由 _populate_table_chunk 解除 busy。
             return
 
         if finished_task == "normalize":
             self._set_busy(False)
-            QTimer.singleShot(0, self._show_normalization_completed)
+            QTimer.singleShot(0, self, self._show_normalization_completed)
             return
 
         self._set_busy(False)

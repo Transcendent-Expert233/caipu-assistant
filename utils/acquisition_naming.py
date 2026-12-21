@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+from utils.windows_paths import children, disk, exists_checked
 import hashlib
 import re
 from pathlib import Path
@@ -418,14 +419,14 @@ def list_experiment_folders(root_directory, experiment_type_number):
     """列出根目录下同一实验类型编号对应的全部文件夹。"""
 
     root = Path(root_directory)
-    if not root.exists():
+    if not exists_checked(root):
         return []
 
     bare_name = f"实验类型{int(experiment_type_number):02d}"
     prefix = bare_name + "-"
     return sorted(
-        path for path in root.iterdir()
-        if path.is_dir()
+        path for path in children(root)
+        if disk(path).is_dir()
         and (path.name == bare_name or path.name.startswith(prefix))
     )
 
@@ -514,7 +515,7 @@ def resolve_experiment_folder(
         experiment_type_number,
     )
     conflicting = [path for path in same_number_folders if path != folder]
-    if not folder.exists() and conflicting:
+    if not exists_checked(folder) and conflicting:
         names = "、".join(path.name for path in conflicting[:4])
         if len(conflicting) > 4:
             names += f" 等共 {len(conflicting)} 个"
@@ -524,13 +525,13 @@ def resolve_experiment_folder(
         )
 
     if create:
-        folder.mkdir(parents=True, exist_ok=True)
+        disk(folder).mkdir(parents=True, exist_ok=True)
     return folder, warnings
 
 def scan_next_round_number(folder, experiment_type_number, start_number=1):
     folder = Path(folder)
     start_number = max(1, int(start_number))
-    if not folder.exists():
+    if not exists_checked(folder):
         return start_number
 
     pattern = re.compile(
@@ -598,14 +599,17 @@ def suggest_repeat_base_name(base_name, folder):
     raise RuntimeError("无法生成可用的 repeat 文件名")
 
 
-def validate_output_path(folder, base_name, conservative_limit=235):
+ACQUISITION_PATH_LIMIT = 235
+
+
+def validate_output_path(folder, base_name, conservative_limit=ACQUISITION_PATH_LIMIT):
     target = Path(folder) / f"{base_name}.spe"
     problems = []
 
     if len(str(target)) > int(conservative_limit):
         problems.append(
             f"完整保存路径长度为 {len(str(target))} 个字符，"
-            f"超过建议上限 {conservative_limit}。请缩短根目录或文件名。"
+            f"超过采谱上限 {conservative_limit}。请缩短文件名或选择更短的保存位置。"
         )
 
     if target.name.rstrip(" .") != target.name:

@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+from utils.windows_paths import disk
 import csv
+from decimal import Decimal, InvalidOperation
 import re
 import unicodedata
 from pathlib import Path
@@ -37,6 +39,19 @@ def _as_int(value):
         return int(float(value))
     except (TypeError, ValueError):
         return None
+
+
+FRAME_COMBINATION_REVISION = 1
+
+
+def _exposure_count(value):
+    try:
+        count = Decimal(str(value).strip())
+        if count.is_finite() and 1 <= count <= 2**63 - 1 and count == count.to_integral_value():
+            return int(count)
+    except (InvalidOperation, ValueError):
+        pass
+    return None
 
 
 def _normalize_mode(value):
@@ -193,7 +208,7 @@ def inspect_sidecar_identity(
     return bool(mismatches), mismatches
 
 
-def parse_filename_metadata(path: Path) -> dict[str, Any]:
+def parse_filename_metadata(path: Path, *, explicit_only=False) -> dict[str, Any]:
     stem = Path(path).stem
     metadata: dict[str, Any] = {}
 
@@ -247,9 +262,12 @@ def parse_filename_metadata(path: Path) -> dict[str, Any]:
     )
     if summary:
         metadata["exposure_seconds"] = float(summary.group("exposure"))
-        metadata["exposures_per_frame"] = int(summary.group("epf") or 1)
-        metadata["frame_combination"] = _normalize_mode(summary.group("mode")) or "none"
         metadata["frame_count"] = int(summary.group("frames"))
+        # A short token such as 1s×5 states exposure and frame count only.
+        # Legacy direct loading can still apply its historical fallback.
+        if summary.group("epf") or not explicit_only:
+            metadata["exposures_per_frame"] = int(summary.group("epf") or 1)
+            metadata["frame_combination"] = _normalize_mode(summary.group("mode")) or "none"
 
     # 角度词组通常位于独立的连字符字段中，例如
     # "...-polarizer 15deg"、"...-hwp 30deg" 或 "...-15deg"。
@@ -269,26 +287,45 @@ def parse_filename_metadata(path: Path) -> dict[str, Any]:
     return metadata
 
 
-def load_manifest_row(spe_path: Path) -> dict[str, Any]:
-    spe_path = Path(spe_path)
-    manifest = spe_path.parent / "acquisition_manifest.csv"
-    if not manifest.exists():
-        return {}
+def index_manifest_rows(folder: Path, *, on_error=None) -> dict[str, list[dict[str, Any]]]:
+    """Read the source manifest once and index exact on-disk SPE leaf names."""
+    manifest = Path(folder) / "acquisition_manifest.csv"
     try:
-        with manifest.open("r", encoding="utf-8-sig", newline="") as handle:
-            rows = list(csv.DictReader(handle))
-    except Exception:
+        with disk(manifest).open("r", encoding="utf-8-sig", newline="") as handle:
+            candidates = {}
+            for row in csv.DictReader(handle):
+                value = str(row.get("spe_file") or "").strip().strip('"')
+                name = value.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+                if name:
+                    candidates.setdefault(name, []).append(dict(row))
+            return candidates
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, csv.Error) as exc:
+        if on_error:
+            on_error(exc)
         return {}
 
-    candidates = []
-    for row in rows:
-        spe_value = str(row.get("spe_file", "")).strip()
-        if not spe_value:
-            continue
-        candidate = Path(spe_value)
-        if candidate.name.lower() == spe_path.name.lower():
-            candidates.append(row)
-    return dict(candidates[-1]) if candidates else {}
+
+def load_manifest_row(spe_path: Path) -> dict[str, Any]:
+    spe_path = Path(spe_path)
+    candidates = index_manifest_rows(spe_path.parent).get(spe_path.name.casefold(), [])
+    return candidates[-1] if candidates else {}
+
+
+def resolve_import_display_name(path, sidecar, manifest_rows, *, sidecar_identity_mismatch=False):
+    """Use only exact manifest matches as an additional DOS alias identity anchor."""
+    path = Path(path)
+    sources = list(manifest_rows)
+    if not sidecar_identity_mismatch:
+        sources.insert(0, sidecar)
+    candidates = {}
+    for source in sources:
+        for field in ("base_name", "spe_file"):
+            name = resolve_display_name(path, {field: source.get(field)})
+            if name != path.stem:
+                candidates.setdefault(_identity_stem(name), name)
+    return next(iter(candidates.values())) if len(candidates) == 1 else path.stem
 
 
 def _different(field: str, left, right) -> bool:
@@ -300,7 +337,12 @@ def _different(field: str, left, right) -> bool:
             return abs(float(left) - float(right)) > tolerance
         except Exception:
             return str(left) != str(right)
-    if field in {"frame_count", "exposures_per_frame"}:
+    if field == "exposures_per_frame":
+        left_count, right_count = _exposure_count(left), _exposure_count(right)
+        if left_count is None or right_count is None:
+            return str(left).strip() != str(right).strip()
+        return left_count != right_count
+    if field == "frame_count":
         return _as_int(left) != _as_int(right)
     if field == "frame_combination":
         return _normalize_mode(left) != _normalize_mode(right)
@@ -343,6 +385,14 @@ def resolve_metadata(
             )
         )
 
+    exposure_counts = {
+        _exposure_count(source["exposures_per_frame"])
+        for source in (spe_metadata, sidecar_json, manifest_row, filename_metadata)
+        if source.get("exposures_per_frame") not in (None, "")
+    }
+    single_exposure = exposure_counts == {1}
+    resolved["frame_combination_revision"] = FRAME_COMBINATION_REVISION
+
     # SPE 直接读取值具有最高优先级。SPE 缺失时依次使用 JSON、manifest、文件名。
     for field in INSTRUMENT_FIELDS:
         spe_value = spe_metadata.get(field)
@@ -357,10 +407,12 @@ def resolve_metadata(
 
         if field == "exposure_seconds":
             chosen = _as_float(chosen)
-        elif field in {"frame_count", "exposures_per_frame"}:
+        elif field == "exposures_per_frame":
+            chosen = _exposure_count(chosen)
+        elif field == "frame_count":
             chosen = _as_int(chosen)
         elif field == "frame_combination":
-            chosen = _normalize_mode(chosen)
+            chosen = "none" if single_exposure else _normalize_mode(chosen)
         resolved[field] = chosen
 
         values = [
@@ -368,6 +420,8 @@ def resolve_metadata(
             for value in (spe_value, json_value, manifest_value, filename_value)
             if value not in (None, "")
         ]
+        if field == "frame_combination" and single_exposure:
+            continue
         if len(values) >= 2 and any(_different(field, values[0], value) for value in values[1:]):
             conflicts.append(
                 MetadataConflict(
@@ -380,6 +434,15 @@ def resolve_metadata(
                     message="仪器采集参数不一致，已按 SPE 直接读取值优先处理。",
                 )
             )
+
+    spe_count = _exposure_count(spe_metadata.get("exposures_per_frame"))
+    if (spe_count is not None and spe_count > 1
+            and spe_metadata.get("frame_combination_relevance") is False):
+        conflicts.append(MetadataConflict(
+            field="frame_combination_relevance", spe_value=False,
+            chosen_value=resolved["frame_combination"],
+            message="SPE XML 记录每帧合并多次曝光，但 Method 的 relevance 为 False，请核验组合方式。",
+        ))
 
     # 实验语义信息优先 JSON，其次 manifest、文件名、SPE 名称推断。
     semantic_fields = {

@@ -11,6 +11,7 @@ from PySide6.QtCore import QObject, QModelIndex, Qt, Slot, QEvent
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QStyledItemDelegate, QToolTip
 
 from gui.widgets.scroll_layout import configure_table_scrollbars
+from gui.widgets.theme import CheckFocusDelegate
 
 
 def _header_text_width(table: QTableWidget, column: int) -> int:
@@ -22,7 +23,7 @@ def _header_text_width(table: QTableWidget, column: int) -> int:
     return metrics.horizontalAdvance(text) + 32
 
 
-class _ClippedTableDelegate(QStyledItemDelegate):
+class _ClippedTableDelegate(CheckFocusDelegate):
     """Clip painting to cells while allowing selected columns to keep full text."""
 
     def __init__(self, parent=None, no_elide_columns=()):

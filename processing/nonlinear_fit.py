@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from utils.windows_paths import disk
+from processing.figure_export import save_figure
 from dataclasses import dataclass, field
 import json
 import math
@@ -490,16 +492,18 @@ def validate_unique_channel_labels(labels: list[str], context: str = "当前数�
 def read_two_column_numeric_excel(path) -> tuple[np.ndarray, np.ndarray, str]:
     """读取第一个具有至少两列有效数值的工作表。允许首行为文字列名。"""
     path = Path(path)
-    workbook = pd.ExcelFile(path)
-    for sheet_name in workbook.sheet_names:
-        frame = pd.read_excel(path, sheet_name=sheet_name, header=None)
-        if frame.shape[1] < 2:
-            continue
-        x = pd.to_numeric(frame.iloc[:, 0], errors="coerce").to_numpy(float)
-        y = pd.to_numeric(frame.iloc[:, 1], errors="coerce").to_numpy(float)
-        x, y = _finite_xy(x, y)
-        if x.size >= 2:
-            return x, y, str(sheet_name)
+    with disk(path).open("rb") as input_stream, pd.ExcelFile(input_stream) as workbook:
+        for sheet_name in workbook.sheet_names:
+            if sheet_name == "说明":
+                continue
+            frame = workbook.parse(sheet_name=sheet_name, header=None)
+            if frame.shape[1] < 2:
+                continue
+            x = pd.to_numeric(frame.iloc[:, 0], errors="coerce").to_numpy(float)
+            y = pd.to_numeric(frame.iloc[:, 1], errors="coerce").to_numpy(float)
+            x, y = _finite_xy(x, y)
+            if x.size >= 2:
+                return x, y, str(sheet_name)
     raise ValueError("Excel 中没有找到可用的两列数值数据")
 
 
@@ -644,13 +648,15 @@ def export_chi2_workbook(
     records: list[Chi2ChannelRecord],
     output_path,
     progress: ProgressCallback = None,
+    *,
+    reserve_description_sheet: bool = False,
 ) -> Path:
     records = list(records or [])
     if not records:
         raise ValueError("没有可导出的样品有效极化率模方结果")
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    used: set[str] = {"summary"}
+    used: set[str] = {"summary", "说明"}
     summary_rows = []
     total = len(records)
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
@@ -690,6 +696,8 @@ def export_chi2_workbook(
             _emit(progress, index, total + 1, f"已写入 {record.channel}")
         pd.DataFrame(summary_rows).to_excel(writer, sheet_name="Summary", index=False)
         _emit(progress, total + 1, total + 1, "样品 χ² Excel 导出完成")
+    from processing.excel_guide import explain
+    explain(output_path,"有效二阶极化率模方","chi2")
     return output_path
 
 
@@ -698,6 +706,7 @@ def load_chi2_workbook(
     coordinate_mode: str | None = None,
     channel_label: str | None = None,
     default_nir_wavelength_nm: float = 800.0,
+    *, logical_source=None,
 ) -> list[Chi2ChannelRecord]:
     """读取本程序标准 χ² workbook，或读取普通两列 workbook。
 
@@ -705,129 +714,131 @@ def load_chi2_workbook(
     """
 
     path = Path(path)
-    workbook = pd.ExcelFile(path)
-    records: list[Chi2ChannelRecord] = []
-    if "Summary" in workbook.sheet_names:
-        summary = pd.read_excel(path, sheet_name="Summary")
-        if {"sheet_name", "channel"}.issubset(summary.columns):
-            for _, row in summary.iterrows():
-                sheet = str(row.get("sheet_name", "")).strip()
-                if not sheet or sheet not in workbook.sheet_names:
-                    continue
-                frame = pd.read_excel(path, sheet_name=sheet)
-                if CHI2_VALUE_COLUMN not in frame.columns:
-                    if "Effective Chi2 Squared" in frame.columns:
-                        raise ValueError(
-                            f"{path.name} 的 χ² 数据列没有使用当前固定单位 {EFFECTIVE_CHI2_UNIT}。"
-                            "请确认数据的物理定义并将数值换算到该固定单位，再按普通两列 χ² Excel 读取。"
-                        )
-                    continue
-                y = pd.to_numeric(frame[CHI2_VALUE_COLUMN], errors="coerce").to_numpy(float)
-                if "IR Wavenumber (cm-1)" in frame.columns:
-                    ir = pd.to_numeric(frame["IR Wavenumber (cm-1)"], errors="coerce").to_numpy(float)
-                else:
-                    ir = np.full(y.shape, np.nan)
-                if "SFG Wavelength (nm)" in frame.columns:
-                    wavelength = pd.to_numeric(frame["SFG Wavelength (nm)"], errors="coerce").to_numpy(float)
-                else:
-                    wavelength = np.full(y.shape, np.nan)
-                metadata = {}
-                raw_json = row.get("metadata_json", "")
-                try:
-                    if raw_json not in (None, "") and not pd.isna(raw_json):
-                        parsed = json.loads(str(raw_json))
-                        if isinstance(parsed, dict):
-                            metadata = parsed
-                except Exception:
+    with disk(path).open("rb") as input_stream, pd.ExcelFile(input_stream) as workbook:
+        path = Path(logical_source) if logical_source is not None else path
+        records: list[Chi2ChannelRecord] = []
+        if "Summary" in workbook.sheet_names:
+            summary = workbook.parse(sheet_name="Summary")
+            if {"sheet_name", "channel"}.issubset(summary.columns):
+                for _, row in summary.iterrows():
+                    sheet = str(row.get("sheet_name", "")).strip()
+                    if not sheet or sheet not in workbook.sheet_names:
+                        continue
+                    frame = workbook.parse(sheet_name=sheet)
+                    if CHI2_VALUE_COLUMN not in frame.columns:
+                        if "Effective Chi2 Squared" in frame.columns:
+                            raise ValueError(
+                                f"{path.name} 的 χ² 数据列没有使用当前固定单位 {EFFECTIVE_CHI2_UNIT}。"
+                                "请确认数据的物理定义并将数值换算到该固定单位，再按普通两列 χ² Excel 读取。"
+                            )
+                        continue
+                    y = pd.to_numeric(frame[CHI2_VALUE_COLUMN], errors="coerce").to_numpy(float)
+                    if "IR Wavenumber (cm-1)" in frame.columns:
+                        ir = pd.to_numeric(frame["IR Wavenumber (cm-1)"], errors="coerce").to_numpy(float)
+                    else:
+                        ir = np.full(y.shape, np.nan)
+                    if "SFG Wavelength (nm)" in frame.columns:
+                        wavelength = pd.to_numeric(frame["SFG Wavelength (nm)"], errors="coerce").to_numpy(float)
+                    else:
+                        wavelength = np.full(y.shape, np.nan)
                     metadata = {}
-                stored_unit = metadata.get("chi2_unit")
-                if stored_unit in (None, "") or (isinstance(stored_unit, float) and pd.isna(stored_unit)):
-                    stored_unit = row.get("chi2_unit", "")
-                if stored_unit not in (None, "") and not pd.isna(stored_unit):
-                    stored_unit = str(stored_unit).strip()
-                    if stored_unit != EFFECTIVE_CHI2_UNIT:
-                        raise ValueError(
-                            f"{path.name} 中保存的 χ² 单位为“{stored_unit}”。"
-                            f"当前拟合单位为 {EFFECTIVE_CHI2_UNIT}，请先确认并换算原数据后再读取。"
-                        )
-                metadata["chi2_unit"] = EFFECTIVE_CHI2_UNIT
-                nir = float(
-                    metadata.get("nir_wavelength_nm")
-                    or row.get("nir_wavelength_nm", default_nir_wavelength_nm)
-                    or default_nir_wavelength_nm
-                )
-                if not np.any(np.isfinite(ir)) and np.any(np.isfinite(wavelength)):
-                    ir = sfg_wavelength_to_ir_wavenumber(wavelength, nir)
-                if not np.any(np.isfinite(wavelength)) and np.any(np.isfinite(ir)):
-                    wavelength = ir_wavenumber_to_sfg_wavelength(ir, nir)
-                valid = np.isfinite(ir) & np.isfinite(y)
-                if np.count_nonzero(valid) < 2:
-                    continue
-                channel = str(row.get("channel", sheet)).strip() or sheet
-                records.append(
-                    Chi2ChannelRecord(
-                        channel=channel,
-                        display_name=str(row.get("display_name", channel)),
-                        source_path=Path(str(row.get("source_file", path))),
-                        ir_wavenumber_cm=np.asarray(ir, dtype=float),
-                        wavelength_nm=np.asarray(wavelength, dtype=float),
-                        chi2=np.asarray(y, dtype=float),
-                        metadata={**metadata, "processing_stage": "effective_chi2", "imported_chi2_file": str(path)},
+                    raw_json = row.get("metadata_json", "")
+                    try:
+                        if raw_json not in (None, "") and not pd.isna(raw_json):
+                            parsed = json.loads(str(raw_json))
+                            if isinstance(parsed, dict):
+                                metadata = parsed
+                    except Exception:
+                        metadata = {}
+                    stored_unit = metadata.get("chi2_unit")
+                    if stored_unit in (None, "") or (isinstance(stored_unit, float) and pd.isna(stored_unit)):
+                        stored_unit = row.get("chi2_unit", "")
+                    if stored_unit not in (None, "") and not pd.isna(stored_unit):
+                        stored_unit = str(stored_unit).strip()
+                        if stored_unit != EFFECTIVE_CHI2_UNIT:
+                            raise ValueError(
+                                f"{path.name} 中保存的 χ² 单位为“{stored_unit}”。"
+                                f"当前拟合单位为 {EFFECTIVE_CHI2_UNIT}，请先确认并换算原数据后再读取。"
+                            )
+                    metadata["chi2_unit"] = EFFECTIVE_CHI2_UNIT
+                    nir = float(
+                        metadata.get("nir_wavelength_nm")
+                        or row.get("nir_wavelength_nm", default_nir_wavelength_nm)
+                        or default_nir_wavelength_nm
                     )
+                    if not np.any(np.isfinite(ir)) and np.any(np.isfinite(wavelength)):
+                        ir = sfg_wavelength_to_ir_wavenumber(wavelength, nir)
+                    if not np.any(np.isfinite(wavelength)) and np.any(np.isfinite(ir)):
+                        wavelength = ir_wavenumber_to_sfg_wavelength(ir, nir)
+                    valid = np.isfinite(ir) & np.isfinite(y)
+                    if np.count_nonzero(valid) < 2:
+                        continue
+                    channel = str(row.get("channel", sheet)).strip() or sheet
+                    records.append(
+                        Chi2ChannelRecord(
+                            channel=channel,
+                            display_name=str(row.get("display_name", channel)),
+                            source_path=Path(str(row.get("source_file", path))),
+                            ir_wavenumber_cm=np.asarray(ir, dtype=float),
+                            wavelength_nm=np.asarray(wavelength, dtype=float),
+                            chi2=np.asarray(y, dtype=float),
+                            metadata={**metadata, "processing_stage": "effective_chi2", "imported_chi2_file": str(path), "chi2_excel_sheet": sheet},
+                        )
+                    )
+                if records:
+                    return records
+
+        if coordinate_mode not in {"ir_wavenumber_cm", "wavelength_nm"}:
+            raise ValueError("普通两列 χ² Excel 需要先指定第一列是红外波数还是 SFG 波长")
+
+        used_labels: set[str] = set()
+        data_sheets = [sheet for sheet in workbook.sheet_names if sheet != "说明"]
+        for sheet in data_sheets:
+            frame = workbook.parse(sheet_name=sheet, header=None)
+            if frame.shape[1] < 2:
+                continue
+            x = pd.to_numeric(frame.iloc[:, 0], errors="coerce").to_numpy(float)
+            y = pd.to_numeric(frame.iloc[:, 1], errors="coerce").to_numpy(float)
+            x, y = _finite_xy(x, y)
+            if x.size < 2:
+                continue
+            nir = float(default_nir_wavelength_nm)
+            if coordinate_mode == "ir_wavenumber_cm":
+                ir = x
+                wavelength = ir_wavenumber_to_sfg_wavelength(ir, nir)
+            else:
+                wavelength = x
+                ir = sfg_wavelength_to_ir_wavenumber(wavelength, nir)
+            base = str(channel_label or path.stem).strip() or path.stem
+            label = base if len(data_sheets) == 1 else f"{base}_{sheet}"
+            candidate = label
+            suffix = 2
+            while candidate.casefold() in used_labels:
+                candidate = f"{label}_{suffix}"
+                suffix += 1
+            used_labels.add(candidate.casefold())
+            records.append(
+                Chi2ChannelRecord(
+                    channel=candidate,
+                    display_name=candidate,
+                    source_path=path,
+                    ir_wavenumber_cm=np.asarray(ir, dtype=float),
+                    wavelength_nm=np.asarray(wavelength, dtype=float),
+                    chi2=np.asarray(y, dtype=float),
+                    metadata={
+                        "processing_stage": "effective_chi2",
+                        "app_version": APP_VERSION,
+                        "imported_chi2_file": str(path),
+                        "simple_excel_sheet": str(sheet),
+                        "simple_excel_coordinate_mode": coordinate_mode,
+                        "nir_wavelength_nm": nir,
+                        "chi2_unit": EFFECTIVE_CHI2_UNIT,
+                    },
                 )
-            if records:
-                return records
-
-    if coordinate_mode not in {"ir_wavenumber_cm", "wavelength_nm"}:
-        raise ValueError("普通两列 χ² Excel 需要先指定第一列是红外波数还是 SFG 波长")
-
-    used_labels: set[str] = set()
-    for sheet_index, sheet in enumerate(workbook.sheet_names, start=1):
-        frame = pd.read_excel(path, sheet_name=sheet, header=None)
-        if frame.shape[1] < 2:
-            continue
-        x = pd.to_numeric(frame.iloc[:, 0], errors="coerce").to_numpy(float)
-        y = pd.to_numeric(frame.iloc[:, 1], errors="coerce").to_numpy(float)
-        x, y = _finite_xy(x, y)
-        if x.size < 2:
-            continue
-        nir = float(default_nir_wavelength_nm)
-        if coordinate_mode == "ir_wavenumber_cm":
-            ir = x
-            wavelength = ir_wavenumber_to_sfg_wavelength(ir, nir)
-        else:
-            wavelength = x
-            ir = sfg_wavelength_to_ir_wavenumber(wavelength, nir)
-        base = str(channel_label or path.stem).strip() or path.stem
-        label = base if len(workbook.sheet_names) == 1 else f"{base}_{sheet}"
-        candidate = label
-        suffix = 2
-        while candidate.casefold() in used_labels:
-            candidate = f"{label}_{suffix}"
-            suffix += 1
-        used_labels.add(candidate.casefold())
-        records.append(
-            Chi2ChannelRecord(
-                channel=candidate,
-                display_name=candidate,
-                source_path=path,
-                ir_wavenumber_cm=np.asarray(ir, dtype=float),
-                wavelength_nm=np.asarray(wavelength, dtype=float),
-                chi2=np.asarray(y, dtype=float),
-                metadata={
-                    "processing_stage": "effective_chi2",
-                    "app_version": APP_VERSION,
-                    "imported_chi2_file": str(path),
-                    "simple_excel_sheet": str(sheet),
-                    "simple_excel_coordinate_mode": coordinate_mode,
-                    "nir_wavelength_nm": nir,
-                    "chi2_unit": EFFECTIVE_CHI2_UNIT,
-                },
             )
-        )
-    if not records:
-        raise ValueError("没有从 Excel 中读取到可拟合的 χ² 数据")
-    return records
+        if not records:
+            raise ValueError("没有从 Excel 中读取到可拟合的 χ² 数据")
+        return records
 
 
 def _complex_voigt_response(x_ir, center: float, gamma: float, sigma: float) -> np.ndarray:
@@ -1634,6 +1645,9 @@ def export_fit_package(
                 pd.DataFrame(frame_data).to_excel(writer, sheet_name=sheet, index=False)
                 _emit(progress, idx, total, f"已写入 {channel} 拟合曲线")
 
+    if export_excel:
+        from processing.excel_guide import explain
+        explain(excel_path,"非线性峰拟合","fit")
     image_paths: list[Path] = []
     if export_images:
         images_dir = output_dir / "images"
@@ -1685,7 +1699,7 @@ def export_fit_package(
                 ax.invert_xaxis()
             safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", channel).strip(" .") or f"channel_{idx:03d}"
             image_path = images_dir / f"{safe}_fit.png"
-            fig.savefig(image_path, bbox_inches="tight")
+            image_path = save_figure(fig, image_path, bbox_inches="tight")
             fig.clear()
             image_paths.append(image_path)
             _emit(progress, len(result.channels) + 1, total, f"已导出 {channel} 拟合图")

@@ -1,0 +1,239 @@
+{
+  "schema_version": 1,
+  "settings": {
+    "background_pairing_preferences": {
+      "type": "object"
+    },
+    "collection_od": {
+      "type": "number",
+      "unit": "OD"
+    },
+    "current_grating_display": {
+      "type": "string"
+    },
+    "custom_naming_tags": {
+      "type": "array"
+    },
+    "default_auto_round_start_number": {
+      "type": "integer"
+    },
+    "default_center_ir_wavenumber_cm": {
+      "type": "number",
+      "unit": "cm⁻¹"
+    },
+    "default_center_wavelength_nm": {
+      "positive": true,
+      "type": "number",
+      "unit": "nm"
+    },
+    "default_delay": {
+      "nullable": true,
+      "type": "number"
+    },
+    "default_experiment_type_name": {
+      "type": "string"
+    },
+    "default_experiment_type_number": {
+      "type": "integer"
+    },
+    "default_exposure_seconds": {
+      "positive": true,
+      "type": "number",
+      "unit": "s"
+    },
+    "default_exposures_per_frame": {
+      "positive": true,
+      "type": "integer",
+      "unit": "count"
+    },
+    "default_filter_value": {
+      "type": "string"
+    },
+    "default_frame_combination": {
+      "choices": [
+        "average",
+        "sum"
+      ],
+      "type": "string"
+    },
+    "default_frames_to_store": {
+      "positive": true,
+      "type": "integer",
+      "unit": "count"
+    },
+    "default_ir_power_location": {
+      "type": "string"
+    },
+    "default_ir_power_mw": {
+      "nullable": true,
+      "type": "number",
+      "unit": "mW"
+    },
+    "default_lightfield_experiment": {
+      "type": "string"
+    },
+    "default_manual_round_number": {
+      "type": "integer"
+    },
+    "default_nir_power_location": {
+      "type": "string"
+    },
+    "default_nir_power_mw": {
+      "nullable": true,
+      "type": "number",
+      "unit": "mW"
+    },
+    "default_od_value": {
+      "type": "string"
+    },
+    "default_polarization": {
+      "type": "string"
+    },
+    "default_round_mode": {
+      "type": "string"
+    },
+    "default_sample": {
+      "type": "string"
+    },
+    "default_shutter_mode": {
+      "type": "string"
+    },
+    "ellipse_handedness_threshold": {
+      "type": "number"
+    },
+    "ellipse_normalize_intensity": {
+      "type": "boolean"
+    },
+    "ellipse_rotation_mode": {
+      "type": "string"
+    },
+    "experiment_type_names": {
+      "type": "object"
+    },
+    "fit_equal_weight": {
+      "type": "boolean"
+    },
+    "fit_link_centers": {
+      "type": "boolean"
+    },
+    "fit_link_hwhm": {
+      "type": "boolean"
+    },
+    "fit_link_sigmas": {
+      "type": "boolean"
+    },
+    "fit_max_nfev": {
+      "positive": true,
+      "type": "integer"
+    },
+    "fit_multi_start": {
+      "type": "boolean"
+    },
+    "hidden_preset_naming_tags": {
+      "type": "array"
+    },
+    "manual_default_exposure_seconds": {
+      "positive": true,
+      "type": "number",
+      "unit": "s"
+    },
+    "manual_default_exposures_per_frame": {
+      "positive": true,
+      "type": "integer"
+    },
+    "manual_default_frame_combination": {
+      "choices": [
+        "average",
+        "sum"
+      ],
+      "type": "string"
+    },
+    "nir_wavelength_nm": {
+      "positive": true,
+      "type": "number",
+      "unit": "nm"
+    },
+    "peak_search_half_area": {
+      "type": "boolean"
+    },
+    "plot_height_in": {
+      "positive": true,
+      "type": "number",
+      "unit": "in"
+    },
+    "plot_width_in": {
+      "positive": true,
+      "type": "number",
+      "unit": "in"
+    },
+    "reference_normalization_threshold": {
+      "type": "number"
+    },
+    "reference_use_full_x_range": {
+      "type": "boolean"
+    },
+    "smoothing_fft_cutoff_percent": {
+      "type": "number",
+      "unit": "%"
+    },
+    "smoothing_fft_transition_percent": {
+      "type": "number",
+      "unit": "%"
+    },
+    "smoothing_moving_window": {
+      "positive": true,
+      "type": "integer"
+    },
+    "smoothing_sg_polynomial": {
+      "type": "integer"
+    },
+    "smoothing_sg_window": {
+      "positive": true,
+      "type": "integer"
+    },
+    "structured_naming_enabled": {
+      "type": "boolean"
+    },
+    "time_normalization_target_seconds": {
+      "positive": true,
+      "type": "number",
+      "unit": "s"
+    },
+    "waveplate_angle_mode": {
+      "type": "string"
+    },
+    "waveplate_append_angle_free": {
+      "type": "boolean"
+    },
+    "waveplate_default_custom_angles": {
+      "type": "string"
+    },
+    "waveplate_default_end_angle_deg": {
+      "type": "number",
+      "unit": "°"
+    },
+    "waveplate_default_start_angle_deg": {
+      "type": "number",
+      "unit": "°"
+    },
+    "waveplate_default_step_angle_deg": {
+      "positive": true,
+      "type": "number",
+      "unit": "°"
+    },
+    "waveplate_include_angle_structured": {
+      "type": "boolean"
+    },
+    "waveplate_manual_target_angle_deg": {
+      "type": "number",
+      "unit": "°"
+    },
+    "waveplate_settle_seconds": {
+      "type": "number",
+      "unit": "s"
+    },
+    "waveplate_type_token": {
+      "type": "string"
+    }
+  }
+}

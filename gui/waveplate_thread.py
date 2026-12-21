@@ -134,6 +134,7 @@ class WaveplateScanThread(QThread):
     progress_changed = Signal(int, int, float, int)
     position_changed = Signal(float)
     duplicate_requested = Signal(dict)
+    project_record = Signal(dict)
     result_ready = Signal(dict)
 
     def __init__(
@@ -142,11 +143,14 @@ class WaveplateScanThread(QThread):
         kinesis_controller,
         request,
         parent=None,
+        *,
+        project_plan=None,
     ):
         super().__init__(parent)
         self.lightfield_controller = lightfield_controller
         self.kinesis_controller = kinesis_controller
         self.request = dict(request)
+        self.project_plan = project_plan
 
         self._stop_event = threading.Event()
         self._duplicate_event = threading.Event()
@@ -208,13 +212,16 @@ class WaveplateScanThread(QThread):
             suffix = f"{suffix}-{angle_token}" if suffix else angle_token
         return normalize_free_suffix(suffix)
 
-    def _resolve_duplicate(self, folder, base_name, angle_deg, index, total):
+    def _resolve_duplicate(self, folder, base_name, angle_deg, index, total, capture=None):
         folder = Path(folder)
 
         while True:
             target_spe = folder / f"{base_name}.spe"
             target_json = folder / f"{base_name}.json"
-            if not target_spe.exists() and not target_json.exists():
+            occupied = capture.occupied(base_name) if capture is not None else (
+                target_spe.exists() or target_json.exists()
+            )
+            if not occupied:
                 return base_name, {}
 
             response = self._wait_duplicate_resolution(
@@ -237,6 +244,8 @@ class WaveplateScanThread(QThread):
                 return None, {}
 
             if action == "overwrite":
+                if capture is not None:
+                    return None, {}
                 backup_map = create_safe_backups([target_spe, target_json])
                 for original_text, backup_text in backup_map.items():
                     self._log(
@@ -251,7 +260,10 @@ class WaveplateScanThread(QThread):
                     continue
                 candidate_spe = folder / f"{candidate}.spe"
                 candidate_json = folder / f"{candidate}.json"
-                if candidate_spe.exists() or candidate_json.exists():
+                occupied = capture.occupied(candidate) if capture is not None else (
+                    candidate_spe.exists() or candidate_json.exists()
+                )
+                if occupied:
                     base_name = candidate
                     continue
                 return candidate, {}
@@ -376,6 +388,19 @@ class WaveplateScanThread(QThread):
         return result
 
     def run(self):
+        if self.project_plan is None:
+            self._run_scan()
+            return
+
+        from application.project_capture import ProjectCaptureRun
+
+        try:
+            with ProjectCaptureRun(self.project_plan, log=self._log, report_record=self.project_record.emit) as capture:
+                self._run_scan(capture)
+        except Exception as exc:
+            self.result_ready.emit({"status": "error", "message": f"项目联动采谱失败：{exc}", "records": []})
+
+    def _run_scan(self, capture=None):
         angles = [float(value) for value in self.request.get("angles", [])]
         total = len(angles)
         folder = Path(self.request["output_directory"])
@@ -430,10 +455,9 @@ class WaveplateScanThread(QThread):
             if round_mode == "manual":
                 next_round = int(self.request.get("manual_round_start", 1))
             else:
-                next_round = scan_next_round_number(
-                    folder,
-                    experiment_type,
-                    start_number=int(self.request.get("auto_round_start", 1)),
+                start = int(self.request.get("auto_round_start", 1))
+                next_round = capture.next_round(start) if capture is not None else scan_next_round_number(
+                    folder, experiment_type, start_number=start,
                 )
 
             for sequence_index, angle_deg in enumerate(angles, start=1):
@@ -479,6 +503,7 @@ class WaveplateScanThread(QThread):
                     angle_deg,
                     sequence_index,
                     total,
+                    capture,
                 )
                 if resolved_name is None:
                     aborted = True
@@ -608,11 +633,15 @@ class WaveplateScanThread(QThread):
                 self._log(
                     f"开始采集 {angle_deg:.3f}°：{base_name}.spe"
                 )
-                result = self.lightfield_controller.acquire_numbered_spectrum(
-                    acquisition_request,
-                    log_callback=self._log,
-                )
-                result = self._finalize_one(result, acquisition_request, metadata)
+                if capture is not None:
+                    result = capture.acquire(self.lightfield_controller, acquisition_request,
+                                             stop_event=self._stop_event)
+                else:
+                    result = self.lightfield_controller.acquire_numbered_spectrum(
+                        acquisition_request,
+                        log_callback=self._log,
+                    )
+                    result = self._finalize_one(result, acquisition_request, metadata)
                 active_backup_map = {}
 
                 status = str(result.get("status", "error"))
@@ -633,10 +662,8 @@ class WaveplateScanThread(QThread):
                     if round_mode == "manual":
                         next_round += 1
                     else:
-                        next_round = scan_next_round_number(
-                            folder,
-                            experiment_type,
-                            start_number=next_round + 1,
+                        next_round = capture.next_round(next_round + 1) if capture is not None else (
+                            scan_next_round_number(folder, experiment_type, start_number=next_round + 1)
                         )
                     continue
 
@@ -710,5 +737,7 @@ class WaveplateScanThread(QThread):
                 f"保存联动任务汇总失败：{type(exc).__name__}: {exc}"
             )
 
+        if capture is not None:
+            capture.finish(summary)
         self.phase_changed.emit(final_message)
         self.result_ready.emit(summary)

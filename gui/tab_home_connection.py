@@ -3,7 +3,7 @@
 from app_info import APP_NAME, APP_VERSION
 from utils.app_paths import resource_path
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QUrl, Signal
 from PySide6.QtGui import QPixmap, QDesktopServices
 from PySide6.QtWidgets import (
     QWidget,
@@ -22,9 +22,13 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
+from gui.project_manager.sections import SECTIONS
+from gui.widgets import theme
+from gui.widgets.action_icons import decorate
+from gui.widgets.device_status_badge import DeviceStatusBadge
+from gui.widgets.exit_confirmation import device_status
 from gui.widgets.button_styles import (
     style_primary_action_button,
-    style_safe_exit_button,
 )
 
 from gui.widgets.scroll_layout import configure_page_scroll_area
@@ -32,12 +36,13 @@ from gui.widgets.scroll_layout import configure_page_scroll_area
 from gui.widgets.file_dialogs import get_existing_directory
 
 from gui.widgets.log_panel import LogPanel
+from gui.widgets.message_boxes import ask_yes_no
 from gui.widgets.no_wheel_spinbox import (
     NoWheelComboBox,
     NoWheelDoubleSpinBox,
 )
 from gui.device_connect_thread import DeviceConnectThread
-from gui.widgets.ui_layouts import add_left_aligned_action_row, add_safe_exit_footer
+from gui.widgets.ui_layouts import add_left_aligned_action_row
 
 
 class HomeConnectionTab(QWidget):
@@ -50,6 +55,7 @@ class HomeConnectionTab(QWidget):
     # 第一页光谱仪设置同步到普通采谱页
     grating_changed = Signal(str)
     ir_center_changed = Signal(float)
+    project_setup_changed = Signal()
 
     def __init__(
         self,
@@ -57,11 +63,14 @@ class HomeConnectionTab(QWidget):
         lightfield_controller=None,
         kinesis_controller=None,
         parent=None,
+        *,
+        project_setup=None,
     ):
         # 必须首先初始化 QWidget 基类
         super().__init__(parent)
 
         self.config_manager = config_manager
+        self.project_setup = project_setup
         self.lightfield_controller = lightfield_controller
         self.kinesis_controller = kinesis_controller
         self._acquisition_state_provider = None
@@ -70,13 +79,9 @@ class HomeConnectionTab(QWidget):
         # 连接状态
         # ============================================================
 
-        self.lightfield_status = QLabel(
-            "LightField：未连接"
-        )
+        self.lightfield_status = DeviceStatusBadge("LightField")
 
-        self.kinesis_status = QLabel(
-            "Kinesis：未连接"
-        )
+        self.kinesis_status = DeviceStatusBadge("Kinesis")
 
         # 持有连接线程引用，直到线程完成并由回调统一释放。
         self.lightfield_connect_thread = None
@@ -121,6 +126,7 @@ class HomeConnectionTab(QWidget):
             self.lightfield_browse_button,
             self.kinesis_browse_button,
         ):
+            theme.style_button(browse_button, "auxiliary")
             browse_button.setFixedWidth(76)
             browse_button.setSizePolicy(
                 QSizePolicy.Policy.Fixed,
@@ -148,8 +154,8 @@ class HomeConnectionTab(QWidget):
         self.grating_combo = NoWheelComboBox()
         # Grating 选项只需容纳型号文本，不应占据整行剩余宽度。
         self.grating_combo.setFixedWidth(320)
-        self.refresh_grating_button = QPushButton("刷新 Grating")
-        self.set_grating_button = QPushButton("设置 Grating")
+        self.refresh_grating_button = QPushButton("刷新光栅")
+        self.set_grating_button = QPushButton("设置光栅")
         style_primary_action_button(self.set_grating_button)
 
         # 当前近红外波长
@@ -196,7 +202,7 @@ class HomeConnectionTab(QWidget):
             float(
                 self.config_manager.get(
                     "default_center_wavelength_nm",
-                    600.0,
+                    650.0,
                 )
             )
         )
@@ -212,7 +218,7 @@ class HomeConnectionTab(QWidget):
             float(
                 self.config_manager.get(
                     "default_center_ir_wavenumber_cm",
-                    1000.0,
+                    3000.0,
                 )
             )
         )
@@ -228,8 +234,6 @@ class HomeConnectionTab(QWidget):
         # 安全退出按钮
         # ============================================================
 
-        self.safe_exit_button = QPushButton("安全退出并释放资源")
-        style_safe_exit_button(self.safe_exit_button)
 
         # ============================================================
         # 日志
@@ -237,12 +241,26 @@ class HomeConnectionTab(QWidget):
 
         self.log_panel = LogPanel()
 
+        self.project_form = {}
+        self._experiment_feedback = None
+        self._grating_feedback = self._center_feedback = None
+        self.experiment_badge = DeviceStatusBadge("")
+        self.grating_badge = DeviceStatusBadge("")
+        self.center_badge = DeviceStatusBadge("")
+        self._refresh_group_badges()
         self._build_ui()
         self._connect_signals()
         self._set_tooltips()
         # 初始未连接时禁止 LightField 实验/光谱仪操作。
         self._set_lightfield_action_controls(False)
         self._update_center_input_state()
+        for widget in (self.nir_wavelength_spin, self.sfg_center_wavelength_spin, self.ir_center_wavenumber_spin):
+            widget.valueChanged.connect(self._clear_project_center)
+        self.center_wavelength_radio.toggled.connect(self._clear_project_center)
+        self.experiment_combo.currentTextChanged.connect(self._select_project_experiment)
+        self.grating_combo.currentTextChanged.connect(self._select_project_grating)
+        if self.project_setup is not None:
+            self._sync_shared_device_state()
 
     # ================================================================
     # 构建界面
@@ -255,14 +273,18 @@ class HomeConnectionTab(QWidget):
         outer_layout.setSpacing(8)
 
         # 标题和说明直接放入页面主布局，与普通采谱等页面保持一致。
-        title = QLabel("硬件连接设置")
-        title.setStyleSheet("font-size: 14.25pt; font-weight: bold;")
+        title = QLabel(SECTIONS["hardware"])
+        theme.heading(title)
         description = QLabel(
             "配置 LightField、管理实验与光谱仪参数，并设置 Kinesis 设备连接。"
         )
         description.setWordWrap(True)
         outer_layout.addWidget(title)
         outer_layout.addWidget(description)
+        if self.project_setup is not None:
+            self.project_setup_summary = QLabel()
+            self.project_setup_summary.setWordWrap(True)
+            outer_layout.addWidget(self.project_setup_summary)
 
         # 可上下滚动的区域
         scroll_area = QScrollArea(self)
@@ -282,21 +304,6 @@ class HomeConnectionTab(QWidget):
         # ============================================================
 
         lf_group = QGroupBox("LightField 设置")
-        lf_group.setStyleSheet(
-            """
-            QGroupBox {
-                font-size: 12pt;
-                font-weight: bold;
-            }
-
-            QGroupBox QLabel,
-            QGroupBox QLineEdit,
-            QGroupBox QPushButton {
-                font-size: 9.75pt;
-                font-weight: normal;
-            }
-            """
-        )
 
         lf_layout = QVBoxLayout(lf_group)
 
@@ -315,6 +322,14 @@ class HomeConnectionTab(QWidget):
         lf_path_layout.addWidget(self.lightfield_path_edit, 1)
         lf_path_layout.addWidget(self.lightfield_browse_button)
         lf_layout.addLayout(lf_path_layout)
+        self.lightfield_feedback = QLabel()
+        self.lightfield_feedback.setTextFormat(Qt.TextFormat.PlainText)
+        self.lightfield_feedback.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lightfield_feedback.setWordWrap(True)
+        theme.mark(self.lightfield_feedback, "caipuText", "error")
+        self.lightfield_feedback.hide()
+        lf_layout.addWidget(self.lightfield_feedback)
+        self.lightfield_path_edit.textChanged.connect(self.lightfield_feedback.hide)
         add_left_aligned_action_row(
             lf_layout, [self.lightfield_connect_button],
             spacing=8, top_margin=0,
@@ -331,21 +346,6 @@ class HomeConnectionTab(QWidget):
         # ============================================================
 
         experiment_group = QGroupBox("LightField 实验管理")
-        experiment_group.setStyleSheet(
-            """
-            QGroupBox {
-                font-size: 12pt;
-                font-weight: bold;
-            }
-
-            QGroupBox QLabel,
-            QGroupBox QPushButton,
-            QGroupBox QComboBox {
-                font-size: 9.75pt;
-                font-weight: normal;
-            }
-            """
-        )
 
         experiment_layout = QVBoxLayout(experiment_group)
 
@@ -364,9 +364,16 @@ class HomeConnectionTab(QWidget):
             QSizePolicy.Policy.Fixed,
             QSizePolicy.Policy.Preferred,
         )
-        self.experiment_combo.setFixedWidth(420)
+        if self.project_setup is None:
+            self.experiment_combo.setFixedWidth(420)
+        else:
+            self.experiment_combo.setMaximumWidth(420)
+            self.experiment_combo.setMinimumContentsLength(15)
+            self.experiment_combo.setSizeAdjustPolicy(
+                self.experiment_combo.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
         self.experiment_combo.setSizePolicy(
-            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Fixed if self.project_setup is None else QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Fixed,
         )
         experiment_row.addWidget(experiment_label, 0, 0)
@@ -376,7 +383,7 @@ class HomeConnectionTab(QWidget):
         experiment_layout.addLayout(experiment_row)
         add_left_aligned_action_row(
             experiment_layout,
-            [self.load_experiment_button],
+            [self.load_experiment_button, self.experiment_badge],
             spacing=8, top_margin=0,
         )
 
@@ -390,23 +397,6 @@ class HomeConnectionTab(QWidget):
             "LightField 光谱仪设置"
         )
 
-        spectrometer_group.setStyleSheet(
-            """
-            QGroupBox {
-                font-size: 12pt;
-                font-weight: bold;
-            }
-
-            QGroupBox QLabel,
-            QGroupBox QPushButton,
-            QGroupBox QComboBox,
-            QGroupBox QDoubleSpinBox,
-            QGroupBox QRadioButton {
-                font-size: 9.75pt;
-                font-weight: normal;
-            }
-            """
-        )
 
         spectrometer_layout = QVBoxLayout(
             spectrometer_group
@@ -442,7 +432,7 @@ class HomeConnectionTab(QWidget):
         )
         add_left_aligned_action_row(
             spectrometer_layout,
-            [self.set_grating_button],
+            [self.set_grating_button, self.grating_badge],
             spacing=8, top_margin=0,
         )
 
@@ -464,21 +454,9 @@ class HomeConnectionTab(QWidget):
             "用于将红外中心波数换算为实际需要设置的 SFG 中心波长。"
         )
         nir_explanation.setWordWrap(False)
-        nir_explanation.setSizePolicy(
-            QSizePolicy.Policy.Fixed,
-            QSizePolicy.Policy.Preferred,
-        )
-        nir_explanation.adjustSize()
-
-        nir_row.addWidget(
-            nir_explanation
-        )
-
-        nir_row.addStretch()
-
-        spectrometer_layout.addLayout(
-            nir_row
-        )
+        nir_note_row = QHBoxLayout()
+        nir_note_row.addWidget(nir_explanation)
+        spectrometer_layout.addWidget(theme.ResponsiveRows(nir_row, nir_note_row))
 
         # ------------------------------------------------------------
         # 第三行：小标题
@@ -506,33 +484,24 @@ class HomeConnectionTab(QWidget):
         # ------------------------------------------------------------
 
         center_choice_row = QHBoxLayout()
-
-        center_choice_row.addWidget(
-            self.center_wavelength_radio
-        )
-
-        center_choice_row.addWidget(
-            self.sfg_center_wavelength_spin
-        )
-
-        center_choice_row.addSpacing(20)
-
-        center_choice_row.addWidget(
-            self.center_ir_radio
-        )
-
-        center_choice_row.addWidget(
-            self.ir_center_wavenumber_spin
-        )
-
-        center_choice_row.addSpacing(20)
-        center_choice_row.addStretch(1)
-
-        spectrometer_layout.addLayout(
-            center_choice_row
-        )
+        center_choice_row.addWidget(self.center_wavelength_radio)
+        center_choice_row.addWidget(self.sfg_center_wavelength_spin)
+        if self.project_setup is not None:
+            center_choice_row.addStretch(1)
+            ir_choice_row = QHBoxLayout()
+            ir_choice_row.addWidget(self.center_ir_radio)
+            ir_choice_row.addWidget(self.ir_center_wavenumber_spin)
+            ir_choice_row.addStretch(1)
+            spectrometer_layout.addWidget(theme.ResponsiveRows(center_choice_row, ir_choice_row))
+        else:
+            center_choice_row.addSpacing(20)
+            center_choice_row.addWidget(self.center_ir_radio)
+            center_choice_row.addWidget(self.ir_center_wavenumber_spin)
+            center_choice_row.addSpacing(20)
+            center_choice_row.addStretch(1)
+            spectrometer_layout.addLayout(center_choice_row)
         add_left_aligned_action_row(
-            spectrometer_layout, [self.apply_center_button], spacing=8, top_margin=0
+            spectrometer_layout, [self.apply_center_button, self.center_badge], spacing=8, top_margin=0
         )
 
         # ------------------------------------------------------------
@@ -561,21 +530,6 @@ class HomeConnectionTab(QWidget):
         # ============================================================
 
         kin_group = QGroupBox("Kinesis 设置（使用 PRM1Z8 电动波片架时进行设置）")
-        kin_group.setStyleSheet(
-            """
-            QGroupBox {
-                font-size: 12pt;
-                font-weight: bold;
-            }
-
-            QGroupBox QLabel,
-            QGroupBox QLineEdit,
-            QGroupBox QPushButton {
-                font-size: 9.75pt;
-                font-weight: normal;
-            }
-            """
-        )
 
         kin_layout = QVBoxLayout(kin_group)
 
@@ -604,7 +558,7 @@ class HomeConnectionTab(QWidget):
         kin_serial_layout.addWidget(self.kinesis_serial_edit)
         kin_serial_note = QLabel(
             '<span style="color:red;">*</span> '
-            "连接前请填写控制器标签上的实际序列号。"
+            "请填写当前控制器铭牌上的序列号。"
         )
         kin_serial_note.setWordWrap(False)
         kin_serial_note.setSizePolicy(
@@ -621,6 +575,26 @@ class HomeConnectionTab(QWidget):
         )
 
         layout.addWidget(kin_group)
+        if self.project_setup is not None:
+            note = QLabel("采谱小助手管理 LightField 的部分设置。采集前请在 LightField 窗口检查横坐标格式和其他实验参数。")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+            self.project_setup_status = QLabel()
+            self.project_setup_status.setWordWrap(True)
+            layout.addWidget(self.project_setup_status)
+            self.confirm_setup_button = QPushButton("确认硬件设置")
+            style_primary_action_button(self.confirm_setup_button)
+            self.confirm_setup_button.clicked.connect(self.confirm_project_setup)
+            disconnect_lf = QPushButton("断开 LightField")
+            disconnect_lf.clicked.connect(lambda: self._disconnect_project_device("lightfield"))
+            disconnect_kin = QPushButton("断开 Kinesis")
+            disconnect_kin.clicked.connect(lambda: self._disconnect_project_device("kinesis"))
+            add_left_aligned_action_row(layout, [self.confirm_setup_button, disconnect_lf, disconnect_kin])
+            locate = QPushButton("定位下一项硬件设置")
+            decorate(locate, "locate_action")
+            theme.mark(locate, "caipuLocate")
+            locate.clicked.connect(lambda: self._locate_setup(scroll_area))
+            outer_layout.insertWidget(3, locate, alignment=Qt.AlignmentFlag.AlignLeft)
 
         # ============================================================
         # 安全退出和日志
@@ -651,7 +625,10 @@ class HomeConnectionTab(QWidget):
         # 安全退出按钮：固定在窗口底部，不随页面滚动
         # ============================================================
 
-        add_safe_exit_footer(outer_layout, self.safe_exit_button)
+        if self.project_setup is not None:
+            theme.apply_page(self, groups=(lf_group, experiment_group, spectrometer_group, kin_group))
+            theme.mark(description, "caipuText", "secondary")
+            theme.heading(center_title, "compact")
 
     # ================================================================
     # 信号连接
@@ -702,9 +679,6 @@ class HomeConnectionTab(QWidget):
             self._update_center_input_state
         )
 
-        self.safe_exit_button.clicked.connect(
-            self.safe_exit
-        )
 
     # ================================================================
     # 鼠标悬停说明
@@ -729,7 +703,8 @@ class HomeConnectionTab(QWidget):
         )
 
         self.kinesis_serial_edit.setToolTip(
-            "填写当前连接的电动波片架控制器序列号。源码包不预置设备唯一标识。"
+            "电动波片架控制器序列号。"
+            "未填写时不会连接设备；更换控制器时请重新核对。"
         )
 
         self.kinesis_browse_button.setToolTip(
@@ -770,13 +745,10 @@ class HomeConnectionTab(QWidget):
             "选择红外波数模式时，会使用当前近红外波长换算为 SFG 波长。"
         )
 
-        self.safe_exit_button.setToolTip(
-            "释放 LightField、相机和 Kinesis 资源后再关闭程序；直接强制结束进程可能导致相关进程残留。"
-        )
 
         self.nir_wavelength_spin.setToolTip(
             "填写当前实验所用的近红外光波长。"
-            "首次使用时请按当前实验填写实际 NIR 波长。"
+            "800.0 nm 是通用占位值，使用前请核对。"
             "该值用于把红外中心波数换算成 SFG 中心波长。"
         )
 
@@ -800,7 +772,6 @@ class HomeConnectionTab(QWidget):
 
         self.lightfield_connect_button.setToolTipDuration(10000)
         self.kinesis_connect_button.setToolTipDuration(10000)
-        self.safe_exit_button.setToolTipDuration(15000)
 
     # ================================================================
     # 打开说明书
@@ -881,6 +852,190 @@ class HomeConnectionTab(QWidget):
     # 连接 LightField
     # ================================================================
 
+    @staticmethod
+    def _connect_failure_text(message):
+        if "路径不存在" in message or "缺少关键 DLL" in message:
+            return "路径异常"
+        return "连接失败"
+
+    @staticmethod
+    def _show_device_connection(badge, controller, *, expected=False):
+        if controller is None:
+            badge.set_status("error", "控制器不可用")
+            return None
+        connected = device_status(lambda: controller.is_connected)
+        if connected is True:
+            badge.set_status("connected")
+        elif connected is False and not expected:
+            badge.set_status("disconnected")
+        else:
+            badge.set_status("error")
+        return connected
+
+    def _locate_setup(self, scroll):
+        setup = self.project_setup
+        target = self.confirm_setup_button
+        for needed, control in (
+            (not setup.runtime.lightfield.is_connected, self.lightfield_connect_button),
+            (not setup.list_refreshed, self.refresh_experiment_button),
+            (not setup.experiment or setup.experiment_pending, self.load_experiment_button),
+            (not setup.grating_list_refreshed, self.refresh_grating_button),
+            (not setup.grating or setup.grating_pending, self.set_grating_button),
+            (setup.center is None, self.apply_center_button),
+        ):
+            if needed:
+                target = control
+                break
+        scroll.ensureWidgetVisible(target, 0, 32)
+        target.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _sync_shared_device_state(self, *, release_failed=None):
+        if release_failed != "lightfield":
+            connected = self._show_device_connection(self.lightfield_status, self.lightfield_controller)
+        else:
+            connected = device_status(lambda: self.lightfield_controller.is_connected)
+            self.lightfield_status.set_status("error", "释放失败")
+        self._set_lightfield_action_controls(bool(connected))
+        if release_failed != "kinesis":
+            kinesis = self._show_device_connection(self.kinesis_status, self.kinesis_controller)
+        else:
+            kinesis = device_status(lambda: self.kinesis_controller.is_connected)
+            self.kinesis_status.set_status("error", "释放失败")
+        self.kinesis_serial_edit.setEnabled(not kinesis)
+        self._refresh_project_setup()
+
+    def show_incomplete_release(self, runtime):
+        for name, badge in (("lightfield", self.lightfield_status), ("kinesis", self.kinesis_status)):
+            active = device_status(lambda: runtime._device_active(name))
+            if active is True:
+                badge.set_status("error", "释放未完成")
+            elif active is None or badge.text().endswith("：已连接"):
+                # A failed aggregate release cannot confirm a per-device success.
+                badge.set_status("error", "释放状态待确认")
+
+    def _refresh_group_badges(self):
+        connected = bool(self.lightfield_controller and self.lightfield_controller.is_connected)
+        setup = self.project_setup
+        experiment = ("disconnected", "未加载实验")
+        grating = ("disconnected", "Grating 待设置")
+        center = ("disconnected", "中心位置待应用")
+        if connected:
+            if setup is not None:
+                if setup.experiment_pending:
+                    experiment = ("disconnected", "实验待加载")
+                elif setup.experiment:
+                    experiment = ("connected", "已加载实验")
+                    if setup.grating_list_refreshed and setup.grating and not setup.grating_pending:
+                        grating = ("connected", "Grating 已设置")
+                        if setup.center is not None:
+                            center = ("connected", "中心位置已设置")
+            experiment = self._experiment_feedback or experiment
+            grating = self._grating_feedback or grating
+            center = self._center_feedback or center
+        self.experiment_badge.set_status(*experiment)
+        self.grating_badge.set_status(*grating)
+        self.center_badge.set_status(*center)
+
+    def _refresh_project_setup(self):
+        self._refresh_group_badges()
+        setup = self.project_setup
+        if setup is None:
+            return
+        text = setup.capture_blocker("numbered")
+        needs_confirmation = bool(text)
+        if not text:
+            text = f"当前 LightField 设置已确认  {setup.experiment} · {setup.grating}"
+            if self.kinesis_controller.is_connected:
+                waveplate_status = setup.capture_blocker("waveplate")
+                if waveplate_status:
+                    text += "\n" + waveplate_status
+        self.project_setup_status.setText(text)
+        state = "attention" if needs_confirmation or "\n" in text else "ready"
+        self.project_setup_summary.setText(
+            text + "\n确认位置在 Kinesis 设置下方。" if needs_confirmation else text
+        )
+        theme.set_status(self.project_setup_summary, state)
+        theme.set_status(self.project_setup_status, state)
+        self.confirm_setup_button.setEnabled(setup.can_confirm and not self._acquisition_is_active()
+                                              and not self.is_connecting)
+        self.project_setup_changed.emit()
+
+    def _select_project_experiment(self, name):
+        self._experiment_feedback = None
+        self._grating_feedback = self._center_feedback = None
+        if self.project_setup is not None:
+            self.project_setup.select_experiment(name)
+        self._refresh_project_setup()
+
+    def _select_project_grating(self, name):
+        self._grating_feedback = self._center_feedback = None
+        if self.project_setup is not None:
+            self.project_setup.select_grating(name)
+        self._refresh_project_setup()
+
+    def _clear_project_center(self, *_):
+        self._center_feedback = None
+        if self.project_setup is not None:
+            self.project_setup.clear_center()
+        self._refresh_project_setup()
+
+    def confirm_project_setup(self):
+        if self._acquisition_is_active() or self.is_connecting:
+            return
+        if not self.project_setup.can_confirm:
+            return
+        setup = self.project_setup
+        center = setup.center
+        unit = "nm（SFG）" if center["mode"] == "wavelength_nm" else "cm⁻¹（红外）"
+        scope = "联动采谱" if setup.runtime.kinesis.is_connected else "普通采谱"
+        devices = (f"\nKinesis 序列号：{setup.runtime.kinesis.serial_number}"
+                   if setup.runtime.kinesis.is_connected else "")
+        if not ask_yes_no(
+            self, "确认硬件设置",
+            f"确认用于{scope}的设置。\nLightField Experiment：{setup.experiment}"
+            f"\nGrating：{setup.grating}\n中心位置：{center['value']:g} {unit}"
+            f"\n近红外波长：{center['nir_nm']:g} nm{devices}"
+            "\n更改设备设置后须重新确认。"
+            "\n同时请在 LightField 中检查横坐标显示格式与其他实验参数。",
+        ):
+            return
+        self.project_setup.confirm()
+        self._project_device_log("confirm", "已人工确认当前硬件设置")
+        self.log_panel.append("已确认当前采谱的硬件设置。")
+        self._refresh_project_setup()
+
+    def load_project_experiment(self, name):
+        self.refresh_saved_experiments()
+        index = self.experiment_combo.findText(name)
+        if index < 0:
+            self.log_panel.append(f"未在 LightField 的实验列表中找到项目记录：{name}")
+            return
+        self.experiment_combo.setCurrentIndex(index)
+        self.load_selected_experiment()
+
+    def _project_device_log(self, action, summary, ok=True):
+        if self.project_setup is not None:
+            self.config_manager.log_device(action, summary, ok=ok)
+
+    def _disconnect_project_device(self, name):
+        if self._acquisition_is_active() or self.is_connecting:
+            QMessageBox.warning(self, "设备正在使用", "请等待当前连接、运动或采集完成。")
+            return
+        ok, message = self.project_setup.runtime.disconnect_device(name)
+        self.log_panel.append(message)
+        self._project_device_log("disconnect", f"{name} 断开连接" if ok else f"{name} 断开失败", ok)
+        if name == "lightfield":
+            self._experiment_feedback = self._grating_feedback = self._center_feedback = None
+            self.remember_project_selections()
+            self.project_setup.reset()
+            self.experiment_combo.clear()
+            self.grating_combo.clear()
+        else:
+            self.project_setup.clear_waveplate_confirmation()
+        self._sync_shared_device_state(release_failed=None if ok else name)
+        if not ok:
+            QMessageBox.warning(self, "设备释放未完成", message)
+
     def check_lightfield_path(self):
         if self._acquisition_is_active():
             message = "当前采谱或波片联动任务仍在进行，不能重新连接 LightField。请先停止采集并等待任务结束。"
@@ -890,18 +1045,16 @@ class HomeConnectionTab(QWidget):
         path = self.lightfield_path_edit.text().strip()
 
         if not path:
-            self.lightfield_status.setText(
-                "LightField：路径为空"
-            )
+            self.lightfield_status.set_status("error", "路径异常")
+            self.lightfield_feedback.setText("未填写 LightField 安装路径。请点击「浏览」选择安装目录。")
+            self.lightfield_feedback.show()
             self.log_panel.append(
                 "LightField 连接失败：路径为空。"
             )
             return
 
         if self.lightfield_controller is None:
-            self.lightfield_status.setText(
-                "LightField：控制器未初始化"
-            )
+            self.lightfield_status.set_status("error", "控制器不可用")
             self.log_panel.append(
                 "LightField 连接失败：控制器未初始化。"
             )
@@ -917,6 +1070,14 @@ class HomeConnectionTab(QWidget):
             return
 
         # 开始新的硬件连接流程时，将退出状态切换为活动状态
+        if self.project_setup is not None:
+            self.remember_project_selections()
+            self.project_setup.reset()
+            if not self.lightfield_controller.is_connected:
+                self.project_setup.runtime.last_experiment = None
+            self.experiment_combo.clear()
+            self.grating_combo.clear()
+            self._refresh_project_setup()
         self.resources_activated.emit()
 
         self.config_manager.set(
@@ -932,9 +1093,10 @@ class HomeConnectionTab(QWidget):
             "该过程可能需要一段时间，请勿关闭程序。"
         )
 
-        self.lightfield_status.setText(
-            "LightField：正在连接..."
-        )
+        self._experiment_feedback = self._grating_feedback = self._center_feedback = None
+        self._refresh_group_badges()
+        self.lightfield_status.set_status("connecting")
+        self.lightfield_feedback.hide()
 
         self.lightfield_connect_progress.show()
         self._set_lightfield_action_controls(False)
@@ -972,15 +1134,17 @@ class HomeConnectionTab(QWidget):
         self.lightfield_connect_progress.hide()
 
         self._last_lightfield_connect_ok = bool(ok)
+        self._project_device_log("connect", "LightField 连接成功" if ok else "LightField 连接失败", ok)
         if ok:
-            self.lightfield_status.setText(
-                "LightField：已连接"
-            )
+            self._show_device_connection(self.lightfield_status, self.lightfield_controller, expected=True)
             self.log_panel.append(message)
         else:
-            self.lightfield_status.setText(
-                "LightField：连接失败"
-            )
+            failure = self._connect_failure_text(message)
+            self.lightfield_status.set_status("error", failure)
+            action = ("请点击「浏览」重新选择 LightField 安装目录。"
+                      if failure == "路径异常" else "请查看下方设备日志，核查 LightField 状态后重试。")
+            self.lightfield_feedback.setText(f"{message}\n检测路径：{self.lightfield_path_edit.text()}\n{action}")
+            self.lightfield_feedback.show()
             self.log_panel.append(message)
 
         # 连接任务完整结束后再恢复连接控件，确保同一设备始终只有一个连接任务。
@@ -996,6 +1160,7 @@ class HomeConnectionTab(QWidget):
         self.lightfield_connect_button.setEnabled(True)
         self.lightfield_browse_button.setEnabled(True)
         self.lightfield_path_edit.setEnabled(True)
+        self._refresh_project_setup()
 
     # ================================================================
     # 连接 Kinesis
@@ -1010,18 +1175,14 @@ class HomeConnectionTab(QWidget):
         path = self.kinesis_path_edit.text().strip()
 
         if not path:
-            self.kinesis_status.setText(
-                "Kinesis：路径为空"
-            )
+            self.kinesis_status.set_status("error", "路径异常")
             self.log_panel.append(
                 "Kinesis 连接失败：路径为空。"
             )
             return
 
         if self.kinesis_controller is None:
-            self.kinesis_status.setText(
-                "Kinesis：控制器未初始化"
-            )
+            self.kinesis_status.set_status("error", "控制器不可用")
             self.log_panel.append(
                 "Kinesis 连接失败：控制器未初始化。"
             )
@@ -1038,7 +1199,7 @@ class HomeConnectionTab(QWidget):
 
         serial_number = self.kinesis_serial_edit.text().strip()
         if not serial_number:
-            self.kinesis_status.setText("Kinesis：序列号为空")
+            self.kinesis_status.set_status("error", "序列号未设置")
             self.log_panel.append("Kinesis 连接失败：序列号不能为空。")
             return
 
@@ -1046,6 +1207,7 @@ class HomeConnectionTab(QWidget):
             serial_number
         )
         if not ok:
+            self.kinesis_status.set_status("error", "配置异常")
             self.log_panel.append(serial_message)
             return
 
@@ -1055,9 +1217,7 @@ class HomeConnectionTab(QWidget):
         self.config_manager.set("kinesis_root", path)
         self.config_manager.set("kinesis_serial_number", serial_number)
 
-        self.kinesis_status.setText(
-            "Kinesis：正在检查并连接..."
-        )
+        self.kinesis_status.set_status("connecting")
 
         self.kinesis_connect_progress.show()
 
@@ -1088,6 +1248,9 @@ class HomeConnectionTab(QWidget):
             self._on_kinesis_connect_thread_finished
         )
 
+        if self.project_setup is not None:
+            self.project_setup.clear_waveplate_confirmation()
+            self._refresh_project_setup()
         self.kinesis_connect_thread.start()
 
     def _on_kinesis_connect_result(
@@ -1098,14 +1261,11 @@ class HomeConnectionTab(QWidget):
         self.kinesis_connect_progress.hide()
 
         self._last_kinesis_connect_ok = bool(ok)
+        self._project_device_log("connect", "Kinesis 连接成功" if ok else "Kinesis 连接失败", ok)
         if ok:
-            self.kinesis_status.setText(
-                "Kinesis：已连接"
-            )
+            self._show_device_connection(self.kinesis_status, self.kinesis_controller, expected=True)
         else:
-            self.kinesis_status.setText(
-                "Kinesis：连接失败"
-            )
+            self.kinesis_status.set_status("error", self._connect_failure_text(message))
 
         self.log_panel.append(message)
         # Controls are restored only from the matching finished signal.
@@ -1121,10 +1281,41 @@ class HomeConnectionTab(QWidget):
         self.kinesis_browse_button.setEnabled(True)
         self.kinesis_path_edit.setEnabled(True)
         self.kinesis_serial_edit.setEnabled(not bool(self._last_kinesis_connect_ok))
+        self._refresh_project_setup()
 
     # ================================================================
     # LightField 实验管理
     # ================================================================
+
+    def restore_project_form(self, values):
+        self.project_form = values
+        for key, control in (
+            ("nir_wavelength_nm", self.nir_wavelength_spin),
+            ("default_center_wavelength_nm", self.sfg_center_wavelength_spin),
+            ("default_center_ir_wavenumber_cm", self.ir_center_wavenumber_spin),
+        ):
+            if key in values:
+                control.setValue(values[key])
+        if values.get("center_by_ir"):
+            self.center_ir_radio.setChecked(True)
+
+    def remember_project_selections(self):
+        for key, combo in (
+            ("default_lightfield_experiment", self.experiment_combo),
+            ("current_grating_display", self.grating_combo),
+        ):
+            if combo.currentText():
+                self.project_form[key] = combo.currentText()
+
+    def project_form_values(self):
+        self.remember_project_selections()
+        return {
+            **self.project_form,
+            "nir_wavelength_nm": self.nir_wavelength_spin.value(),
+            "default_center_wavelength_nm": self.sfg_center_wavelength_spin.value(),
+            "default_center_ir_wavenumber_cm": self.ir_center_wavenumber_spin.value(),
+            "center_by_ir": self.center_ir_radio.isChecked(),
+        }
 
     def refresh_saved_experiments(self):
         if self._acquisition_is_active():
@@ -1143,27 +1334,31 @@ class HomeConnectionTab(QWidget):
         )
 
         self.log_panel.append(message)
+        if self.project_setup is not None:
+            self.project_setup.list_refreshed = bool(ok)
+            if not ok:
+                self.project_setup.invalidate_confirmation()
+            self._refresh_project_setup()
 
         if not ok:
             return
 
-        self.experiment_combo.clear()
-        self.experiment_combo.addItems(names)
+        default_name = self.config_manager.get("default_lightfield_experiment", "")
+        if self.project_setup is not None:
+            self.remember_project_selections()
+            default_name = self.project_form.get("default_lightfield_experiment", default_name)
+        self._replace_device_options(self.experiment_combo, names, default_name)
+        if self.project_setup is not None:
+            self._select_project_experiment(self.experiment_combo.currentText())
 
-        default_name = self.config_manager.get(
-            "default_lightfield_experiment",
-            "",
-        )
-
-        if default_name:
-            index = self.experiment_combo.findText(
-                default_name
-            )
-
+    @staticmethod
+    def _replace_device_options(combo, options, preferred):
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItems(options)
+            index = combo.findText(preferred)
             if index >= 0:
-                self.experiment_combo.setCurrentIndex(
-                    index
-                )
+                combo.setCurrentIndex(index)
 
     def load_selected_experiment(self):
         if self._acquisition_is_active():
@@ -1185,17 +1380,39 @@ class HomeConnectionTab(QWidget):
             )
             return
 
+        if self.project_setup is not None:
+            if not self.project_setup.list_refreshed:
+                self.log_panel.append("请先刷新当前项目的实验列表。")
+                return
+            self.remember_project_selections()
+            self.project_setup.clear_experiment()
+            self.project_setup.runtime.last_experiment = None
+            self.grating_combo.clear()
+            self._refresh_project_setup()
+
+        self._experiment_feedback = self._grating_feedback = self._center_feedback = None
+        self.experiment_badge.set_status("connecting", "正在加载实验…")
+        self.experiment_badge.repaint()
         ok, message = (
             self.lightfield_controller.load_experiment(name)
         )
 
         self.log_panel.append(message)
+        self._project_device_log("experiment", f"加载 Experiment {name}" if ok else "Experiment 加载失败", ok)
 
         if ok:
             self.config_manager.set(
                 "default_lightfield_experiment",
                 name,
             )
+            if self.project_setup is not None:
+                self.project_setup.loaded(name)
+                self.refresh_grating_options()
+            else:
+                self._experiment_feedback = ("connected", "已加载实验")
+        else:
+            self._experiment_feedback = ("error", "实验加载失败")
+        self._refresh_group_badges()
 
     # ================================================================
     # Grating 设置
@@ -1213,17 +1430,34 @@ class HomeConnectionTab(QWidget):
             )
             return
 
+        if self.project_setup is not None and not self.project_setup.experiment:
+            self.log_panel.append("请先加载 Experiment，再刷新 Grating。")
+            return
         ok, message, options = (
             self.lightfield_controller.get_grating_options()
         )
 
         self.log_panel.append(message)
+        if self.project_setup is not None:
+            if not ok:
+                self.project_setup.clear_grating()
+            self.project_setup.grating_list_refreshed = bool(ok)
+            self._refresh_project_setup()
 
         if not ok:
+            self._grating_feedback = ("error", "Grating 列表读取失败")
+            self._center_feedback = None
+            self._refresh_group_badges()
             return
 
-        self.grating_combo.clear()
-        self.grating_combo.addItems(options)
+        preferred = ""
+        if self.project_setup is not None:
+            self.remember_project_selections()
+            default_grating = self.config_manager.get("current_grating_display", "")
+            preferred = self.project_form.get("current_grating_display", default_grating)
+        self._replace_device_options(self.grating_combo, options, preferred)
+        if self.project_setup is not None:
+            self._select_project_grating(self.grating_combo.currentText())
 
     def set_selected_grating(self):
         if self._acquisition_is_active():
@@ -1245,6 +1479,16 @@ class HomeConnectionTab(QWidget):
             )
             return
 
+        if self.project_setup is not None:
+            if not self.project_setup.grating_list_refreshed:
+                self.log_panel.append("请先刷新本项目的 Grating 列表。")
+                return
+            self.project_setup.applied_grating("")
+            self._refresh_project_setup()
+
+        self._center_feedback = None
+        self.grating_badge.set_status("connecting", "正在设置 Grating…")
+        self.grating_badge.repaint()
         ok, message = (
             self.lightfield_controller.set_grating_by_text(
                 grating
@@ -1259,6 +1503,12 @@ class HomeConnectionTab(QWidget):
                 grating,
             )
             self.grating_changed.emit(grating)
+            if self.project_setup is not None:
+                self.project_setup.applied_grating(grating)
+            self._grating_feedback = None if self.project_setup is not None else ("connected", "Grating 已设置")
+        else:
+            self._grating_feedback = ("error", "Grating 设置失败")
+        self._refresh_project_setup()
 
     # ================================================================
     # 中心波长或中心红外波数设置
@@ -1282,16 +1532,22 @@ class HomeConnectionTab(QWidget):
             )
             return
 
+        if self.project_setup is not None:
+            if not self.project_setup.grating:
+                self.log_panel.append("请先成功设置 Grating。")
+                return
+            self._clear_project_center()
+
+        self.center_badge.set_status("connecting", "正在设置中心位置…")
+        self.center_badge.repaint()
+
         # 当前近红外波长
         nir_nm = float(
             self.nir_wavelength_spin.value()
         )
 
-        # 修改后立即保存为新的默认近红外波长
-        self.config_manager.set(
-            "nir_wavelength_nm",
-            nir_nm,
-        )
+        if self.project_setup is None:
+            self.config_manager.set("nir_wavelength_nm", nir_nm)
 
         # --------------------------------------------------------
         # 模式一：直接按 SFG 中心波长设置
@@ -1302,10 +1558,8 @@ class HomeConnectionTab(QWidget):
                 self.sfg_center_wavelength_spin.value()
             )
 
-            self.config_manager.set(
-                "default_center_wavelength_nm",
-                sfg_wavelength_nm,
-            )
+            if self.project_setup is None:
+                self.config_manager.set("default_center_wavelength_nm", sfg_wavelength_nm)
 
             ok, message = (
                 self.lightfield_controller
@@ -1315,6 +1569,12 @@ class HomeConnectionTab(QWidget):
             )
 
             self.log_panel.append(message)
+            if ok and self.project_setup is not None:
+                self.config_manager.update_many({
+                    "nir_wavelength_nm": nir_nm, "default_center_wavelength_nm": sfg_wavelength_nm,
+                })
+                self.project_setup.applied_center("wavelength_nm", sfg_wavelength_nm, nir_nm)
+            self._show_center_feedback(ok)
             return
 
         # --------------------------------------------------------
@@ -1325,10 +1585,8 @@ class HomeConnectionTab(QWidget):
             self.ir_center_wavenumber_spin.value()
         )
 
-        self.config_manager.set(
-            "default_center_ir_wavenumber_cm",
-            ir_wavenumber_cm,
-        )
+        if self.project_setup is None:
+            self.config_manager.set("default_center_ir_wavenumber_cm", ir_wavenumber_cm)
 
         ok, message = (
             self.lightfield_controller
@@ -1341,11 +1599,26 @@ class HomeConnectionTab(QWidget):
         self.log_panel.append(message)
 
         if ok:
+            if self.project_setup is not None:
+                self.config_manager.update_many({
+                    "nir_wavelength_nm": nir_nm, "default_center_ir_wavenumber_cm": ir_wavenumber_cm,
+                })
+                self.project_setup.applied_center("ir_wavenumber_cm", ir_wavenumber_cm, nir_nm)
             self.ir_center_changed.emit(ir_wavenumber_cm)
+        self._show_center_feedback(ok)
 
     # ================================================================
     # 中心设置模式
     # ================================================================
+
+    def _show_center_feedback(self, ok):
+        if not ok:
+            self._center_feedback = ("error", "中心位置设置失败")
+        elif self.project_setup is None:
+            self._center_feedback = ("connected", "中心位置已设置")
+        else:
+            self._center_feedback = None
+        self._refresh_project_setup()
 
     def _update_center_input_state(self, checked=None):
         """
@@ -1396,6 +1669,8 @@ class HomeConnectionTab(QWidget):
     # ================================================================
 
     def safe_exit(self):
+        if self.project_setup is not None:
+            return
         self.log_panel.append(
             "开始执行安全退出与资源释放..."
         )
@@ -1457,15 +1732,17 @@ class HomeConnectionTab(QWidget):
                     release_failed = True
 
             except Exception as exc:
+                ok = False
                 release_failed = True
                 self.log_panel.append(
                     "Kinesis 释放过程中发生异常："
                     f"{type(exc).__name__}: {exc}"
                 )
 
-            self.kinesis_status.setText(
-                "Kinesis：未连接"
-            )
+            if ok:
+                self.kinesis_status.set_status("disconnected")
+            else:
+                self.kinesis_status.set_status("error", "释放失败")
             self.kinesis_serial_edit.setEnabled(True)
 
         # --------------------------------------------------------
@@ -1484,15 +1761,17 @@ class HomeConnectionTab(QWidget):
                     release_failed = True
 
             except Exception as exc:
+                ok = False
                 release_failed = True
                 self.log_panel.append(
                     "LightField 释放过程中发生异常："
                     f"{type(exc).__name__}: {exc}"
                 )
 
-            self.lightfield_status.setText(
-                "LightField：未连接"
-            )
+            if ok:
+                self.lightfield_status.set_status("disconnected")
+            else:
+                self.lightfield_status.set_status("error", "释放失败")
             self._set_lightfield_action_controls(False)
 
         # --------------------------------------------------------
@@ -1508,7 +1787,6 @@ class HomeConnectionTab(QWidget):
 
         self.log_panel.append(
             "安全退出与资源释放流程完成。"
-            "现在可以直接关闭程序。"
         )
 
         # 通知主窗口：已经完成安全退出

@@ -9,6 +9,8 @@ import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from gui.widgets.device_status_badge import DeviceStatusBadge
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -27,7 +29,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gui.widgets.button_styles import style_primary_action_button
+from gui.widgets import theme
+from gui.widgets.button_styles import style_auxiliary_action_button
 
 from gui.widgets.scroll_layout import configure_page_scroll_area
 
@@ -35,7 +38,6 @@ from gui.tab_numbered_acquisition import NumberedAcquisitionTab
 from gui.widgets.ui_layouts import (
     add_labeled_widget_row,
     add_left_aligned_action_row,
-    add_safe_exit_footer,
 )
 from gui.widgets.message_boxes import ask_yes_no
 from gui.widgets.no_wheel_spinbox import (
@@ -54,7 +56,6 @@ from utils.acquisition_naming import (
     format_waveplate_angle_token,
     normalize_free_suffix,
     sanitize_filename_component,
-    scan_next_round_number,
     suggest_repeat_base_name,
     validate_output_path,
 )
@@ -63,12 +64,17 @@ from utils.acquisition_naming import (
 class WaveplateAcquisitionTab(NumberedAcquisitionTab):
     """电动波片架联动采谱。"""
 
+    project_mode = "waveplate"
+
     def __init__(
         self,
         config_manager,
         lightfield_controller,
         kinesis_controller,
         parent=None,
+        *,
+        project=None,
+        project_tags=None,
     ):
         self.kinesis_controller = kinesis_controller
         self.scan_thread = None
@@ -79,6 +85,8 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             config_manager=config_manager,
             lightfield_controller=lightfield_controller,
             parent=parent,
+            project=project,
+            project_tags=project_tags,
         )
 
     @property
@@ -104,14 +112,14 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         super()._create_widgets()
         self.start_button.setText("开始联动采谱")
 
-        self.kinesis_connection_status = QLabel("Kinesis：未连接")
+        self.kinesis_connection_status = DeviceStatusBadge("Kinesis")
         self.waveplate_serial_label = QLabel("当前设备序列号：未读取")
         self.waveplate_position_label = QLabel("当前位置：未读取")
         self.scan_phase_label = QLabel("联动状态：空闲")
         self.scan_phase_label.setWordWrap(True)
 
-        self.home_button = QPushButton("执行 Homing")
-        style_primary_action_button(self.home_button)
+        self.home_button = QPushButton("执行归位")
+        style_auxiliary_action_button(self.home_button)
 
         self.manual_move_angle_spin = NoWheelDoubleSpinBox()
         self.manual_move_angle_spin.setRange(-3600.0, 3600.0)
@@ -122,7 +130,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.manual_move_angle_spin.setToolTip("手动移动按 Kinesis 当前 Quickest 策略转到等效物理角；跨整圈的连续逻辑角由联动采谱在 Homing 后自动处理。")
 
         self.manual_move_button = QPushButton("转动到指定角度")
-        style_primary_action_button(self.manual_move_button)
+        style_auxiliary_action_button(self.manual_move_button)
         self.manual_move_button.setToolTip("手动移动使用等效物理角和 Kinesis Quickest 路径；联动采谱才会保留跨 360° 的连续逻辑路径。")
 
         self.range_mode_radio = QRadioButton("起始点、终点与步长")
@@ -158,7 +166,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.angle_step_spin.setFixedWidth(angle_spin_width)
 
         self.angle_sequence_edit = QLineEdit()
-        self.angle_sequence_edit.setPlaceholderText("输入角度序列，使用逗号分隔")
+        self.angle_sequence_edit.setPlaceholderText("输入用逗号分隔的角度")
 
         self.settle_time_spin = NoWheelDoubleSpinBox()
         self.settle_time_spin.setRange(0.0, 3600.0)
@@ -207,7 +215,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
 
         self.waveplate_custom_type_edit = QLineEdit()
         self.waveplate_custom_type_edit.setPlaceholderText(
-            "填写波片类型标识"
+            "填写自定义名称，例如 qwp"
         )
         self.waveplate_custom_type_edit.setEnabled(False)
         self.waveplate_custom_type_edit.setToolTip(
@@ -222,9 +230,9 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         header_layout = QHBoxLayout()
         title_layout = QVBoxLayout()
         title = QLabel("PRM1Z8 电动波片架联动采谱")
-        title.setStyleSheet("font-size: 14.25pt; font-weight: bold;")
+        theme.heading(title)
         subtitle = QLabel(
-            "每次联动开始先执行 Homing，再依次移动到目标角度并等待每次采谱完成。"
+            "需同时连接 LightField 和 Kinesis 波片旋转架。联动先执行 Homing，再逐角度采谱。"
         )
         subtitle.setWordWrap(True)
         title_layout.addWidget(title)
@@ -234,6 +242,8 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         add_left_aligned_action_row(
             outer_layout, [self.start_button, self.stop_button], spacing=8, top_margin=0
         )
+
+        self._add_hardware_notice(outer_layout)
 
         status_layout = QHBoxLayout()
         status_layout.addWidget(self.connection_status)
@@ -250,6 +260,9 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         device_status_layout.addWidget(self.waveplate_position_label)
         device_status_layout.addStretch()
         outer_layout.addLayout(device_status_layout)
+        self.scan_summary = QLabel()
+        self.scan_summary.setWordWrap(True)
+        outer_layout.addWidget(self.scan_summary)
 
         scroll = QScrollArea(self)
         configure_page_scroll_area(scroll)
@@ -263,7 +276,8 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         content_layout.addWidget(self._build_waveplate_group())
         content_layout.addWidget(self._build_numbering_group())
         content_layout.addWidget(self._build_waveplate_naming_group())
-        content_layout.addWidget(self._build_preview_group())
+        self.preview_group = self._build_preview_group()
+        content_layout.addWidget(self.preview_group)
         content_layout.addWidget(self.scan_phase_label)
         content_layout.addWidget(self.progress_bar)
         content_layout.addWidget(QLabel("日志："))
@@ -272,18 +286,11 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         scroll.setWidget(self.scroll_content)
         outer_layout.addWidget(scroll, 1)
 
-        add_safe_exit_footer(outer_layout, self.safe_exit_button)
 
     def _build_waveplate_group(self):
         group = QGroupBox("电动波片架设置")
-        self._apply_group_title_style(group)
         layout = QVBoxLayout(group)
         layout.setSpacing(7)
-
-        device_row = QHBoxLayout()
-        device_row.addWidget(QLabel("设备序列号："))
-        device_row.addWidget(self.waveplate_serial_label, 1)
-        layout.addLayout(device_row)
 
         manual_move_label = QLabel("目标角度：")
         add_left_aligned_action_row(
@@ -320,7 +327,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             "程序保留连续逻辑角用于记录，并将设备目标映射到 0–360°；跨圈运动自动分段。"
         )
         multi_turn_note.setWordWrap(True)
-        multi_turn_note.setStyleSheet("color:#8a4b08;")
+        theme.mark(multi_turn_note, "caipuText", "attention")
         angle_range_layout.addSpacing(18)
         angle_range_layout.addWidget(multi_turn_note, 1)
 
@@ -374,7 +381,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             "* 联动采谱还会记录目标角度、实际到位角度、波片架序列号及当前角度在序列中的位置。"
         )
         angle_metadata_note.setWordWrap(True)
-        angle_metadata_note.setStyleSheet("color: #c62828;")
+        theme.mark(angle_metadata_note, "caipuText", "secondary")
 
         layout.addWidget(dynamic_box)
         layout.addWidget(angle_metadata_note)
@@ -585,10 +592,10 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             self.angle_sequence_preview.setText(
                 f"{preview}\n共 {len(angles)} 个角度；正式开始时会先执行一次 Homing。"
             )
-            self.angle_sequence_preview.setStyleSheet("color: #333333;")
+            theme.mark(self.angle_sequence_preview, "caipuText", "secondary")
         except Exception as exc:
             self.angle_sequence_preview.setText(f"角度设置错误：{exc}")
-            self.angle_sequence_preview.setStyleSheet("color: #c62828;")
+            theme.mark(self.angle_sequence_preview, "caipuText", "error")
 
     def _dynamic_angle_token(self, angle_deg):
         return format_waveplate_angle_token(
@@ -597,18 +604,24 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         )
 
     def _suffix_for_angle(self, angle_deg):
-        angle_token = self._dynamic_angle_token(angle_deg)
+        return self._angle_suffix_builder()(angle_deg)
 
-        if self.naming_tabs.currentIndex() == 0:
-            tokens = build_structured_tokens(self._structured_values())
-            if self.include_dynamic_angle_check.isChecked():
-                tokens.append(angle_token)
-            return "-".join(token for token in tokens if token)
+    def _angle_suffix_builder(self):
+        structured = self.naming_tabs.currentIndex() == 0
+        if structured:
+            base = "-".join(token for token in build_structured_tokens(self._structured_values()) if token)
+            include_angle = self.include_dynamic_angle_check.isChecked()
+        else:
+            base = normalize_free_suffix(self.free_suffix_edit.text())
+            include_angle = self.auto_append_angle_free_check.isChecked()
+        waveplate = self._current_waveplate_type_token()
 
-        suffix = normalize_free_suffix(self.free_suffix_edit.text())
-        if self.auto_append_angle_free_check.isChecked():
-            suffix = f"{suffix}-{angle_token}" if suffix else angle_token
-        return normalize_free_suffix(suffix)
+        def suffix(angle):
+            token = format_waveplate_angle_token(angle, waveplate) if include_angle else ""
+            result = "-".join(value for value in (base, token) if value)
+            return result if structured else normalize_free_suffix(result)
+
+        return suffix
 
     def _current_suffix(self):
         angles = self.current_angles(strict=False)
@@ -620,40 +633,41 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         super().update_preview()
         try:
             angles = self.current_angles(strict=True)
+            step = (f"步长 {self.angle_step_spin.value():g}°" if self.range_mode_radio.isChecked()
+                    else "按设置顺序执行")
+            self.scan_summary.setText(f"{angles[0]:g}° → {angles[-1]:g}°　{step}　共 {len(angles)} 点")
             first = self._dynamic_angle_token(angles[0])
             existing = self.preview_warning.text().strip()
             note = (
                 f"当前预览对应第一个目标角度 {first}；联动运行时会按每个角度动态生成文件名。"
             )
+            self.preview_warning.show()
             self.preview_warning.setText(
                 f"{existing}\n{note}" if existing else note
             )
-        except Exception as exc:
+        except ValueError as exc:
+            self.scan_summary.setText("请检查扫描角度。")
             existing = self.preview_warning.text().strip()
             message = f"角度设置错误：{exc}"
+            self.preview_warning.show()
             self.preview_warning.setText(
                 f"{existing}\n{message}" if existing else message
             )
+
+    def _planned_names(self, experiment_type, round_number):
+        suffix = self._angle_suffix_builder()
+        for offset, angle in enumerate(self.current_angles(strict=True)):
+            yield build_numbered_base_name(experiment_type, round_number + offset, suffix(angle))
 
     # ------------------------------------------------------------------
     # 状态和 Homing
     # ------------------------------------------------------------------
 
     def _refresh_connection_status(self):
-        lf_connected = bool(
-            self.lightfield_controller is not None
-            and self.lightfield_controller.is_connected
-        )
-        kin_connected = bool(
-            self.kinesis_controller is not None
-            and self.kinesis_controller.is_connected
-        )
-
-        self.connection_status.setText(
-            "LightField：已连接" if lf_connected else "LightField：未连接"
-        )
-        self.kinesis_connection_status.setText(
-            "Kinesis：已连接" if kin_connected else "Kinesis：未连接"
+        lf_connected = self._refresh_lightfield_badge()
+        source = self.device_status_source
+        kin_connected = self.kinesis_connection_status.refresh_from_controller(
+            self.kinesis_controller, source.kinesis_status if source is not None else None,
         )
         serial = (
             self.kinesis_controller.serial_number
@@ -665,22 +679,27 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         experiment_name = str(
             self.config_manager.get("default_lightfield_experiment", "")
         ).strip()
+        if self.project is not None:
+            experiment_name = self.project.setup.runtime.last_experiment or ""
         self.current_experiment_label.setText(
             f"当前实验：{experiment_name or ('已连接，未记录实验名' if lf_connected else '未读取')}"
         )
 
         idle = not self.is_acquiring and not self._external_busy()
-        self.start_button.setEnabled(lf_connected and kin_connected and idle)
+        hardware_ready = self._refresh_hardware_notice()
+        self.start_button.setEnabled(lf_connected and kin_connected and idle and hardware_ready and self._path_ready)
         self.home_button.setEnabled(kin_connected and idle)
         self.manual_move_button.setEnabled(kin_connected and idle)
         self.manual_move_angle_spin.setEnabled(kin_connected and idle)
+        if self.project is not None and self.scan_thread is None and self.linked_stop_thread is None:
+            self.stop_button.setEnabled(self.kinesis_action_thread is not None and self.kinesis_controller.is_moving)
 
     def _verify_kinesis_connection(self, show_dialog=True):
         """校验 Kinesis 实时通信状态，并同步界面连接状态。"""
 
         if self.kinesis_controller is None:
             message = "Kinesis 控制器未初始化。"
-            self.kinesis_connection_status.setText("Kinesis：未连接")
+            self.kinesis_connection_status.set_status("error", "连接检查失败")
             if show_dialog:
                 QMessageBox.warning(self, "Kinesis 未连接", message)
             return False
@@ -693,10 +712,10 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
 
         self.log_panel.append(str(message))
         if ok:
-            self.kinesis_connection_status.setText("Kinesis：已连接")
+            self.kinesis_connection_status.refresh_from_controller(self.kinesis_controller)
             return True
 
-        self.kinesis_connection_status.setText("Kinesis：未连接")
+        self.kinesis_connection_status.set_status("error", "连接检查失败")
         self.start_button.setEnabled(False)
         self.home_button.setEnabled(False)
         self.manual_move_button.setEnabled(False)
@@ -822,9 +841,9 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
     # 默认值与元数据
     # ------------------------------------------------------------------
 
-    def _save_defaults(self):
-        super()._save_defaults()
-        settings = {
+    def _form_values(self):
+        return {
+            **super()._form_values(),
             "waveplate_angle_mode": (
                 "range" if self.range_mode_radio.isChecked() else "sequence"
             ),
@@ -838,11 +857,22 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             "waveplate_append_angle_free": self.auto_append_angle_free_check.isChecked(),
             "waveplate_type_token": self._current_waveplate_type_token(),
         }
-        self.config_manager.update_many(settings)
 
     # ------------------------------------------------------------------
     # 联动执行
     # ------------------------------------------------------------------
+
+    def _missing_devices(self):
+        return [name for name, controller in (
+            ("LightField", self.lightfield_controller),
+            ("Kinesis 波片旋转架", self.kinesis_controller),
+        ) if controller is None or not controller.is_connected]
+
+    def _project_setup_blocker(self):
+        missing = self._missing_devices()
+        if self.project is not None and missing:
+            return f"当前未连接：{'、'.join(missing)}。请前往「硬件与设备」完成连接。"
+        return super()._project_setup_blocker()
 
     def start_acquisition(self):
         if self.is_acquiring:
@@ -855,10 +885,16 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
                 "普通编号采谱正在运行，不能同时开始波片架联动采谱。",
             )
             return
-        if not self.lightfield_controller.is_connected:
-            QMessageBox.warning(self, "LightField 未连接", "请先在第一页连接 LightField。")
+        missing = self._missing_devices()
+        if missing:
+            items = "\n".join(f"• {name}" for name in missing)
+            QMessageBox.warning(
+                self, "设备尚未全部连接",
+                "开始 PRM1Z8 联动采谱前，需要同时连接 LightField 和 Kinesis 波片旋转架。\n\n"
+                f"当前未连接：\n{items}\n\n请前往「硬件与设备」页面完成连接后重试。",
+            )
             return
-        if not self._verify_kinesis_connection(show_dialog=True):
+        if not self._verify_kinesis_connection(show_dialog=True) or not self._check_project_setup():
             return
 
         if (
@@ -882,7 +918,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         if not root_text:
             QMessageBox.warning(self, "保存路径为空", "请选择实验数据根目录。")
             return
-        root = Path(root_text)
+        root = self.project.root if self.project is not None else Path(root_text).absolute()
         try:
             root.mkdir(parents=True, exist_ok=True)
         except Exception as exc:
@@ -938,20 +974,17 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             self.log_panel.append("用户返回检查联动采谱设置，本次任务未开始。")
             return
 
-        if self.manual_round_radio.isChecked():
-            first_round = int(self.manual_round_spin.value())
-        else:
-            first_round = scan_next_round_number(
-                folder,
-                experiment_type,
-                start_number=self.auto_round_start_spin.value(),
-            )
+        try:
+            first_round = self._current_round_number(folder, refresh=True)
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "无法计算采集编号", str(exc))
+            return
         first_base = build_numbered_base_name(
             experiment_type,
             first_round,
             self._suffix_for_angle(angles[0]),
         )
-        problems = validate_output_path(folder, first_base)
+        _, problems = self._check_planned_paths(folder, experiment_type, first_round)
         if problems:
             QMessageBox.warning(self, "保存路径过长或不合法", "\n".join(problems))
             return
@@ -1002,24 +1035,37 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.log_panel.append(
             f"准备开始联动采谱：共 {len(angles)} 个角度，保存到 {folder}"
         )
-        self.scan_thread = WaveplateScanThread(
-            self.lightfield_controller,
-            self.kinesis_controller,
-            request,
-            parent=self,
-        )
-        self.scan_thread.log_message.connect(self.log_panel.append)
-        self.scan_thread.phase_changed.connect(self._on_scan_phase_changed)
-        self.scan_thread.progress_changed.connect(self._on_scan_progress_changed)
-        self.scan_thread.position_changed.connect(self._update_position)
-        self.scan_thread.duplicate_requested.connect(self._on_duplicate_requested)
-        self.scan_thread.result_ready.connect(self._on_scan_result)
-        self.scan_thread.finished.connect(self._on_scan_thread_finished)
+        plan = None
+        try:
+            if self.project is not None:
+                plan = self.project.prepare(folder, request, self.project_mode)
+            self.scan_thread = WaveplateScanThread(
+                self.lightfield_controller,
+                self.kinesis_controller,
+                request,
+                parent=self,
+                project_plan=plan,
+            )
+            if plan is not None:
+                self.scan_thread.project_record.connect(self.project_records.update_record)
+            self.scan_thread.log_message.connect(self.log_panel.append)
+            self.scan_thread.phase_changed.connect(self._on_scan_phase_changed)
+            self.scan_thread.progress_changed.connect(self._on_scan_progress_changed)
+            self.scan_thread.position_changed.connect(self._update_position)
+            self.scan_thread.duplicate_requested.connect(self._on_duplicate_requested)
+            self.scan_thread.result_ready.connect(self._on_scan_result)
+            self.scan_thread.finished.connect(self._on_scan_thread_finished)
 
-        self.progress_bar.setRange(0, len(angles))
-        self.progress_bar.setValue(0)
-        self._set_acquiring_state(True)
-        self.scan_thread.start()
+            self.progress_bar.setRange(0, len(angles))
+            self.progress_bar.setValue(0)
+            self._set_acquiring_state(True)
+            self.scan_thread.start()
+        except Exception as exc:
+            if self.project is not None:
+                self.project.launch_failed(plan, exc)
+            self.scan_thread = None
+            self._set_acquiring_state(False)
+            QMessageBox.critical(self, "无法启动联动采集", str(exc))
 
     def _set_acquiring_state(self, acquiring):
         self._is_acquiring = bool(acquiring)
@@ -1032,8 +1078,10 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.manual_move_angle_spin.setEnabled(kinesis_idle)
         self.start_button.setEnabled(
             not acquiring
+            and self._path_ready
             and self.lightfield_controller.is_connected
             and self.kinesis_controller.is_connected
+            and not self._project_setup_blocker()
             and not self._external_busy()
         )
         self.acquisition_state_changed.emit(bool(acquiring))
@@ -1058,6 +1106,17 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         angle = float(payload["angle_deg"])
         index = int(payload["index"])
         total = int(payload["total"])
+
+        if self.project is not None:
+            try:
+                chosen = self.project.rename_if_needed(self, folder, base_name, occupied=True)
+            except (ValueError, OSError, RuntimeError) as exc:
+                QMessageBox.warning(self, "采集文件名不可用", str(exc))
+                chosen = None
+            self.scan_thread.provide_duplicate_resolution(
+                {"action": "rename", "base_name": chosen} if chosen else {"action": "cancel"}
+            )
+            return
 
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
@@ -1161,15 +1220,16 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
     # ------------------------------------------------------------------
 
     def request_stop(self):
-        if not self._is_acquiring:
+        manual_motion = self.project is not None and self.kinesis_action_thread is not None
+        if not self._is_acquiring and not manual_motion:
             return
 
         if not ask_yes_no(
             self,
-            "终止当前联动采谱",
-            "确定要终止当前联动采谱吗？\n"
-            "程序将停止当前 LightField 采谱、停止波片架运动，"
-            "并且不再执行后续角度。",
+            "终止手动波片运动" if manual_motion else "终止当前联动采谱",
+            ("确定要终止当前波片运动吗？" if manual_motion else
+             "确定要终止当前联动采谱吗？\n"
+             "程序将停止当前 LightField 采谱、停止波片架运动，并且不再执行后续角度。"),
             warning=True,
         ):
             return

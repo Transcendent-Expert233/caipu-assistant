@@ -7,8 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-from gui.widgets.button_styles import style_primary_action_button
+from gui.widgets.plot_canvas import FigureCanvasQTAgg as FigureCanvas
+from gui.project_manager.sections import SECTIONS
+from gui.widgets import theme
+from gui.widgets.action_icons import decorate
+from gui.widgets.button_styles import style_auxiliary_action_button, style_primary_action_button
 
 from gui.widgets.scroll_layout import configure_page_scroll_area
 
@@ -16,16 +19,17 @@ from gui.widgets.ui_layouts import (
     add_export_option_rows,
     add_labeled_widget_row,
     add_output_action_row,
-    apply_group_box_style,
     create_export_settings_layout,
+    wrap_action_row,
 )
-from gui.widgets.matplotlib_toolbar import SvgPreferredNavigationToolbar as NavigationToolbar
+from gui.widgets.matplotlib_toolbar import COLOR_EXPORT_HINT, SvgPreferredNavigationToolbar as NavigationToolbar
 from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QGridLayout,
+    QInputDialog,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -35,6 +39,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QScrollArea,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -175,24 +180,21 @@ def _load_chi2_workbooks(paths, coordinate_mode, default_nir, progress=None):
 class ColorOnlyToolbar(NavigationToolbar):
     def __init__(self, canvas, parent=None):
         super().__init__(canvas, parent)
-        note = (
-            "工具栏中的曲线颜色调整会应用到导出图片。"
-            "导出图片的线宽、数据点样式、坐标范围、字体和网格采用本页的标准绘图设置。"
-        )
-        self.setToolTip(note)
-        for action in self.actions():
-            description = f"{action.text()} {action.toolTip()}".lower()
-            if "customize" in description or ("axis" in description and "curve" in description):
-                action.setToolTip(note)
-                action.setStatusTip(note)
+        self.setToolTip(COLOR_EXPORT_HINT)
+        self.set_action_hint("edit_parameters", COLOR_EXPORT_HINT)
 
 
 class NonlinearFitTab(QWidget):
     """非线性极化率计算与多偏振复数振子联动拟合。"""
 
-    def __init__(self, config_manager, parent=None):
+    def __init__(self, config_manager, parent=None, *, project_data=None, project_busy=None):
         super().__init__(parent)
         self.config_manager = config_manager
+        self.project_analysis = None
+        self._project_spectral_initials = {}
+        if project_data is not None:
+            from gui.project_manager.analysis_binding import AnalysisBinding
+            self.project_analysis = AnalysisBinding(self, project_data, ("chi2", "fit"), project_busy or (lambda: False))
         self.default_nir = float(self.config_manager.get("nir_wavelength_nm", 800.0))
 
         self.spectrum_records = []
@@ -215,16 +217,19 @@ class NonlinearFitTab(QWidget):
         self._preview_timer.setInterval(120)
         self._preview_timer.timeout.connect(self._draw_fit_preview)
         self._analysis_workers = []
+        self._professional_job_token=None
         self._spectrum_label_numbering_snapshot: dict[int, str] | None = None
 
         configure_matplotlib_chinese()
         self._build_ui()
         self._connect_signals()
+        if self.project_analysis:
+            binding = self.project_analysis
+            binding.source_button(self.load_spectra_button, "选择项目处理结果", "spectra", self._add_project_spectra)
+            binding.source_button(self.load_chi2_button, "选择项目 χ² 结果", "chi2", self._add_project_chi2)
+            binding.export_buttons(self.export_chi2_button, self._export_chi2, kind="chi2", workflow=self.chi2_workflow_layout)
+            binding.export_buttons(self.export_fit_button, self._export_fit, self.export_fit_origin_check, kind="fit")
         self._update_action_states()
-
-    @staticmethod
-    def _style_group(group):
-        apply_group_box_style(group)
 
     @staticmethod
     def _check_item(text="", checked=True, editable=False):
@@ -247,8 +252,8 @@ class NonlinearFitTab(QWidget):
 
     def _build_ui(self):
         outer = QVBoxLayout(self)
-        title = QLabel("非线性极化率计算与峰拟合")
-        title.setStyleSheet("font-size:15pt;font-weight:bold;")
+        title = QLabel(SECTIONS["fitting"])
+        theme.heading(title)
         description = QLabel(
             "本模块可从不同偏振/通道的处理后光谱计算样品有效二阶非线性极化率模方，"
             "也可直接读取已计算的 χ² Excel，并使用复数多振子模型进行多通道联动拟合。"
@@ -256,49 +261,75 @@ class NonlinearFitTab(QWidget):
         description.setWordWrap(True)
         outer.addWidget(title)
         outer.addWidget(description)
+        self.analysis_tabs = QTabWidget()
+        self.analysis_tabs.tabBar().setExpanding(False)
+        outer.addWidget(self.analysis_tabs, 1)
 
-        scroll = QScrollArea()
-        configure_page_scroll_area(scroll)
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-
-        layout.addWidget(self._build_spectrum_source_group())
-        layout.addWidget(self._build_reference_group())
-        layout.addWidget(self._build_chi2_group())
-        layout.addWidget(self._build_fit_source_group())
-        layout.addWidget(self._build_fit_range_group())
-        layout.addWidget(self._build_oscillator_group())
-        layout.addWidget(self._build_fit_preview_group())
-        layout.addWidget(self._build_result_group())
-        layout.addWidget(self._build_export_group())
-
-        log_group = QGroupBox("日志")
-        self._style_group(log_group)
-        log_layout = QVBoxLayout(log_group)
-        self.log_panel = LogPanel()
-        log_layout.addWidget(self.log_panel)
-        layout.addWidget(log_group)
-        layout.addStretch()
-
-        scroll.setWidget(content)
-        outer.addWidget(scroll, 1)
+        for index, title in enumerate(("① 有效 χ² 计算", "② 非线性峰拟合")):
+            scroll = QScrollArea()
+            configure_page_scroll_area(scroll)
+            content = QWidget()
+            layout = QVBoxLayout(content)
+            layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+            if self.project_analysis:
+                self.project_analysis.toolbar(layout, kind=("chi2", "fit")[index])
+            if index == 0:
+                layout.addWidget(self._build_spectrum_source_group())
+                layout.addWidget(self._build_reference_group())
+                layout.addWidget(self._build_chi2_group())
+                workflow = QGroupBox("D. 本步骤结果与下一步")
+                self.chi2_workflow_layout = QVBoxLayout(workflow)
+                self.continue_fit_button = QPushButton("保存并继续峰拟合" if self.project_analysis else "继续峰拟合")
+                style_primary_action_button(self.continue_fit_button)
+                decorate(self.continue_fit_button, "save_result_light")
+                self.continue_fit_button.clicked.connect(self._continue_fit)
+                if not self.project_analysis:
+                    add_output_action_row(self.chi2_workflow_layout, [self.continue_fit_button])
+                layout.addWidget(workflow)
+                export = QGroupBox("E. 导出设置")
+                export_layout = create_export_settings_layout(export)
+                self.chi2_image_size = ImageExportSizeWidget(default_width=8.2, default_height=5.2)
+                add_labeled_widget_row(export_layout, "导出图片尺寸 / 长宽比：", self.chi2_image_size)
+                add_output_action_row(export_layout, [self.export_chi2_button])
+                layout.addWidget(export)
+            else:
+                for build in (self._build_fit_source_group, self._build_fit_range_group,
+                              self._build_oscillator_group, self._build_fit_preview_group,
+                              self._build_result_group, self._build_export_group):
+                    layout.addWidget(build())
+            log_group = QGroupBox("日志")
+            log_layout = QVBoxLayout(log_group)
+            log = LogPanel()
+            log_layout.addWidget(log)
+            layout.addWidget(log_group)
+            if index == 0:
+                self.chi2_log_panel = log
+            else:
+                self.fit_log_panel = log
+            layout.addStretch()
+            scroll.setWidget(content)
+            self.analysis_tabs.addTab(scroll, title)
+        self.analysis_tabs.currentChanged.connect(self._select_log)
+        self._select_log(0)
 
         self.progress = QProgressBar()
         self.progress.hide()
         self.progress.setTextVisible(True)
         outer.addWidget(self.progress)
 
+    def _select_log(self, index):
+        self.log_panel = self.chi2_log_panel if index == 0 else self.fit_log_panel
+
     def _build_spectrum_source_group(self):
         group = QGroupBox("A. 选择实验光谱")
-        self._style_group(group)
         layout = QVBoxLayout(group)
-        info = QLabel("读取“光谱数据分析”导出的处理结果 Excel。")
+        info = QLabel("选择项目已保存的处理结果，或导入实验光谱（Excel）。" if self.project_analysis
+                      else "读取“光谱处理”导出的处理结果 Excel。")
         info.setWordWrap(True)
         layout.addWidget(info)
         row = QHBoxLayout()
-        self.load_spectra_button = QPushButton("读取处理结果 Excel")
-        style_primary_action_button(self.load_spectra_button)
+        self.load_spectra_button = QPushButton("导入实验光谱（Excel）")
+        style_auxiliary_action_button(self.load_spectra_button)
         self.clear_spectra_button = QPushButton("清空本页实验谱")
         self.select_spectra_all_button = QPushButton("全选")
         self.select_spectra_none_button = QPushButton("取消全选")
@@ -311,10 +342,14 @@ class NonlinearFitTab(QWidget):
             "恢复最近一次自动编号前的标签。手动修改标签后会以手动内容为准。"
         )
         self.undo_spectrum_label_numbering_button.setEnabled(False)
+        self.number_spectrum_labels_button.hide()
+        self.undo_spectrum_label_numbering_button.hide()
         set_uniform_button_width(self.load_spectra_button, self.clear_spectra_button)
         row.addWidget(self.load_spectra_button)
         row.addWidget(self.clear_spectra_button)
-        row.addSpacing(18)
+        row.addStretch()
+        layout.addLayout(row)
+        row = QHBoxLayout()
         row.addWidget(self.select_spectra_all_button)
         row.addWidget(self.select_spectra_none_button)
         row.addSpacing(12)
@@ -322,8 +357,8 @@ class NonlinearFitTab(QWidget):
         row.addWidget(self.undo_spectrum_label_numbering_button)
         row.addStretch()
         self.spectrum_status = QLabel("尚未读取实验光谱")
-        row.addWidget(self.spectrum_status)
         layout.addLayout(row)
+        layout.addWidget(self.spectrum_status)
 
         self.spectrum_experiment_type_selector = ExperimentTypeQuickSelector()
         layout.addWidget(self.spectrum_experiment_type_selector)
@@ -344,16 +379,13 @@ class NonlinearFitTab(QWidget):
         layout.addWidget(self.spectrum_table)
         self.input_warning = QLabel("")
         self.input_warning.setWordWrap(True)
-        self.input_warning.setStyleSheet(
-            "QLabel{background:#fff3e0;border:1px solid #ffb74d;padding:6px;color:#7a3e00;}"
-        )
+        theme.set_status(self.input_warning, "attention")
         self.input_warning.hide()
         layout.addWidget(self.input_warning)
         return group
 
     def _build_reference_group(self):
         group = QGroupBox("B. 设置参考样品有效二阶非线性极化率")
-        self._style_group(group)
         layout = QVBoxLayout(group)
         note = QLabel(
             "每个偏振/通道都可以选择录入参考样品的 |χeff⁽²⁾|（模）或 |χeff⁽²⁾|²（模方）。"
@@ -369,9 +401,19 @@ class NonlinearFitTab(QWidget):
         self.copy_reference_button.setToolTip(
             "选择一行后，可将该行的来源、录入量、坐标类型以及参考数值或文件应用到全部通道。"
         )
+        external = QPushButton("导入参考样品极化率（Excel）")
+        style_primary_action_button(external)
+        external.clicked.connect(lambda: self._import_reference_rows(False))
+        actions.addWidget(external)
+        if self.project_analysis:
+            project = QPushButton("选择项目参考极化率")
+            style_auxiliary_action_button(project)
+            project.clicked.connect(lambda: self._import_reference_rows(True))
+            actions.addWidget(project)
         actions.addWidget(self.copy_reference_button)
         actions.addStretch()
         layout.addLayout(actions)
+        wrap_action_row(layout, actions)
         self.reference_table = QTableWidget(0, 7)
         self.reference_table.setHorizontalHeaderLabels(
             ["通道", "来源", "录入量", "Excel 第一列", "常数 / Excel 文件", "输入数值单位", "选择文件"]
@@ -388,7 +430,6 @@ class NonlinearFitTab(QWidget):
 
     def _build_chi2_group(self):
         group = QGroupBox("C. 计算与预览样品有效极化率模方")
-        self._style_group(group)
         layout = QVBoxLayout(group)
         actions = QHBoxLayout()
         self.calculate_chi2_button = QPushButton("计算样品 |χeff⁽²⁾|²")
@@ -396,7 +437,6 @@ class NonlinearFitTab(QWidget):
         self.export_chi2_button = QPushButton("导出样品 χ² Excel")
         style_export_button(self.export_chi2_button)
         actions.addWidget(self.calculate_chi2_button)
-        actions.addWidget(self.export_chi2_button)
         actions.addStretch()
         self.chi2_status = QLabel("尚未计算")
         actions.addWidget(self.chi2_status)
@@ -425,8 +465,7 @@ class NonlinearFitTab(QWidget):
         return group
 
     def _build_fit_source_group(self):
-        group = QGroupBox("D. 选择拟合数据来源")
-        self._style_group(group)
+        group = QGroupBox("A. 选择拟合数据来源")
         layout = QVBoxLayout(group)
         note = QLabel(
             "可直接使用上一步计算得到的样品 χ²，也可以读取已有的 χ² Excel。"
@@ -438,10 +477,10 @@ class NonlinearFitTab(QWidget):
         layout.addWidget(note)
         row = QHBoxLayout()
         self.use_current_chi2_button = QPushButton("载入当前计算的 χ²")
-        self.load_chi2_button = QPushButton("读取样品 χ² Excel")
+        self.load_chi2_button = QPushButton("导入有效 χ² 数据（Excel）")
         self.clear_fit_data_button = QPushButton("清空拟合数据")
         style_primary_action_button(self.use_current_chi2_button)
-        style_primary_action_button(self.load_chi2_button)
+        style_auxiliary_action_button(self.load_chi2_button)
         set_uniform_button_width(
             self.use_current_chi2_button,
             self.load_chi2_button,
@@ -467,6 +506,9 @@ class NonlinearFitTab(QWidget):
         simple_row.addWidget(self.simple_chi2_axis_combo)
         simple_row.addStretch()
         layout.addLayout(simple_row)
+        self.fit_source_status = QLabel("尚未载入 χ² 通道")
+        self.fit_source_status.setWordWrap(True)
+        layout.addWidget(self.fit_source_status)
 
         fit_select_row = QHBoxLayout()
         fit_select_row.addWidget(QLabel("参与拟合的数据："))
@@ -493,8 +535,7 @@ class NonlinearFitTab(QWidget):
         return group
 
     def _build_fit_range_group(self):
-        group = QGroupBox("E. 设置拟合范围与全局拟合选项")
-        self._style_group(group)
+        group = QGroupBox("B. 设置拟合范围与全局拟合选项")
         layout = QVBoxLayout(group)
         layout.setSpacing(7)
         self.fit_lower_spin = NoWheelDoubleSpinBox()
@@ -515,6 +556,7 @@ class NonlinearFitTab(QWidget):
         range_row.addWidget(self.auto_fit_range_button)
         range_row.addStretch(1)
         layout.addLayout(range_row)
+        wrap_action_row(layout, range_row)
 
         self.equal_weight_check = QCheckBox("各通道残差按自身强度尺度归一化（等权联动）")
         self.equal_weight_check.setChecked(True)
@@ -543,12 +585,11 @@ class NonlinearFitTab(QWidget):
         return group
 
     def _build_oscillator_group(self):
-        group = QGroupBox("F. 设置振子、联动约束与当前模型初值")
-        self._style_group(group)
+        group = QGroupBox("C. 设置振子、联动约束与当前模型初值")
         layout = QVBoxLayout(group)
         actions = QHBoxLayout()
         self.add_peak_button = QPushButton("添加振子")
-        style_primary_action_button(self.add_peak_button)
+        style_auxiliary_action_button(self.add_peak_button)
         self.remove_peak_button = QPushButton("删除所选振子")
         self.link_all_centers_check = QCheckBox("所有偏振共享振子峰位")
         self.link_all_gammas_check = QCheckBox("所有偏振共享振子 HWHM")
@@ -564,6 +605,7 @@ class NonlinearFitTab(QWidget):
         actions.addWidget(self.link_all_sigmas_check)
         actions.addStretch()
         layout.addLayout(actions)
+        wrap_action_row(layout, actions)
 
         mode_note = QLabel(
             "峰位、HWHM 和 Gaussian σ 支持 Linked / Free / Fixed（σ 仅用于 Voigt 振子）；"
@@ -778,6 +820,7 @@ class NonlinearFitTab(QWidget):
             cell_layout.addWidget(value_label, 1)
             fit_unit_row.addWidget(cell, 1)
         layout.addLayout(fit_unit_row)
+        wrap_action_row(layout, fit_unit_row)
 
         self.oscillator_table = QTableWidget(0, 22)
         self.oscillator_table.setHorizontalHeaderLabels(
@@ -804,8 +847,7 @@ class NonlinearFitTab(QWidget):
         return group
 
     def _build_fit_preview_group(self):
-        group = QGroupBox("G. 实时模型预览与执行联动拟合")
-        self._style_group(group)
+        group = QGroupBox("D. 实时模型预览与执行联动拟合")
         layout = QVBoxLayout(group)
         row = QHBoxLayout()
         row.addWidget(QLabel("预览通道："))
@@ -834,8 +876,7 @@ class NonlinearFitTab(QWidget):
         return group
 
     def _build_result_group(self):
-        group = QGroupBox("H. 拟合结果")
-        self._style_group(group)
+        group = QGroupBox("E. 拟合结果")
         layout = QVBoxLayout(group)
         self.result_summary_label = QLabel("尚未执行拟合")
         self.result_summary_label.setWordWrap(True)
@@ -886,16 +927,15 @@ class NonlinearFitTab(QWidget):
             "将所有通道的拟合结果写回当前模型初值；峰位、HWHM、Gaussian σ 的通道结果取均值"
             "写入振子表；振幅结果按通道取中位数后作为公共初值，相位仍保留各通道独立结果。"
         )
-        style_primary_action_button(self.load_fit_as_initial_button)
+        style_auxiliary_action_button(self.load_fit_as_initial_button)
         add_output_action_row(layout, [self.load_fit_as_initial_button])
         return group
 
     def _build_export_group(self):
-        group = QGroupBox("I. 输出设置")
-        self._style_group(group)
+        group = QGroupBox("F. 输出设置")
         layout = create_export_settings_layout(group)
 
-        self.fit_image_size = ImageExportSizeWidget(default_width=8.2, default_height=6.2)
+        self.fit_image_size = ImageExportSizeWidget(default_width=8.2, default_height=5.2 if self.project_analysis else 6.2)
         add_labeled_widget_row(layout, "导出图片尺寸 / 长宽比：", self.fit_image_size)
         self.export_fit_excel_check = QCheckBox("拟合参数与曲线 Excel")
         self.export_fit_excel_check.setChecked(True)
@@ -1114,6 +1154,8 @@ class NonlinearFitTab(QWidget):
 
     @staticmethod
     def _full_source_filename(record):
+        if (record.metadata or {}).get('analysis_source'):
+            return record.display_name or '来源信息不完整'
         try:
             name = Path(record.source_path).name.strip()
         except Exception:
@@ -1139,6 +1181,8 @@ class NonlinearFitTab(QWidget):
                 non_normalized += 1
             elif stage != "reference_normalized":
                 unverified += 1
+        self.number_spectrum_labels_button.setVisible(len(selected_labels) != len(set(selected_labels)))
+        self.undo_spectrum_label_numbering_button.setVisible(self.undo_spectrum_label_numbering_button.isEnabled())
         messages = []
         if missing_labels:
             messages.append(f"当前选中的 {missing_labels} 张谱尚未填写偏振/通道标签。")
@@ -1160,25 +1204,39 @@ class NonlinearFitTab(QWidget):
             self.input_warning.hide()
 
     def _load_spectra(self):
-        paths, _ = get_open_file_names(self, "读取处理结果 Excel", "", "Excel (*.xlsx *.xls)")
+        paths, _ = get_open_file_names(self, "导入实验光谱（Excel）", "", "Excel (*.xlsx *.xls)")
         if not paths:
             return
         new_paths = self._unique_new_paths(paths, self.spectrum_paths)
         if not new_paths:
             QMessageBox.information(self, "无需重复读取", "所选实验谱 Excel 已经在本页载入。")
             return
+        if self.project_analysis:
+            if not self.project_analysis.idle():
+                return
+            task = self.project_analysis.import_call(new_paths, "spectra")
+            if task is None:
+                return
+        else:
+            task = (_load_spectrum_workbooks, new_paths)
         def on_result(records):
+            if self.project_analysis:
+                records, paths, errors = records
+                self._add_project_spectra(records)
+                self.spectrum_paths.extend(path for path in paths if path not in self.spectrum_paths)
+                if errors:
+                    QMessageBox.warning(self, "部分光谱 Excel 读取失败", "\n".join(errors))
+                return
             self.spectrum_records.extend(records)
             self.spectrum_paths.extend(new_paths)
             self._populate_spectrum_table()
             self._rebuild_reference_table()
             self._invalidate_chi2("实验光谱已变化，需要重新计算样品 χ²")
             QMessageBox.information(self, "读取完成", f"已读取 {len(records)} 张光谱。")
-            self.log_panel.append(f"读取实验光谱：{len(records)} 张")
+            self.chi2_log_panel.append(f"读取实验光谱：{len(records)} 张")
         start_analysis_task(
             self,
-            _load_spectrum_workbooks,
-            new_paths,
+            *task,
             on_result=on_result,
             on_error=lambda msg: QMessageBox.critical(self, "读取失败", msg),
             progress_bar=self.progress,
@@ -1406,6 +1464,60 @@ class NonlinearFitTab(QWidget):
         if invalidate:
             self._invalidate_chi2("参考样品设置已变化")
 
+    def _import_reference_rows(self, project):
+        rows = sorted({index.row() for index in self.reference_table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(self, "选择通道", "请先选择需要设置参考极化率的通道。")
+            return
+        if project:
+            data = self.project_analysis.data
+            books = data.spectra.selectable_workbooks("chi2_reference")
+            if not books:
+                QMessageBox.information(self, "参考极化率", "项目内尚无已登记参考工作簿。")
+                return
+            names = [row["relative_path"] for row in books]
+            chosen, ok = QInputDialog.getItem(self, "选择项目参考极化率", "工作簿", names, editable=False)
+            if not ok:
+                return
+            path, _ = data.spectra.workbook_path(books[names.index(chosen)]["workbook_id"])
+        else:
+            path, _ = get_open_file_name(self, "导入参考样品极化率", "", "Excel (*.xlsx *.xls)")
+            if not path:
+                return
+        axis, ok = QInputDialog.getItem(self, "参考极化率横坐标", "第一列", ["红外波数 / cm⁻¹", "SFG 波长 / nm"], editable=False)
+        if not ok:
+            return
+        quantities = [f"模方 · {EFFECTIVE_CHI2_UNIT}", f"模 · {EFFECTIVE_CHI_UNIT}"]
+        quantity, ok = QInputDialog.getItem(self, "参考极化率", "第二列及单位", quantities, editable=False)
+        if not ok:
+            return
+        from processing.nonlinear_fit import read_two_column_numeric_excel, reference_input_to_chi2
+        try:
+            x, y, sheet = read_two_column_numeric_excel(path)
+            selected_quantity = REFERENCE_INPUT_CHI2 if quantity == quantities[0] else REFERENCE_INPUT_CHI
+            reference_input_to_chi2(y, selected_quantity)
+            if not ask_yes_no(self, "确认参考工作簿", f"{Path(path).name} · {sheet} · {len(x)} 点。应用到选中的 {len(rows)} 个通道并替换原设置？"):
+                return
+            if self.project_analysis and not project:
+                data = self.project_analysis.data
+                identifier = data.analysis.register_workbook(path, "chi2_reference")
+                path, _ = data.spectra.workbook_path(identifier)
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "参考极化率读取失败", str(exc))
+            return
+        from PySide6.QtCore import QSignalBlocker
+        for row in rows:
+            widgets = self.reference_widgets[row]
+            with QSignalBlocker(widgets["mode"]), QSignalBlocker(widgets["coord"]), QSignalBlocker(widgets["quantity"]):
+                widgets["mode"].setCurrentIndex(widgets["mode"].findData("excel"))
+                widgets["coord"].setCurrentIndex(0 if axis.startswith("红外") else 1)
+                widgets["quantity"].setCurrentIndex(widgets["quantity"].findData(selected_quantity))
+                widgets["value"].setText(str(path))
+            self._update_reference_row(row, invalidate=False)
+            self._update_reference_quantity(row, invalidate=False)
+        self._cache_reference_specs()
+        self._invalidate_chi2("参考样品 Excel 文件已变化")
+
     def _browse_reference(self, row):
         if row >= len(self.reference_widgets):
             return
@@ -1507,6 +1619,7 @@ class NonlinearFitTab(QWidget):
         self._invalidate_chi2("实验谱选择已变化")
 
     def _set_spectrum_experiment_types(self, type_numbers):
+        if self._professional_job_token is not None:return
         selected_types = {int(value) for value in (type_numbers or set())}
         self._updating_ui = True
         try:
@@ -1524,8 +1637,9 @@ class NonlinearFitTab(QWidget):
         self._refresh_input_warning()
         self._invalidate_chi2("实验谱选择已变化")
 
-    def _clear_spectra(self):
-        if not confirm_clear_loaded_data(self, bool(self.spectrum_records or self.chi2_records or self.chi2_valid), "A–C 区已读取实验谱和当前计算的 χ² 结果"):
+    def _clear_spectra(self,*,confirmed=False):
+        if self._professional_job_token is not None:return
+        if not confirmed and not confirm_clear_loaded_data(self, bool(self.spectrum_records or self.chi2_records or self.chi2_valid), "A–C 区已读取实验谱和当前计算的 χ² 结果"):
             return
         self.spectrum_records = []
         self.spectrum_paths = []
@@ -1544,6 +1658,11 @@ class NonlinearFitTab(QWidget):
         if self._updating_ui:
             return
         self.chi2_valid = False
+        if self.project_analysis:
+            self.project_analysis.changed()
+            self.project_analysis.workflow_errors.pop("chi2",None)
+            self.project_analysis.versions.pop("chi2", None)
+            self.project_analysis.update_result_status()
         self.chi2_records = []
         self.chi2_status.setText("⚠ 输入/参考设置已变化，需要重新计算")
         self.chi2_preview_combo.clear()
@@ -1551,7 +1670,41 @@ class NonlinearFitTab(QWidget):
         self.chi2_canvas.draw_idle()
         self._update_action_states()
 
+    def _professional_request_state(self,kind):
+        if kind=="chi2":
+            return (self.default_nir, tuple((i,self.spectrum_records[i].metadata.get("analysis_source"),self.spectrum_table.item(i,1).text()) for i in self._selected_spectrum_rows()),
+                    tuple((w["source_row"],w["mode"].currentData(),w["quantity"].currentData(),w["coord"].currentData(),w["value"].text()) for w in self.reference_widgets))
+        records,config=self._collect_fit_config()
+        return (self.project_analysis.initial_version, tuple(r.metadata.get("analysis_source") for r in records), config)
+
+    def _publish_professional_request(self,kind,token,initial,result):
+        binding=self.project_analysis
+        if self._professional_job_token is not token or binding._closed:return None
+        try: unchanged=self._professional_request_state(kind)==initial
+        except (TypeError,ValueError,KeyError,IndexError):unchanged=False
+        if not unchanged:
+            (self._invalidate_chi2 if kind=="chi2" else self._invalidate_fit)()
+            binding.workflow_errors[kind]="计算期间输入已变化。本次结果未写入项目，请重新运行。"
+            binding.changed();self.log_panel.append(binding.workflow_errors[kind]);return None
+        proposal,output=result
+        publish=binding.data.analysis.publish_chi2 if kind=="chi2" else binding.data.analysis.publish_fit
+        return binding.accept(kind,(publish(proposal),output))
+
+    def _professional_finished(self,token):
+        if self._professional_job_token is not token:return
+        self._professional_job_token=None
+        self._update_action_states()
+        if self.project_analysis:self.project_analysis._refresh_graphs()
+
+    def _professional_busy_widgets(self):
+        return (self.clear_spectra_button,self.clear_fit_data_button,self.spectrum_experiment_type_selector,self.fit_experiment_type_selector,
+                self.number_spectrum_labels_button,self.undo_spectrum_label_numbering_button,
+                self.select_fit_all_button,self.select_fit_none_button,self.load_fit_as_initial_button,
+                self.calculate_chi2_button,self.run_fit_button,self.use_current_chi2_button,self.continue_fit_button,
+                *(self.project_analysis.actions if self.project_analysis else ()))
+
     def _calculate_chi2(self):
+        if self._professional_job_token is not None:return
         rows = self._selected_spectrum_rows()
         if not rows:
             QMessageBox.warning(self, "没有实验谱", "请至少勾选一张实验光谱。")
@@ -1580,34 +1733,37 @@ class NonlinearFitTab(QWidget):
                 "|χeff⁽²⁾|² 物理意义。该警告会写入输出 metadata。\n\n是否继续？",
             ):
                 return
+        if self.project_analysis:
+            if not self.project_analysis.idle():
+                return
+            task = self.project_analysis.run("effective_chi2", records, labels, specs, self.default_nir,
+                                             self._project_chi2_plot_settings(),defer_publish=True)
+        else:
+            task = (calculate_effective_chi2, records, labels, specs, self.default_nir)
+        token=object();initial=self._professional_request_state("chi2") if self.project_analysis else None
+        self._professional_job_token=token
         def on_result(result):
-            self.chi2_records = result
-            self.chi2_valid = True
-            self.chi2_preview_combo.clear()
-            self.chi2_preview_combo.addItems([record.channel for record in result])
-            self.chi2_status.setText(f"已计算 {len(result)} 个通道")
-            self._draw_chi2_preview()
-            self._update_action_states()
+            if self.project_analysis:
+                result=self._publish_professional_request("chi2",token,initial,result)
+                if result is None:return
+            self._show_chi2_results(result)
             warning_count = sum(bool((r.metadata or {}).get("chi2_calculation_warnings")) for r in result)
             text = f"样品有效极化率模方计算完成，共 {len(result)} 个通道。"
             if warning_count:
                 text += f"\n其中 {warning_count} 个通道带有输入处理阶段警告，已写入 metadata。"
             QMessageBox.information(self, "计算完成", text)
-            self.log_panel.append(text.replace("\n", " "))
+            self.chi2_log_panel.append(text.replace("\n", " "))
         start_analysis_task(
             self,
-            calculate_effective_chi2,
-            records,
-            labels,
-            specs,
-            self.default_nir,
+            *task,
             on_result=on_result,
-            on_error=lambda msg: QMessageBox.critical(self, "χ² 计算失败", msg),
+            on_error=lambda msg: self.project_analysis.calculation_failed("chi2",msg) if self.project_analysis else QMessageBox.critical(self,"χ² 计算失败",msg),
+            on_finished=lambda:self._professional_finished(token),
             progress_bar=self.progress,
             busy_widgets=(
                 self.calculate_chi2_button, self.load_spectra_button, self.copy_reference_button,
                 self.spectrum_table, self.reference_table, self.select_spectra_all_button,
-                self.select_spectra_none_button,
+                self.select_spectra_none_button,*self._professional_busy_widgets(),
             ),
         )
 
@@ -1636,8 +1792,19 @@ class NonlinearFitTab(QWidget):
         self.chi2_figure.subplots_adjust(left=0.09, right=0.985, bottom=0.13, top=0.94)
         self.chi2_canvas.draw_idle()
 
-    def _export_chi2(self):
+    def _export_chi2(self, *, mode="default"):
         if not self.chi2_valid:
+            return
+        if self.project_analysis:
+            from functools import partial
+            from gui.project_manager.analysis_binding import write_chi2_export
+            writer = (partial(write_chi2_export, records=[record.copy() for record in self.chi2_records])
+                      if self.export_chi2_excel_check.isChecked() else None)
+            if writer is None and not self.project_analysis.extra_output("chi2"):
+                self.project_analysis.report("请至少选择一种输出内容。")
+                return
+            version = self.project_analysis.versions.get("chi2")
+            self.project_analysis.export("chi2", [version] if version else [], writer, mode)
             return
         path, _ = get_save_file_name(self, "导出样品 χ² Excel", "sample_effective_chi2.xlsx", "Excel (*.xlsx)")
         if not path:
@@ -1646,7 +1813,7 @@ class NonlinearFitTab(QWidget):
             path += ".xlsx"
         def on_result(output):
             QMessageBox.information(self, "导出完成", f"已导出：\n{output}")
-            self.log_panel.append(f"导出样品 χ²：{output}")
+            self.chi2_log_panel.append(f"导出样品 χ²：{output}")
         start_analysis_task(
             self,
             export_chi2_workbook,
@@ -1658,54 +1825,103 @@ class NonlinearFitTab(QWidget):
             busy_widgets=(self.export_chi2_button,),
         )
 
+    def _continue_fit(self):
+        if self._professional_job_token is not None:return
+        if self.project_analysis and (not self.project_analysis.idle() or not self.project_analysis.confirm("chi2")):
+            return
+        if self._use_current_chi2():
+            self.analysis_tabs.setCurrentIndex(1)
+            from gui.widgets.action_icons import reveal_action
+            reveal_action(self.use_current_chi2_button)
+
     def _use_current_chi2(self):
+        if self._professional_job_token is not None:return
+        if self.project_analysis and not self.project_analysis.idle():
+            return False
         if not self.chi2_valid or not self.chi2_records:
             QMessageBox.warning(self, "没有当前 χ²", "请先完成样品有效极化率模方计算，或读取 χ² Excel。")
             return
+        def sources(records):
+            return [record.metadata.get("analysis_source") for record in records]
+
+        desired = sources(self.chi2_records)
+        if desired and all(desired) and desired == sources(self.fit_records):
+            return True
+        if self.fit_records and not ask_yes_no(self, "替换拟合数据",
+                "载入当前 χ² 将替换原拟合数据、模型初值和当前拟合结果。是否继续？"):
+            return False
         self.fit_records = [record.copy() for record in self.chi2_records]
         # 样品 χ² 默认导出到 A 区输入光谱所在目录。
         self.fit_paths = list(self.spectrum_paths)
         self._populate_fit_data_table()
         self._initialize_fit_model()
         self._invalidate_fit("已载入新的当前 χ² 数据")
-        QMessageBox.information(self, "载入完成", f"已将 {len(self.fit_records)} 个当前 χ² 通道载入拟合模块。")
+        self.fit_log_panel.append(f"已载入 {len(self.fit_records)} 个当前 χ² 通道。")
+        return True
 
     def _load_chi2(self):
         paths, _ = get_open_file_names(
             self,
-            f"读取样品 χ² Excel（普通两列第二列：{EFFECTIVE_CHI2_UNIT}）",
+            f"导入有效 χ² 数据（Excel）（普通两列第二列：{EFFECTIVE_CHI2_UNIT}）",
             "",
             "Excel (*.xlsx *.xls)",
         )
         if not paths:
             return
-        coord = str(self.simple_chi2_axis_combo.currentData())
-        QMessageBox.information(
-            self,
-            "χ² Excel 读取单位",
-            f"即将读取 {len(paths)} 个文件。\n\n"
-            f"本程序标准 χ² Excel：使用文件中保存的单位并检查其是否为 {EFFECTIVE_CHI2_UNIT}。\n"
-            f"普通两列 Excel：第一列按“{self.simple_chi2_axis_combo.currentText()}”解释，"
-            f"第二列按 |χeff⁽²⁾|² 数值读取，单位为 {EFFECTIVE_CHI2_UNIT}。",
-        )
+        self.load_project_chi2_paths(paths)
+
+    def load_project_chi2_paths(self, paths, *, coordinate_mode=..., default_nir=None):
+        paths = [str(path) for path in paths]
+        coord = coordinate_mode
+        if coord is ...:
+            options = ["标准 χ² Excel（文件内坐标信息）", "普通两列：红外波数 / cm⁻¹", "普通两列：SFG 波长 / nm"]
+            selected, ok = QInputDialog.getItem(self, "χ² Excel 数据组织",
+                f"普通两列文件的第二列必须为 |χeff⁽²⁾|²，单位 {EFFECTIVE_CHI2_UNIT}。\n请选择第一列坐标：",
+                options, editable=False)
+            if not ok:
+                return
+            coord = (None, "ir_wavenumber_cm", "wavelength_nm")[options.index(selected)]
+        self.analysis_tabs.setCurrentIndex(1)
         new_paths = self._unique_new_paths(paths, self.fit_paths)
         if not new_paths:
             QMessageBox.information(self, "无需重复读取", "所选 χ² Excel 已经在拟合模块中载入。")
             return
+        if self.project_analysis:
+            if not self.project_analysis.idle():
+                return
+            if self.fit_records and not ask_yes_no(self, "载入新拟合数据", "新增通道将重新初始化拟合模型及结果。是否继续？"):
+                return
+            task = self.project_analysis.import_call(new_paths, "chi2", coordinate_mode=coord,
+                                                      default_nir_wavelength_nm=self.default_nir if default_nir is None else default_nir)
+            if task is None:
+                return
+        else:
+            task = (_load_chi2_workbooks, new_paths, coord, self.default_nir if default_nir is None else default_nir)
         def on_result(records):
+            if self.project_analysis:
+                records, paths, errors = records
+                if self._add_project_chi2(records, confirmed=True) is not False:
+                    self.fit_paths.extend(path for path in paths if path not in self.fit_paths)
+                    if coord is not None:
+                        self.simple_chi2_axis_combo.setCurrentIndex(self.simple_chi2_axis_combo.findData(coord))
+                if errors:
+                    QMessageBox.warning(self, "部分 χ² Excel 读取失败", "\n".join(errors))
+                return
+            if not records or (self.fit_records and not ask_yes_no(self, "载入新拟合数据",
+                    "新增通道将重新初始化拟合模型及结果。是否继续？")):
+                return
+            if coord is not None:
+                self.simple_chi2_axis_combo.setCurrentIndex(self.simple_chi2_axis_combo.findData(coord))
             self.fit_records.extend(records)
             self.fit_paths.extend(new_paths)
             self._populate_fit_data_table()
             self._initialize_fit_model()
             self._invalidate_fit("已读取新的 χ² 拟合数据")
             QMessageBox.information(self, "读取完成", f"已读取 {len(records)} 个 χ² 通道。")
-            self.log_panel.append(f"读取拟合 χ² 数据：{len(records)} 个通道")
+            self.fit_log_panel.append(f"读取拟合 χ² 数据：{len(records)} 个通道")
         start_analysis_task(
             self,
-            _load_chi2_workbooks,
-            new_paths,
-            coord,
-            self.default_nir,
+            *task,
             on_result=on_result,
             on_error=lambda msg: QMessageBox.critical(self, "χ² Excel 读取失败", msg),
             progress_bar=self.progress,
@@ -1713,6 +1929,13 @@ class NonlinearFitTab(QWidget):
         )
 
     def _populate_fit_data_table(self):
+        versions = {(record.metadata.get("analysis_source") or {}).get("professional")
+                    for record in self.fit_records}
+        versions.discard(None)
+        status = f"已载入 {len(self.fit_records)} 个 χ² 通道"
+        if versions:
+            status += f" · 来自 {len(versions)} 个计算结果版本"
+        self.fit_source_status.setText(status if self.fit_records else "尚未载入 χ² 通道")
         self._updating_ui = True
         try:
             self.fit_data_table.setRowCount(len(self.fit_records))
@@ -1735,7 +1958,9 @@ class NonlinearFitTab(QWidget):
                 unit_item = self._readonly_item(EFFECTIVE_CHI2_UNIT)
                 unit_item.setToolTip("该通道的 |χeff^(2)|^2 数值统一使用固定单位。")
                 self.fit_data_table.setItem(row, 2, unit_item)
-                source = (record.metadata or {}).get("imported_chi2_file") or str(record.source_path)
+                from application.analysis_display import describe
+                source = (describe(record,self.project_analysis.data.catalog)[0] if self.project_analysis else
+                          (record.metadata or {}).get("imported_chi2_file") or str(record.source_path))
                 self.fit_data_table.setItem(row, 3, self._readonly_item(source))
                 count = int(np.count_nonzero(np.isfinite(record.ir_wavenumber_cm) & np.isfinite(record.chi2)))
                 self.fit_data_table.setItem(row, 4, self._readonly_item(str(count)))
@@ -1751,8 +1976,9 @@ class NonlinearFitTab(QWidget):
         self._sync_fixed_fit_units()
         self._set_auto_fit_range()
 
-    def _clear_fit_data(self):
-        if not confirm_clear_loaded_data(self, bool(self.fit_records or self.fit_result or self.fit_valid), "D–H 区拟合数据、模型结果和未导出拟合结果"):
+    def _clear_fit_data(self,*,confirmed=False):
+        if self._professional_job_token is not None:return
+        if not confirmed and not confirm_clear_loaded_data(self, bool(self.fit_records or self.fit_result or self.fit_valid), "拟合页的数据、模型和未导出结果"):
             return
         self.fit_records = []
         self.fit_paths = []
@@ -1760,6 +1986,7 @@ class NonlinearFitTab(QWidget):
         self.fit_result = None
         self.fit_config = None
         self.fit_data_table.setRowCount(0)
+        self.fit_source_status.setText("尚未载入 χ² 通道")
         self.fit_experiment_type_selector.set_records([])
         self.fit_preview_combo.clear()
         self.result_channel_combo.clear()
@@ -1804,6 +2031,7 @@ class NonlinearFitTab(QWidget):
         self._invalidate_fit("参与拟合的数据选择已变化")
 
     def _set_fit_experiment_types(self, type_numbers):
+        if self._professional_job_token is not None:return
         selected_types = {int(value) for value in (type_numbers or set())}
         self._updating_ui = True
         try:
@@ -2162,6 +2390,7 @@ class NonlinearFitTab(QWidget):
         self._schedule_preview()
 
     def _remove_selected_peak(self):
+        self._project_spectral_initials.clear()
         row = self.oscillator_table.currentRow()
         if row < 0:
             return
@@ -2273,6 +2502,9 @@ class NonlinearFitTab(QWidget):
             self._updating_ui = was_updating
 
     def _on_oscillator_item_changed(self, item):
+        if not self._updating_ui and item.column() in {4, 8, 12}:
+            key = {4: "center", 8: "gamma", 12: "sigma"}[item.column()]
+            self._project_spectral_initials.pop((item.row(), key), None)
         if self._updating_ui:
             return
         if item is not None and item.column() in {16, 20}:
@@ -2395,6 +2627,15 @@ class NonlinearFitTab(QWidget):
                     "phase_upper_deg": phase_upper_deg,
                 }
             )
+        if self.project_analysis:
+            for index, oscillator in enumerate(oscillators):
+                for key in ("center", "gamma", "sigma"):
+                    saved = self._project_spectral_initials.get((index, key), {})
+                    if oscillator[f"{key}_mode"] == "free":
+                        initials = oscillator[f"{key}_initials"]
+                        lower_value, upper_value = oscillator[f"{key}_lower"], oscillator[f"{key}_upper"]
+                        for label in initials.keys() & saved.keys():
+                            initials[label] = float(np.clip(saved[label], lower_value, upper_value))
         channel_initials = {}
         for record, original_row in zip(records, rows):
             values = json.loads(json.dumps(self.channel_initials[original_row]))
@@ -2597,6 +2838,7 @@ class NonlinearFitTab(QWidget):
         self.fit_state_label.setText("当前显示：联动拟合结果" if self.fit_valid else "当前显示：模型初值预览")
 
     def _run_fit(self):
+        if self._professional_job_token is not None:return
         try:
             records, config = self._collect_fit_config()
         except Exception as exc:
@@ -2615,7 +2857,19 @@ class NonlinearFitTab(QWidget):
                 "可能显著降低拟合质量。程序仍允许继续。\n\n是否继续拟合？",
             ):
                 return
+        if self.project_analysis:
+            if not self.project_analysis.idle():
+                return
+            task = self.project_analysis.run("fit", records, config, self._project_fit_plot_settings(),
+                                             self.project_analysis.initial_version,defer_publish=True)
+        else:
+            task = (fit_global_chi2, records, config)
+        token=object();initial=self._professional_request_state("fit") if self.project_analysis else None
+        self._professional_job_token=token
         def on_result(result):
+            if self.project_analysis:
+                result=self._publish_professional_request("fit",token,initial,result)
+                if result is None:return
             self.fit_result = result
             self.fit_config = json.loads(json.dumps(config, ensure_ascii=False, default=str))
             self.fit_valid = True
@@ -2638,17 +2892,16 @@ class NonlinearFitTab(QWidget):
                 f"总函数评估次数 = {result.total_nfev}\n"
                 f"{search_text}",
             )
-            self.log_panel.append(
+            self.fit_log_panel.append(
                 f"联动拟合完成：{result.termination_reason}；Global R²={result.global_r2:.6g}, "
                 f"RMSE={result.global_rmse:.6g}；总函数评估={result.total_nfev}"
             )
         start_analysis_task(
             self,
-            fit_global_chi2,
-            records,
-            config,
+            *task,
             on_result=on_result,
-            on_error=lambda msg: QMessageBox.critical(self, "联动拟合失败", msg),
+            on_error=lambda msg: self.project_analysis.calculation_failed("fit",msg) if self.project_analysis else QMessageBox.critical(self,"联动拟合失败",msg),
+            on_finished=lambda:self._professional_finished(token),
             progress_bar=self.progress,
             busy_widgets=(
                 self.run_fit_button, self.add_peak_button, self.remove_peak_button,
@@ -2657,6 +2910,7 @@ class NonlinearFitTab(QWidget):
                 self.equal_weight_check, self.multi_start_check, self.max_nfev_spin,
                 self.oscillator_table,
                 self.link_all_centers_check, self.link_all_gammas_check, self.link_all_sigmas_check,
+                *self._professional_busy_widgets(),
             ),
         )
 
@@ -2741,9 +2995,16 @@ class NonlinearFitTab(QWidget):
         )
 
     def _load_fit_as_initial(self):
+        if self._professional_job_token is not None:return
         if not self.fit_valid or self.fit_result is None:
             return
         result = self.fit_result
+        if self.project_analysis and self.project_analysis.versions.get("fit"):
+            version = self.project_analysis.versions["fit"]
+            service = self.project_analysis.data.analysis
+            self.restore_analysis(dict(service.result(version)), service.snapshot(version),
+                                  service.load(version), service.inputs(version), mode="initial")
+            return
 
         # 保持通道数据顺序与 fit_records / channel_initials 一一对应。
         label_to_row = {}
@@ -2795,6 +3056,11 @@ class NonlinearFitTab(QWidget):
             return
         had_result = self.fit_valid
         self.fit_valid = False
+        if self.project_analysis:
+            self.project_analysis.changed()
+            self.project_analysis.workflow_errors.pop("fit",None)
+            self.project_analysis.versions.pop("fit", None)
+            self.project_analysis.update_result_status()
         if had_result:
             self.result_summary_label.setText("⚠ 模型或数据设置已更新，请重新执行联动拟合以生成与当前设置一致的结果。")
         self._update_action_states()
@@ -2805,9 +3071,11 @@ class NonlinearFitTab(QWidget):
         self.fit_high_left_check.setEnabled(self.fit_axis_combo.currentData() == "ir_wavenumber_cm")
 
     def _update_action_states(self):
+        if self._professional_job_token is not None:return
         self.calculate_chi2_button.setEnabled(bool(self.spectrum_records))
         self.export_chi2_button.setEnabled(bool(self.chi2_valid and self.chi2_records))
         self.use_current_chi2_button.setEnabled(bool(self.chi2_valid and self.chi2_records))
+        self.continue_fit_button.setEnabled(bool(self.chi2_valid and self.chi2_records))
         can_fit = bool(self.fit_records and self.oscillator_table.rowCount() > 0)
         self.run_fit_button.setEnabled(can_fit)
         self.load_fit_as_initial_button.setEnabled(bool(self.fit_valid and self.fit_result))
@@ -2849,8 +3117,11 @@ class NonlinearFitTab(QWidget):
                 paths.append(path)
         return paths
 
-    def _export_fit(self):
+    def _export_fit(self, *, mode="default"):
         if not self.fit_valid or self.fit_result is None:
+            return
+        if self.project_analysis:
+            self._export_saved_fit(mode)
             return
         try:
             records, config = self._collect_fit_config()
@@ -2920,7 +3191,7 @@ class NonlinearFitTab(QWidget):
             return result_paths
         def on_result(_paths):
             QMessageBox.information(self, "导出完成", f"拟合结果已导出到：\n{output_dir}")
-            self.log_panel.append(f"导出拟合结果：{output_dir}")
+            self.fit_log_panel.append(f"导出拟合结果：{output_dir}")
         start_analysis_task(
             self,
             task,
@@ -2929,3 +3200,302 @@ class NonlinearFitTab(QWidget):
             progress_bar=self.progress,
             busy_widgets=(self.export_fit_button,),
         )
+
+    def _add_project_spectra(self, records):
+        from application.project_processing import dumps
+
+        known = {dumps(record.metadata["analysis_source"]) for record in self.spectrum_records
+                 if record.metadata.get("analysis_source")}
+        labels = [self.spectrum_table.item(row, 1).text() for row in range(self.spectrum_table.rowCount())]
+        checks = [self.spectrum_table.item(row, 0).checkState() for row in range(self.spectrum_table.rowCount())]
+        for record in records:
+            token = dumps(record.metadata["analysis_source"])
+            if token not in known:
+                self.spectrum_records.append(record)
+                known.add(token)
+        if len(self.spectrum_records) == len(labels):
+            return
+        self._populate_spectrum_table()
+        self._updating_ui = True
+        try:
+            for row, (label, checked) in enumerate(zip(labels, checks)):
+                self.spectrum_table.item(row, 0).setCheckState(checked)
+                self._set_spectrum_channel_label(row, label)
+        finally:
+            self._updating_ui = False
+        self._rebuild_reference_table()
+        self._invalidate_chi2("已载入项目实验光谱")
+
+    def _add_project_chi2(self, records, *, confirmed=False):
+        from application.project_processing import dumps
+
+        known = {dumps(record.metadata["analysis_source"]) for record in self.fit_records
+                 if record.metadata.get("analysis_source")}
+        new_records = [record for record in records if dumps(record.metadata["analysis_source"]) not in known]
+        if not new_records:
+            return True
+        if self.fit_records and not confirmed and not ask_yes_no(self, "载入新拟合数据",
+                "新增通道将重新初始化模型初值、范围和当前拟合结果。是否继续？"):
+            return False
+        old = [(self.fit_data_table.item(row, 1).text(), self.fit_data_table.item(row, 0).checkState())
+               for row in range(self.fit_data_table.rowCount())]
+        for record in records:
+            token = dumps(record.metadata["analysis_source"])
+            if token not in known:
+                self.fit_records.append(record)
+                known.add(token)
+        if len(self.fit_records) == len(old):
+            return
+        self._populate_fit_data_table()
+        self._updating_ui = True
+        try:
+            for row, (label, checked) in enumerate(old):
+                self.fit_data_table.item(row, 1).setText(label)
+                self.fit_data_table.item(row, 0).setCheckState(checked)
+        finally:
+            self._updating_ui = False
+        self._initialize_fit_model()
+        self._invalidate_fit("已载入项目 χ² 数据")
+        return True
+
+    def _show_chi2_results(self, result):
+        self.chi2_records = list(result)
+        self.chi2_valid = bool(result)
+        self.chi2_preview_combo.clear()
+        self.chi2_preview_combo.addItems([record.channel for record in result])
+        self.chi2_status.setText(f"已计算 {len(result)} 个通道")
+        self._draw_chi2_preview()
+        self._update_action_states()
+
+    def _project_chi2_plot_settings(self):
+        return {"axis": self.chi2_axis_combo.currentData(), "high_left": self.chi2_high_left_check.isChecked(),
+                "image_size": self.chi2_image_size.value()}
+
+    def _project_fit_plot_settings(self):
+        self._capture_preview_colors()
+        return {"axis": self.fit_axis_combo.currentData(), "high_left": self.fit_high_left_check.isChecked(),
+                "image_size": self.fit_image_size.value() or (8.2, 5.2),
+                "colors": {channel: dict(colors) for channel, colors in self._preview_colors.items()}}
+
+    def _restore_chi2_configuration(self, records, settings):
+        self.spectrum_records = list(records)
+        self.spectrum_paths = [Path(record.metadata["imported_processing_excel"]) for record in records
+                               if record.metadata.get("imported_processing_excel")]
+        self._reference_spec_cache = dict(enumerate(settings["reference_specs"]))
+        self.reference_widgets = []
+        self._populate_spectrum_table()
+        self._updating_ui = True
+        try:
+            for row, label in enumerate(settings["labels"]):
+                self._set_spectrum_channel_label(row, label)
+        finally:
+            self._updating_ui = False
+        self._rebuild_reference_table()
+        self.default_nir = settings["default_nir"]
+        plot = settings.get("plot", {})
+        self.chi2_axis_combo.setCurrentIndex(max(0, self.chi2_axis_combo.findData(plot.get("axis"))))
+        self.chi2_high_left_check.setChecked(plot.get("high_left", False))
+        if plot.get("image_size"):
+            width, height = plot["image_size"]
+            self.chi2_image_size.use_default_check.setChecked(False)
+            self.chi2_image_size.width_spin.setValue(width)
+            self.chi2_image_size.height_spin.setValue(height)
+        self._invalidate_chi2("已载入样品 χ² 设置")
+
+    @staticmethod
+    def _optimized_initials(config, result):
+        config = json.loads(json.dumps(config))
+        for index, oscillator in enumerate(config["oscillators"]):
+            optimized = result.oscillator_results[index]
+            for key in ("center", "gamma", "sigma"):
+                if key == "sigma" and oscillator["line_shape"] != "voigt":
+                    continue
+                by_channel = optimized.get(f"{key}_by_channel", {})
+                if by_channel:
+                    oscillator[f"{key}_initial"] = float(np.mean(list(by_channel.values())))
+                    oscillator[f"{key}_initials"] = dict(by_channel)
+            peaks = [result.channel_results[channel]["peaks"][index] for channel in result.channels]
+            common = summarize_amplitude_initials(
+                [peak["amplitude"] for peak in peaks], fallback=oscillator["amplitude_initial"],
+            )
+            if oscillator["amplitude_mode"] == "free":
+                common = float(np.clip(common, oscillator["amplitude_lower"], oscillator["amplitude_upper"]))
+            oscillator["amplitude_initial"] = common
+            oscillator["phase_initial_deg"] = float(np.mean([peak["phase_deg"] for peak in peaks]))
+            for channel, peak in zip(result.channels, peaks):
+                values = config["channel_initials"][channel]
+                values["nr_amplitude"] = float(result.channel_results[channel]["nr_amplitude"])
+                values["nr_phase_deg"] = 0.0
+                values["peaks"][index].update(amplitude=common, phase_deg=float(peak["phase_deg"]))
+        return config
+
+    def _restore_fit_configuration(self, records, config, plot):
+        self._project_spectral_initials = {}
+        self.fit_records = [record.copy() for record in records]
+        self.fit_paths = list(dict.fromkeys(Path(record.metadata["imported_chi2_file"]) for record in records
+                                           if record.metadata.get("imported_chi2_file")))
+        self.oscillator_table.setRowCount(0)
+        self.channel_initials = []
+        self._populate_fit_data_table()
+        self._initialize_fit_model()
+        self.fit_lower_spin.setValue(config["fit_lower"])
+        self.fit_upper_spin.setValue(config["fit_upper"])
+        self.equal_weight_check.setChecked(config["equal_channel_weight"])
+        self.multi_start_check.setChecked(config["multi_start"])
+        self.max_nfev_spin.setValue(config["max_nfev"])
+        oscillators = config["oscillators"]
+        while self.oscillator_table.rowCount() < len(oscillators):
+            self._add_peak()
+        self.oscillator_table.setRowCount(len(oscillators))
+        self._updating_ui = True
+        try:
+            for row, osc in enumerate(oscillators):
+                for column, field in ((1, "line_shape"), (2, "center_mode"), (6, "gamma_mode"),
+                                      (10, "sigma_mode"), (14, "amplitude_mode"), (18, "phase_mode")):
+                    combo = self.oscillator_table.cellWidget(row, column)
+                    combo.setCurrentIndex(combo.findData(osc[field]))
+                for column, field in (
+                    (0, "name"), (3, "center_lower"), (4, "center_initial"), (5, "center_upper"),
+                    (7, "gamma_lower"), (8, "gamma_initial"), (9, "gamma_upper"),
+                    (11, "sigma_lower"), (12, "sigma_initial"), (13, "sigma_upper"),
+                    (15, "amplitude_lower"), (16, "amplitude_initial"), (17, "amplitude_upper"),
+                    (19, "phase_lower_deg"), (20, "phase_initial_deg"), (21, "phase_upper_deg"),
+                ):
+                    self.oscillator_table.item(row, column).setText(str(osc[field]))
+                for key in ("center", "gamma", "sigma"):
+                    self._project_spectral_initials[row, key] = osc.get(f"{key}_initials", {})
+                self._update_sigma_cells_for_row(row)
+            self.channel_initials = [json.loads(json.dumps(config["channel_initials"][record.channel]))
+                                     for record in self.fit_records]
+            self.fit_axis_combo.setCurrentIndex(max(0, self.fit_axis_combo.findData(plot.get("axis"))))
+            self.fit_high_left_check.setChecked(plot.get("high_left", False))
+            if plot.get("image_size"):
+                width, height = plot["image_size"]
+                self.fit_image_size.use_default_check.setChecked(False)
+                self.fit_image_size.width_spin.setValue(width)
+                self.fit_image_size.height_spin.setValue(height)
+            self._preview_colors = plot.get("colors", {})
+        finally:
+            self._updating_ui = False
+        self._refresh_nonres_parameter_table()
+        self._invalidate_fit("已载入项目拟合设置")
+        self._update_action_states()
+
+    def _export_saved_fit(self, mode):
+        from functools import partial
+        from gui.project_manager.analysis_binding import write_fit_export
+
+        binding = self.project_analysis
+        version = binding.versions.get("fit")
+        if not version:
+            binding.report("请先生成拟合结果或打开历史版本。")
+            return
+        export_excel = self.export_fit_excel_check.isChecked()
+        export_images = self.export_fit_images_check.isChecked() or binding.output_settings["fit"][0].isChecked()
+        export_json = self.export_fit_json_check.isChecked()
+        if not any((export_excel, export_images, export_json)) and not binding.extra_output("fit"):
+            binding.report("请至少勾选一种拟合输出内容。")
+            return
+        service = binding.data.analysis
+        payload = service.load(version)
+        settings = service.snapshot(version)
+        plot = self._project_fit_plot_settings()
+        writer = partial(write_fit_export, result=payload["result"], records=payload["records"], config=settings["config"],
+                         options={"figure_size": plot["image_size"], "x_axis_mode": plot["axis"],
+                                  "high_wavenumber_on_left": plot["high_left"], "line_colors": plot["colors"],
+                                  "export_excel": export_excel, "export_images": export_images, "export_json": export_json})
+        binding.export("fit", [version], writer if any((export_excel, export_images, export_json)) else None, mode)
+
+    def restore_analysis(self, row, settings, payload, sources, *, mode):
+        binding = self.project_analysis
+        if row["kind"] == "chi2":
+            self._restore_chi2_configuration(payload["inputs"], settings)
+            if mode == "view":
+                version = row["version_id"]
+                binding.versions["chi2"] = version
+                for index, record in enumerate(payload["records"]):
+                    record.metadata["analysis_source"] = {"professional": version,
+                                                          "locator": {"index": index, "channel": record.channel}}
+                self._show_chi2_results(payload["records"])
+        else:
+            result = payload["result"]
+            config = settings["config"]
+            if mode == "initial":
+                config = self._optimized_initials(config, result)
+            self._restore_fit_configuration(payload["records"], config, settings.get("plot", {}))
+            base = next((source["professional"] for source in sources if source["role"] == "initial_model"), None)
+            binding.initial_version = row["version_id"] if mode == "initial" else base
+            if mode == "view":
+                binding.versions["fit"] = row["version_id"]
+                self.fit_result = result
+                self.fit_config = config
+                self.fit_valid = True
+                self._populate_fit_results()
+                self._draw_fit_preview()
+                self._update_action_states()
+        self.log_panel.append(f"已载入项目分析记录 · {row['version_id']}")
+
+    def capture_analysis_draft(self, *, prepare=True):
+        service = self.project_analysis.data.analysis
+        draft = {}
+        selected = self._selected_spectrum_rows()
+        if selected:
+            specs = self._collect_reference_specs(silent=True)
+            references = []
+            for index in selected:
+                spec = specs[index]
+                if prepare and spec.mode == "excel" and spec.excel_path is not None:
+                    from dataclasses import replace
+                    identifier = service.register_workbook(spec.excel_path, "chi2_reference")
+                    path, _ = service.data.spectra.workbook_path(identifier)
+                    spec = replace(spec, excel_path=path)
+                references.append(spec)
+            draft["chi2"] = {
+                "sources": [service._source(self.spectrum_records[index], "spectrum") for index in selected],
+                "settings": {"labels": [self.spectrum_table.item(index, 1).text() for index in selected],
+                             "default_nir": self.default_nir, "reference_specs": references,
+                             "plot": self._project_chi2_plot_settings()},
+            }
+        from gui.project_manager.analysis_forms import capture
+        draft.update(capture(self,service._source))
+        try: snapshot=self._collect_fit_config() if self._selected_fit_rows() else None
+        except (ValueError,IndexError,TypeError):snapshot=None # partial or invalid user text is preserved above
+        if snapshot:
+            records, config = snapshot
+            draft["fit"] = {"sources": [service._source(record, "chi2_channel") for record in records],
+                            "labels": [record.channel for record in records], "config": config,
+                            "initial_version": self.project_analysis.initial_version,
+                            "plot": self._project_fit_plot_settings()}
+        if prepare and not draft:
+            raise ValueError("请先载入实验光谱或拟合数据。")
+        draft["workflow_errors"]=dict(self.project_analysis.workflow_errors)
+        draft["versions"]=dict(self.project_analysis.versions)
+        return draft
+
+    def restore_analysis_draft(self, draft):
+        service = self.project_analysis.data.analysis
+        from gui.project_manager.analysis_forms import restore_chi,restore_fit
+        if "raw_chi2" in draft:restore_chi(self,service,draft["raw_chi2"])
+        elif "chi2" in draft:
+            data = draft["chi2"]
+            self._restore_chi2_configuration(service.resolve_sources(data["sources"], "spectra"), data["settings"])
+        else:self._clear_spectra(confirmed=True)
+        if "raw_fit" in draft:restore_fit(self,service,draft["raw_fit"])
+        elif "fit" in draft:
+            data = draft["fit"]
+            records = service.resolve_sources(data["sources"], "chi2")
+            for record, label in zip(records, data["labels"], strict=True):
+                record.channel = label
+            self._restore_fit_configuration(records, data["config"], data["plot"])
+            self.project_analysis.initial_version = data["initial_version"]
+        else:self._clear_fit_data(confirmed=True);self.project_analysis.initial_version=None
+        self.project_analysis.workflow_errors=dict(draft.get("workflow_errors",{}))
+        for kind,version in draft.get("versions",{}).items():
+            payload=service.load(version)
+            if kind=="chi2":
+                records=payload["records"]
+                for i,r in enumerate(records):r.metadata["analysis_source"]={"professional":version,"locator":{"index":i,"channel":r.channel}}
+                self._show_chi2_results(records)
+            elif kind=="fit":
+                self.fit_result=payload["result"];self.fit_config=service.snapshot(version)["config"];self.fit_valid=True;self._populate_fit_results();self._draw_fit_preview()
+            self.project_analysis.versions[kind]=version

@@ -128,10 +128,9 @@ class KinesisService:
 
     def shutdown(self, wait=True, timeout=3.0):
         with self._shutdown_lock:
-            if self._shutdown_requested:
-                return
-            self._shutdown_requested = True
-            self._queue.put(self._STOP_SENTINEL)
+            if not self._shutdown_requested:
+                self._shutdown_requested = True
+                self._queue.put(self._STOP_SENTINEL)
 
         if wait and threading.get_ident() != self._worker_ident:
             self._thread.join(timeout=float(timeout))

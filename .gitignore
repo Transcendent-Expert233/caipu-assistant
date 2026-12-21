@@ -1,68 +1,23 @@
-# Python cache / environments
 __pycache__/
 *.py[cod]
-*.pyo
-*.pyd
 .venv/
 venv/
-env/
-.conda/
-
-# IDE / OS
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-desktop.ini
-
-# Runtime configuration (may contain local paths, device serial numbers, experiment defaults)
-config/app_config.json
-config/naming_tags.json
-
-# Runtime logs / diagnostics
-logs/
-*.log
-*.trace
-*.dmp
-
-# Build outputs
 build/
 dist/
 *.spec
 *.exe
-*.msi
-
-# Experiment and analysis data
+*.dll
+config/app_config.json
+config/naming_tags.json
+config/*.bak*
+*.db
+*.db-wal
+*.db-shm
 *.spe
-acquisition_manifest.csv
-processing_results*.xlsx
-peak_search_results*.xlsx
-sample_effective_chi2*.xlsx
-*_fit_results*.xlsx
-*_fit_settings*.json
-outputs/
-output/
-exports/
-data/
-
-# Temporary files
-~$*
-*.tmp
-*.bak
-
-# Secrets / local environment overrides
-.env
-.env.*
-secrets.*
-*.key
-*.pem
-
-# Test/cache tools
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-
-# Local archives
+*.SPE
+*.xlsx
+*.xls
+*.log
 *.zip
-*.7z
-*.rar
+.vscode/
+.idea/

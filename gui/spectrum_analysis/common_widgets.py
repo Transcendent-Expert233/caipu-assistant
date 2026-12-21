@@ -21,16 +21,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.widgets import theme
 from gui.widgets.table_layout import configure_scrollable_table, configure_table_scrollbars
 from gui.widgets.button_styles import (
-    PRIMARY_ACTION_BUTTON_STYLE,
-    style_primary_action_button,
+    style_workflow_export_button,
     style_workflow_skip_button,
 )
 
 from gui.widgets.file_dialogs import get_existing_directory
 
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from gui.widgets.plot_canvas import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
 from gui.widgets.matplotlib_toolbar import SvgPreferredNavigationToolbar
@@ -45,12 +45,11 @@ from gui.widgets.no_wheel_spinbox import (
 
 
 # Backward-compatible name; primary actions and exports now share one style source.
-EXPORT_BUTTON_STYLE = PRIMARY_ACTION_BUTTON_STYLE
 
 
 STAGE_DISPLAY_NAMES = {
     "imported": "SPE 已载入",
-    "imported_excel": "Excel 原始数据",
+    "imported_excel": "Excel · 处理阶段未知",
     "cosmic_cleaned": "宇宙射线去除",
     "cosmic_time_normalized": "宇宙射线去除、时间归一化与帧平均",
     "excluded_no_valid_frames": "无有效帧（已排除）",
@@ -103,7 +102,7 @@ def workflow_source_text(records, source_mode=None, input_stage=""):
 def set_skip_button_state(button, step_name, processed=False, next_name="下一步"):
     """统一可选处理步骤的跳过按钮文案、说明和橙色样式。"""
     if processed:
-        button.setText("放弃本步骤")
+        button.setText("放弃并跳过")
         button.setToolTip(
             f"放弃本次已经生成的{step_name}结果，改用处理前数据进入{next_name}。"
         )
@@ -127,9 +126,7 @@ PROCESSING_STAGE_ORDER = {
 
 
 def style_export_button(button):
-    """兼容旧调用；导出按钮复用全工程统一的主要操作按钮样式。"""
-
-    style_primary_action_button(button)
+    style_workflow_export_button(button)
 
 
 def processing_stage(record):
@@ -169,6 +166,11 @@ def session_revision(session):
     )
 
 
+def explicit_project_input(page):
+    binding = getattr(page.session, "project_processing", None)
+    return binding is not None and binding.explicit_page is page
+
+
 def session_stage_is_ready(
     parent_widget,
     session,
@@ -180,6 +182,8 @@ def session_stage_is_ready(
 ):
     """检查当前流程阶段是否适合作为指定分析步骤的输入。"""
 
+    if explicit_project_input(parent_widget):
+        return True
     current_stage = str(session.settings.get("current_stage", "") or "")
     if session.current_records and stage_rank(current_stage) < stage_rank(minimum_stage):
         QMessageBox.warning(
@@ -652,10 +656,9 @@ class SpectrumPreviewToolbar(SvgPreferredNavigationToolbar):
     def __init__(self, canvas, parent, reset_callback):
         self._reset_callback = reset_callback
         super().__init__(canvas, parent)
-        for action in self.actions():
-            description = f"{action.text()} {action.toolTip()}".casefold()
-            if "customize" in description or "edit axis, curve and image parameters" in description:
-                self.removeAction(action)
+        action = self._actions.pop("edit_parameters", None)
+        if action is not None:
+            self.removeAction(action)
 
     def home(self, *args):
         if callable(self._reset_callback):
@@ -677,6 +680,7 @@ class SpectrumPreviewWidget(QWidget):
     def __init__(self, parent=None, *, default_aspect_ratio=10.0 / 4.4):
         super().__init__(parent)
         configure_matplotlib_chinese()
+        self._theme = False
         self._data_key = None
         self._full_ranges = None
         self._setting_controls = False
@@ -703,8 +707,8 @@ class SpectrumPreviewWidget(QWidget):
         self.reset_range_button = QPushButton("恢复当前谱完整范围")
         self.reset_range_button.setToolTip("将预览 X/Y 范围恢复为当前预览数据的完整有限值范围。")
         axis_row.addWidget(self.reset_range_button)
-        axis_row.addSpacing(12)
-        axis_row.addWidget(QLabel("绘图宽高比："))
+        aspect_row = QHBoxLayout()
+        aspect_row.addWidget(QLabel("绘图宽高比："))
         self.aspect_spin = NoWheelDoubleSpinBox()
         self.aspect_spin.setRange(0.7, 4.0)
         self.aspect_spin.setDecimals(3)
@@ -713,9 +717,10 @@ class SpectrumPreviewWidget(QWidget):
         self.aspect_spin.setToolTip(
             "调整实时预览画布的宽/高比例；只改变预览布局，不影响数据和导出图尺寸。"
         )
-        axis_row.addWidget(self.aspect_spin)
-        axis_row.addStretch(1)
-        layout.addLayout(axis_row)
+        aspect_row.addWidget(self.aspect_spin)
+        aspect_row.addStretch(1)
+        self._preview_axis_row = theme.ResponsiveRows(axis_row, aspect_row, wrap=False, spacing=12)
+        layout.addWidget(self._preview_axis_row)
 
         range_row = QHBoxLayout()
         range_row.addWidget(QLabel("X 下限："))
@@ -724,15 +729,16 @@ class SpectrumPreviewWidget(QWidget):
         range_row.addWidget(QLabel("X 上限："))
         self.x_upper_spin = self._make_range_spin(1800.0, decimals=2, width=145)
         range_row.addWidget(self.x_upper_spin)
-        range_row.addSpacing(12)
-        range_row.addWidget(QLabel("Y 下限："))
+        y_range_row = QHBoxLayout()
+        y_range_row.addWidget(QLabel("Y 下限："))
         self.y_lower_spin = self._make_range_spin(0.0, decimals=3, width=145, single_step=0.1)
-        range_row.addWidget(self.y_lower_spin)
-        range_row.addWidget(QLabel("Y 上限："))
+        y_range_row.addWidget(self.y_lower_spin)
+        y_range_row.addWidget(QLabel("Y 上限："))
         self.y_upper_spin = self._make_range_spin(1.0, decimals=3, width=145, single_step=0.1)
-        range_row.addWidget(self.y_upper_spin)
-        range_row.addStretch(1)
-        layout.addLayout(range_row)
+        y_range_row.addWidget(self.y_upper_spin)
+        y_range_row.addStretch(1)
+        self._preview_range_row = theme.ResponsiveRows(range_row, y_range_row, wrap=False, spacing=12)
+        layout.addWidget(self._preview_range_row)
 
         self.status_label = QLabel("载入数据后可实时预览。")
         self.status_label.setWordWrap(True)
@@ -770,11 +776,11 @@ class SpectrumPreviewWidget(QWidget):
 
     def set_scroll_area(self, scroll_area):
         self._scroll_area = scroll_area
-        QTimer.singleShot(0, self.update_canvas_size)
+        QTimer.singleShot(0, self, self.update_canvas_size)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        QTimer.singleShot(0, self.update_canvas_size)
+        QTimer.singleShot(0, self, self.update_canvas_size)
 
     def update_canvas_size(self, *_args):
         viewport_width = 0
@@ -783,22 +789,26 @@ class SpectrumPreviewWidget(QWidget):
                 viewport_width = int(self._scroll_area.viewport().width())
             except Exception:
                 viewport_width = 0
+        minimum_width = 420 if self._theme else 560
         available_width = max(
-            560,
+            minimum_width,
             viewport_width - 70 if viewport_width > 0 else int(self.width()) - 40,
         )
-        canvas_width = max(560, min(1000, available_width))
+        canvas_width = min(1000, available_width)
         ratio = max(0.7, float(self.aspect_spin.value()))
         canvas_height = max(180, min(1000, int(round(canvas_width / ratio))))
         self.canvas.setFixedSize(canvas_width, canvas_height)
         self.canvas.updateGeometry()
-        QTimer.singleShot(0, self._sync_figure_size)
+        QTimer.singleShot(0, self, self._sync_figure_size)
 
     def _sync_figure_size(self):
         width = max(1, int(self.canvas.width()))
         height = max(1, int(self.canvas.height()))
         dpi = float(self.figure.get_dpi() or 100.0)
-        target = (width / dpi, height / dpi)
+        # Qt reports logical pixels. The Matplotlib renderer uses physical
+        # pixels once the canvas belongs to a scaled screen.
+        pixel_ratio = self.canvas.device_pixel_ratio if self._theme else 1
+        target = (width * pixel_ratio / dpi, height * pixel_ratio / dpi)
         current = tuple(float(value) for value in self.figure.get_size_inches())
         if abs(current[0] - target[0]) > 1e-6 or abs(current[1] - target[1]) > 1e-6:
             self.figure.set_size_inches(*target, forward=False)
@@ -920,6 +930,15 @@ class SpectrumPreviewWidget(QWidget):
         self.toolbar.update()
         self.canvas.draw_idle()
 
+    def apply_theme(self):
+        self._theme = True
+        self._preview_axis_row.enable_wrapping()
+        self._preview_range_row.enable_wrapping()
+        self.update_canvas_size()
+        self.status_label.setStyleSheet("")
+        theme.set_status(self.status_label, "info")
+        self.figure.set_facecolor(theme.color("surface"))
+
     def set_plot_data(
         self,
         x,
@@ -930,6 +949,7 @@ class SpectrumPreviewWidget(QWidget):
         status="",
         data_key=None,
         force_reset_range=False,
+        draw_annotations=None,
     ):
         """绘制完整数组；x/y 范围只设置 Axes limits，不筛选任何数据点。"""
         x_values = np.asarray(x, dtype=float).reshape(-1)
@@ -972,15 +992,27 @@ class SpectrumPreviewWidget(QWidget):
                 if key not in {"y"}
             }
             axis.plot(x_values, item["y"], **plot_kwargs)
+        if draw_annotations is not None:
+            draw_annotations(axis)
         axis.set_xlabel(str(xlabel))
         axis.set_ylabel(str(ylabel))
-        axis.grid(True, alpha=0.22)
+        if self._theme:
+            axis_color = theme.color("plot_axis")
+            axis.set_facecolor(theme.color("surface"))
+            axis.tick_params(colors=axis_color)
+            axis.xaxis.label.set_color(axis_color)
+            axis.yaxis.label.set_color(axis_color)
+            for spine in axis.spines.values():
+                spine.set_color(theme.color("control_border"))
+            axis.grid(True, color=theme.color("plot_grid"), linewidth=0.75)
+        else:
+            axis.grid(True, alpha=0.22)
         if any(item.get("label") for item in prepared_series):
             axis.legend(loc="best")
         self._apply_axis_limits()
         axis.callbacks.connect("xlim_changed", self._on_axes_limits_changed)
         axis.callbacks.connect("ylim_changed", self._on_axes_limits_changed)
-        self.figure.tight_layout()
+        self.figure.set_layout_engine("tight")
         self.toolbar.update()
         self.canvas.draw_idle()
         self.status_label.setText(str(status or "实时预览。"))
@@ -1213,58 +1245,104 @@ class ExperimentTypeQuickSelector(QWidget):
         self.selection_requested.emit(selected)
 
 
-class RecordListWidget(QListWidget):
-    """用 SpectrumRecord 作为 UserRole 数据的选择列表。"""
+class RecordListWidget(QTableWidget):
+    """Shared source table. Each checkbox retains its actual SpectrumRecord."""
+
+    def __init__(self, parent=None):
+        super().__init__(0, 5, parent)
+        self.setHorizontalHeaderLabels(["使用", "名称", "实验类型", "处理阶段", "状态"])
+        configure_scrollable_table(self, {0: 58, 1: 300, 2: 150, 3: 190, 4: 90}, no_elide_columns=(1,))
+        self._input_order = {}
+        self._sort_column = None
+        self._sort_ascending = True
+        self.horizontalHeader().setSectionsClickable(True)
+        self.horizontalHeader().sectionClicked.connect(self._sort_source_rows)
+
+    def _sort_source_rows(self, column):
+        if column == 0:
+            return
+        self._sort_ascending = not self._sort_ascending if self._sort_column == column else True
+        self._sort_column = column
+        order = Qt.SortOrder.AscendingOrder if self._sort_ascending else Qt.SortOrder.DescendingOrder
+        self.sortItems(column, order)
+        self.horizontalHeader().setSortIndicator(column, order)
+
+    def clear(self):
+        self.setRowCount(0)
+        self._input_order = {}
 
     def set_records(self, records, checkable=False):
-        self.clear()
-        for record in records:
-            item = QListWidgetItem(record.display_name)
-            item.setData(Qt.ItemDataRole.UserRole, record)
-            if checkable:
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(Qt.CheckState.Checked)
-            self.addItem(item)
+        from application.project_catalog import category_label
+        from gui.widgets.action_icons import icon
+        records = list(records)
+        self._input_order = {id(record): index for index, record in enumerate(records)}
+        previous = self.blockSignals(True)
+        sorting = self.isSortingEnabled()
+        self.setSortingEnabled(False)
+        try:
+            self.setRowCount(len(records))
+            for row, record in enumerate(records):
+                stage = processing_stage(record)
+                category = category_label({"kind": "spectrum" if stage in {"raw", "imported"} else "processing", "stage": stage})
+                if stage in {"unknown", "imported_excel", ""}:
+                    category = "导入光谱（处理阶段未知）"
+                number = record_experiment_type_number(record)
+                for column, value in enumerate(("", record.display_name, str((record.metadata or {}).get("experiment_type_name") or number) if number is not None else "未归属", category, "可用" if record.is_valid else "需核查")):
+                    item = QTableWidgetItem(value)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    item.setToolTip(value)
+                    if column == 0:
+                        item.setData(Qt.ItemDataRole.UserRole, record)
+                        if checkable:
+                            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                            item.setCheckState(Qt.CheckState.Checked)
+                    if column == 1:
+                        item.setIcon(icon("file_spe" if stage in {"raw", "imported"} else "processing_result"))
+                    self.setItem(row, column, item)
+            if self._sort_column is not None:
+                order = Qt.SortOrder.AscendingOrder if self._sort_ascending else Qt.SortOrder.DescendingOrder
+                self.sortItems(self._sort_column, order)
+        finally:
+            self.setSortingEnabled(sorting)
+            self.blockSignals(previous)
 
     def selected_records(self):
-        return [item.data(Qt.ItemDataRole.UserRole) for item in self.selectedItems()]
+        return [self.item(row, 0).data(Qt.ItemDataRole.UserRole) for row in sorted({item.row() for item in self.selectedItems()})]
 
     def checked_records(self):
-        records = []
-        for index in range(self.count()):
-            item = self.item(index)
-            if item.checkState() == Qt.CheckState.Checked:
-                records.append(item.data(Qt.ItemDataRole.UserRole))
-        return records
+        records = [self.item(row, 0).data(Qt.ItemDataRole.UserRole) for row in range(self.rowCount())
+                   if self.item(row, 0).checkState() == Qt.CheckState.Checked]
+        return sorted(records, key=lambda record: self._input_order.get(id(record), len(self._input_order)))
 
     def set_all_checked(self, checked=True):
-        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-        for index in range(self.count()):
-            item = self.item(index)
-            if item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
-                item.setCheckState(state)
-
-    def set_checked_experiment_types(self, type_numbers):
-        """只勾选属于指定实验类型的记录，并返回勾选数量。"""
-
-        selected_types = {int(value) for value in (type_numbers or set())}
         previous = self.blockSignals(True)
-        selected_count = 0
+        changed = None
         try:
-            for index in range(self.count()):
-                item = self.item(index)
-                if not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
-                    continue
-                record = item.data(Qt.ItemDataRole.UserRole)
-                checked = record_experiment_type_number(record) in selected_types
-                item.setCheckState(
-                    Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-                )
-                if checked:
-                    selected_count += 1
+            state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            for row in range(self.rowCount()):
+                item = self.item(row, 0)
+                if item.flags() & Qt.ItemFlag.ItemIsUserCheckable and item.checkState() != state:
+                    item.setCheckState(state)
+                    changed = item
         finally:
             self.blockSignals(previous)
-        return selected_count
+        if changed is not None and not previous:
+            self.itemChanged.emit(changed)
+
+    def set_checked_experiment_types(self, type_numbers):
+        selected_types = {int(value) for value in (type_numbers or set())}
+        previous = self.blockSignals(True)
+        total = 0
+        try:
+            for row in range(self.rowCount()):
+                item = self.item(row, 0)
+                if item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                    checked = record_experiment_type_number(item.data(Qt.ItemDataRole.UserRole)) in selected_types
+                    item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+                    total += int(checked)
+        finally:
+            self.blockSignals(previous)
+        return total
 
 
 class MetadataConflictDialogTable(QTableWidget):
@@ -1282,16 +1360,21 @@ class MetadataConflictDialogTable(QTableWidget):
             "文件名列保留完整文本；其他较长单元格可通过悬停查看完整内容。"
         )
 
-    def set_records(self, records):
+    def set_records(self, records, *, conflicts_only=True):
         rows = []
+        records = list(records)
+        conflict_files = 0
+        conflict_items = 0
         for record in records:
+            start = len(rows)
+            count = len(record.conflicts)
             for conflict in record.conflicts:
                 rows.append((record, conflict))
             metadata = record.metadata or {}
             has_nir_conflict_row = any(conflict.field == "nir_wavelength_nm" for conflict in record.conflicts)
-            if (not has_nir_conflict_row) and any(metadata.get(key) is not None for key in (
+            if not has_nir_conflict_row and (metadata.get("nir_wavelength_conflict") or any(metadata.get(key) is not None for key in (
                 "nir_wavelength_spe_nm", "nir_wavelength_json_nm", "nir_wavelength_manifest_nm", "nir_wavelength_nm"
-            )):
+            ))):
                 from processing.spectrum_models import MetadataConflict
                 if metadata.get("nir_wavelength_conflict"):
                     status = "Laser Line 来源不一致"
@@ -1304,7 +1387,10 @@ class MetadataConflictDialogTable(QTableWidget):
                     status = "Laser Line 来源一致"
                 if metadata.get("nir_wavelength_manual_override"):
                     status += "；当前分析已手动覆盖"
-                rows.append((record, MetadataConflict(
+                if metadata.get("nir_wavelength_conflict"):
+                    count += 1
+                if not conflicts_only or metadata.get("nir_wavelength_conflict"):
+                    rows.append((record, MetadataConflict(
                     field="nir_wavelength_nm",
                     spe_value=metadata.get("nir_wavelength_spe_nm"),
                     json_value=metadata.get("nir_wavelength_json_nm"),
@@ -1312,9 +1398,20 @@ class MetadataConflictDialogTable(QTableWidget):
                     chosen_value=metadata.get("nir_wavelength_nm"),
                     message=f"{status}；采用来源：{metadata_display_value('nir_wavelength_source', metadata.get('nir_wavelength_source', ''))}"
                 )))
+            if not conflicts_only and len(rows) == start:
+                from processing.spectrum_models import MetadataConflict
+                rows.append((record, MetadataConflict(field="", message="无额外检查记录")))
+            conflict_files += int(count > 0)
+            conflict_items += count
+        self.summary = (len(records), conflict_files, conflict_items)
         self.setColumnCount(len(self.HEADERS))
         self.setHorizontalHeaderLabels(self.HEADERS)
-        self.setRowCount(len(rows))
+        self.clearContents()
+        self.setRowCount(len(rows) or 1)
+        self.clearSpans()
+        if not rows:
+            self.setSpan(0, 0, 1, self.columnCount())
+            self.setItem(0, 0, QTableWidgetItem("未发现元数据冲突" if conflicts_only else "无检查记录"))
         for row, (record, conflict) in enumerate(rows):
             values = [
                 record.display_name,

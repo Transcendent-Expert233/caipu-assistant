@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+from gui.spectrum_analysis.step_feedback import show_feedback, show_preview, start_step_task
+from gui.widgets import theme
 from gui.widgets.button_styles import (
     style_primary_action_button,
     style_workflow_continue_button,
@@ -23,7 +25,6 @@ from gui.widgets.ui_layouts import (
     add_labeled_widget_row,
     add_output_action_row,
     add_workflow_action_row,
-    apply_group_box_style,
     create_export_settings_layout,
 )
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -45,6 +46,11 @@ from PySide6.QtWidgets import (
 from gui.widgets.file_dialogs import get_open_file_names, get_existing_directory
 
 from gui.spectrum_analysis.analysis_worker import start_analysis_task
+from gui.spectrum_analysis.project_export_actions import export_failed, has_extra_output, pick_export_parent, project_export_call
+from gui.spectrum_analysis.project_runs import effective_preview_parameters, show_saved_record
+from gui.spectrum_analysis.project_runs import (
+    accept_project_batch, can_start_project_step, project_call, project_skip, result_payload,
+)
 from gui.spectrum_analysis.common_widgets import (
     ExperimentTypeQuickSelector,
     ImageExportSizeWidget,
@@ -58,6 +64,7 @@ from gui.spectrum_analysis.common_widgets import (
     filter_new_import_paths,
     set_uniform_button_width,
     split_records_before_stage,
+    explicit_project_input,
     records_stage,
     workflow_source_text,
     set_skip_button_state,
@@ -96,6 +103,8 @@ def _load_reference_excels(paths, progress=None):
 
 def _reference_normalize_task(samples, reference, threshold, progress=None):
     output = []
+    from processing.scan_basis import KEY, encode, infer, ratio, reference_id
+    denominator, identifier = infer(reference.metadata), reference_id(reference)
     used_thresholds = []
     total = len(samples)
     for index, sample in enumerate(samples, start=1):
@@ -114,6 +123,7 @@ def _reference_normalize_task(samples, reference, threshold, progress=None):
                 result,
                 "reference_normalized",
                 {
+                    KEY: encode(ratio(infer(sample.metadata), denominator, identifier)),
                     "reference_spectrum": reference.display_name,
                     "reference_zero_threshold": used,
                 },
@@ -208,10 +218,6 @@ class ReferencePage(QWidget):
         self._build_ui()
         self._connect_signals()
 
-    @staticmethod
-    def _style_group(group):
-        apply_group_box_style(group)
-
     def _build_ui(self):
         configure_matplotlib_chinese()
         outer = QVBoxLayout(self)
@@ -231,11 +237,11 @@ class ReferencePage(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         source_group = QGroupBox("A. 选择数据来源")
-        self._style_group(source_group)
         source_layout = QVBoxLayout(source_group)
         source_layout.setSpacing(6)
         self.refresh_button = QPushButton("载入当前流程结果")
         self.import_button = QPushButton("读取处理结果 Excel")
+        theme.style_button(self.import_button, "auxiliary")
         self.clear_button = QPushButton("清空本页数据")
         set_uniform_button_width(self.refresh_button, self.import_button, self.clear_button)
         self.refresh_button.setToolTip("载入第三阶段光谱平滑与缩放结果；若该阶段被跳过，则载入前一阶段传递的当前结果。")
@@ -273,7 +279,6 @@ class ReferencePage(QWidget):
         layout.addWidget(source_group)
 
         setting_group = QGroupBox("B. 参考样品归一化设置与实时预览")
-        self._style_group(setting_group)
         setting_layout = QVBoxLayout(setting_group)
 
         threshold_row = QHBoxLayout()
@@ -322,7 +327,6 @@ class ReferencePage(QWidget):
         layout.addWidget(setting_group)
 
         output_group = QGroupBox("C. 输出与后续步骤")
-        self._style_group(output_group)
         output_layout = create_export_settings_layout(output_group)
         self.plot_range = PlotRangeWidget(include_y_range=True)
         # 参考样品归一化默认使用与预览一致的手动 X/Y 范围。
@@ -361,8 +365,9 @@ class ReferencePage(QWidget):
         self.next_button = QPushButton("继续区间寻峰")
         self.next_button.setEnabled(False)
         style_workflow_continue_button(self.next_button)
-        self.result_state_label = QLabel("当前结果：尚未执行参考样品归一化")
-        self.result_state_label.setStyleSheet("color:#555555;")
+        self.result_state_label = QLabel()
+        self.result_state_label.setWordWrap(True)
+        show_feedback(self.result_state_label, "idle", "尚未执行")
         output_layout.addWidget(self.result_state_label)
         add_workflow_action_row(
             output_layout,
@@ -407,7 +412,8 @@ class ReferencePage(QWidget):
         self.process_button.clicked.connect(self._process)
         self.export_button.clicked.connect(self._export)
         self.skip_button.clicked.connect(self._skip)
-        self.next_button.clicked.connect(lambda _checked=False: self.request_next_page.emit())
+        from .project_export_actions import confirm_step
+        self.next_button.clicked.connect(lambda _checked=False: confirm_step(self) and self.request_next_page.emit())
 
     def _on_threshold_mode_changed(self, checked):
         self.threshold_spin.setEnabled(not checked)
@@ -419,9 +425,17 @@ class ReferencePage(QWidget):
     def _current_threshold(self):
         return None if self.auto_threshold_check.isChecked() else float(self.threshold_spin.value())
 
+    def show_saved_project_results(self, records):
+        self._saved_preview_records = tuple(records)
+        self.records = list(records)
+        self._refresh_views()
+        self._schedule_preview()
+
     def _update_preview(self):
         sample = self.preview_combo.currentData()
         reference = self.reference_combo.currentData()
+        if self._result_valid and show_saved_record(self, sample):
+            return
         axis_mode, high_left = self.preview_widget.axis_display()
         if sample is None or reference is None:
             self.preview_widget.clear("载入数据并选择参考样品谱后可实时预览。")
@@ -432,12 +446,15 @@ class ReferencePage(QWidget):
             self.preview_widget.clear("当前样品谱或参考谱没有可用于预览的数据。")
             return
         try:
+            settings = effective_preview_parameters(
+                self, "reference_normalized", sample, {"threshold": self._current_threshold()}
+            )
             normalized, used_threshold = divide_by_reference(
                 sample.ir_wavenumber_cm,
                 sample_values,
                 reference.ir_wavenumber_cm,
                 reference_values,
-                threshold=self._current_threshold(),
+                threshold=settings["threshold"],
             )
             x = np.asarray(
                 spectrum_display_axis(
@@ -473,6 +490,7 @@ class ReferencePage(QWidget):
             ),
             data_key=range_key,
         )
+        show_preview(self.result_state_label)
 
     def _input_records(self):
         return [
@@ -480,23 +498,23 @@ class ReferencePage(QWidget):
             if record.is_valid and record.spectrum_for_stage() is not None
         ]
 
-    def _set_result_valid(self, valid):
+    def _set_result_valid(self, valid, *, feedback=True):
         self._result_valid = bool(valid)
         self.export_button.setEnabled(self._result_valid)
         self.next_button.setEnabled(self._result_valid)
         set_skip_button_state(
             self.skip_button, "参考样品归一化", processed=self._result_valid, next_name="区间寻峰"
         )
-        if hasattr(self, "result_state_label"):
-            self.result_state_label.setText(
-                "当前结果：✓ 参考样品归一化结果有效" if self._result_valid else "当前结果：尚未执行参考样品归一化"
-            )
-            self.result_state_label.setStyleSheet(
-                "color:#2e7d32;font-weight:bold;" if self._result_valid else "color:#555555;"
-            )
+        if feedback and hasattr(self, "result_state_label"):
+            show_feedback(self.result_state_label, "success" if self._result_valid else "idle",
+                          "已完成" if self._result_valid else "尚未执行")
 
     def _mark_result_dirty(self, *_args):
-        if self._suspend_dirty or not self._result_valid:
+        if self._suspend_dirty:
+            return
+        if not self._result_valid:
+            if self.result_state_label.property("caipuStepState") in {"error", "preview"}:
+                show_feedback(self.result_state_label, "idle", "尚未执行")
             return
         records = self._input_records()
         input_stage = records_stage(
@@ -506,8 +524,7 @@ class ReferencePage(QWidget):
             "reference_normalized", records, input_stage=input_stage
         )
         self._set_result_valid(False)
-        self.result_state_label.setText("当前结果：⚠ 参考谱、阈值或被除数选择已修改，需要重新执行")
-        self.result_state_label.setStyleSheet("color:#ef6c00;font-weight:bold;")
+        show_feedback(self.result_state_label, "attention", "输入或参数已变更 · 待重新执行")
         self.records_changed.emit()
         self.log_panel.append("参考谱、阈值或被除数选择已修改，参考归一化结果已重置，请重新执行。")
 
@@ -541,7 +558,8 @@ class ReferencePage(QWidget):
         if not confirm_replace_loaded_data(self, self.records, self.imported_excel_paths, "当前分析结果"):
             return
         records = [record for record in self.session.current_records if record.is_valid and record.spectrum_for_stage() is not None]
-        accepted, rejected = split_records_before_stage(records, "reference_normalized")
+        accepted, rejected = ((records, []) if explicit_project_input(self)
+                              else split_records_before_stage(records, "reference_normalized"))
         if rejected:
             QMessageBox.warning(self, "部分数据阶段不适用", f"有 {len(rejected)} 张光谱已经到达本步骤输出阶段或更后阶段，本页只载入其余可处理数据。")
         self.records = accepted
@@ -601,7 +619,7 @@ class ReferencePage(QWidget):
             list(paths),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "Excel 读取失败", message),
-            on_finished=lambda: self._set_result_valid(self._result_valid),
+            on_finished=lambda: self._set_result_valid(self._result_valid, feedback=False),
             progress_bar=self.progress,
             busy_widgets=(self.import_button, self.refresh_button, self.clear_button, self.process_button, self.export_button, self.next_button, self.skip_button),
         )
@@ -651,6 +669,8 @@ class ReferencePage(QWidget):
         self._mark_result_dirty()
 
     def _process(self):
+        if not can_start_project_step(self):
+            return
         samples = self.sample_list.checked_records()
         reference = self.reference_combo.currentData()
         if not samples:
@@ -677,6 +697,9 @@ class ReferencePage(QWidget):
                 self, self.log_panel, self.session, start_revision, "参考样品归一化"
             ):
                 return
+            if not accept_project_batch(self, result):
+                return
+            result = result_payload(result)
             output, used_thresholds = result
             if self._source_mode == "excel":
                 self.session.clear_pipeline_history()
@@ -690,15 +713,16 @@ class ReferencePage(QWidget):
                 )
             QMessageBox.information(self, "归一化完成", f"已生成 {len(output)} 张结果谱。")
 
-        start_analysis_task(
+        start_step_task(
             self,
-            _reference_normalize_task,
-            list(samples),
-            reference,
-            threshold,
+            *project_call(self, "reference_normalized", _reference_normalize_task,
+                list(samples),
+                reference,
+                threshold,
+            ),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "归一化失败", message),
-            on_finished=lambda: self._set_result_valid(self._result_valid),
+            on_finished=lambda: self._set_result_valid(self._result_valid, feedback=False),
             progress_bar=self.progress,
             busy_widgets=(
                 self.process_button, self.import_button, self.refresh_button, self.clear_button,
@@ -729,6 +753,8 @@ class ReferencePage(QWidget):
             ):
                 return
 
+        if not project_skip(self, "reference_normalized", records, records_stage(records)):
+            return
         if self._source_mode == "excel" and not had_result:
             self.session.clear_pipeline_history()
         pass_through_stage = records_stage(
@@ -782,7 +808,7 @@ class ReferencePage(QWidget):
         if not records:
             QMessageBox.warning(self, "没有结果", "请先完成参考样品归一化。")
             return None
-        if not self.export_processed_check.isChecked() and not self.export_plot_check.isChecked():
+        if not self.export_processed_check.isChecked() and not self.export_plot_check.isChecked() and not has_extra_output(self):
             QMessageBox.warning(self, "未选择导出内容", "请至少勾选‘处理结果 Excel’或‘处理后谱图’。")
             return None
         y_limits = self.plot_range.y_values()
@@ -792,7 +818,11 @@ class ReferencePage(QWidget):
             QMessageBox.warning(self, "纵坐标范围错误", "请保证导出图 Y 下限小于 Y 上限。")
             return None
 
-        if self.auto_export_check.isChecked():
+        if getattr(self.session, "project_processing", None) is not None:
+            parent = pick_export_parent(self)
+            if parent is None:
+                return None
+        elif self.auto_export_check.isChecked():
             parent = self._automatic_export_parent_or_prompt(records)
             if parent is None:
                 return None
@@ -823,21 +853,23 @@ class ReferencePage(QWidget):
             self.log_panel.append(f"参考归一化结果已输出：{result_path}")
             QMessageBox.information(self, "输出完成", str(result_path))
 
-        start_analysis_task(
+        start_step_task(
             self,
-            _export_reference_task,
-            records,
-            output,
-            limits,
-            y_limits,
-            high_left,
-            settings,
-            bool(self.export_processed_check.isChecked()),
-            bool(self.export_plot_check.isChecked()),
-            self.export_image_size.value(),
-            axis_mode,
+            *project_export_call(self, "reference_normalized", _export_reference_task,
+                records,
+                output,
+                limits,
+                y_limits,
+                high_left,
+                settings,
+                bool(self.export_processed_check.isChecked()),
+                bool(self.export_plot_check.isChecked()),
+                self.export_image_size.value(),
+                axis_mode,
+            ),
             on_result=on_result,
-            on_error=lambda message: QMessageBox.critical(self, "输出失败", message),
+            on_error=lambda message: export_failed(self, message),
+            exporting=True,
             progress_bar=self.progress,
             busy_widgets=(self.export_button, self.process_button),
         )

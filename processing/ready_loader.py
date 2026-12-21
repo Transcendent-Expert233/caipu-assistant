@@ -66,6 +66,7 @@ def load_ready_records(
             target_seconds=float(target_seconds),
         )
         record.metadata["processing_stage"] = "direct_spe_auto_processed"
+        record.metadata.pop("peak_intensity_basis", None)  # New measurement basis replaces any earlier scale.
         record.metadata["target_normalization_seconds"] = float(target_seconds)
         records.append(record)
     if progress:

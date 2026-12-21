@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# The LightField and Kinesis SDKs must be installed separately on the acquisition PC.
+pythonnet>=3.0.5,<4; sys_platform == "win32"

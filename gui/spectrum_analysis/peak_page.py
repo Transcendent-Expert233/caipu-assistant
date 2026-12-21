@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.spectrum_analysis.step_feedback import show_feedback, start_step_task
+from gui.widgets import theme
 from gui.widgets.button_styles import (
     style_primary_action_button,
     style_workflow_export_button,
@@ -41,12 +43,18 @@ from gui.widgets.scroll_layout import configure_page_scroll_area
 from gui.widgets.file_dialogs import get_open_file_names, get_existing_directory
 
 from gui.spectrum_analysis.analysis_worker import start_analysis_task
+from gui.spectrum_analysis.project_export_actions import export_failed, has_extra_output, pick_export_parent, project_export_call
+from gui.spectrum_analysis.project_runs import (
+    SavedBatch, accept_project_batch, can_start_project_step, effective_preview_parameters,
+    project_call, project_skip, result_payload,
+)
 from gui.spectrum_analysis.common_widgets import (
     ExperimentTypeQuickSelector,
     stage_display_name,
     ImageExportSizeWidget,
     PlotRangeWidget,
     RecordListWidget,
+    SpectrumPreviewWidget,
     choose_original_export_parent,
     confirm_clear_loaded_data,
     confirm_replace_loaded_data,
@@ -56,6 +64,7 @@ from gui.spectrum_analysis.common_widgets import (
     set_uniform_button_width,
     workflow_source_text,
     session_revision,
+    records_stage,
     session_stage_is_ready,
     accept_analysis_result_for_revision,
 )
@@ -65,21 +74,25 @@ from gui.widgets.ui_layouts import (
     add_labeled_widget_row,
     add_output_action_row,
     add_workflow_action_row,
-    apply_group_box_style,
     create_export_settings_layout,
 )
 from gui.widgets.log_panel import LogPanel
 from gui.widgets.no_wheel_spinbox import NoWheelComboBox
 from utils.output_paths import unique_timestamped_output_dir
-from processing.axis_conversion import display_range_to_ir_range, ir_wavenumber_to_sfg_wavelength
+from processing.axis_conversion import (
+    display_range_to_ir_range,
+    ir_wavenumber_to_sfg_wavelength,
+    spectrum_display_axis,
+)
 from processing.excel_io import load_records_from_excel
-from processing.plot_export import export_record_plots
+from processing.plot_export import draw_peak_annotations, export_record_plots, record_plot_key
+from processing.scan_basis import KEY as BASIS_KEY, encode as encode_basis, infer as intensity_basis
 from processing.spectrum_math import calculate_half_peak_area, find_highest_point
 
 
 def _record_peak_key(record) -> str:
     """区分不同目录/Excel 中 display_name 相同的光谱。"""
-    return f"{str(record.source_path)}\0{record.display_name}"
+    return record_plot_key(record)
 
 
 def _load_peak_input_excels(paths, progress=None):
@@ -125,6 +138,8 @@ def _peak_search_task(records, definitions, default_nir, calculate_half_area=Fal
                 "range_name": definition["name"],
                 "ir_lower": lower,
                 "ir_upper": upper,
+                BASIS_KEY: encode_basis(intensity_basis(record.metadata)),
+                "target_normalization_seconds": record.metadata.get("target_normalization_seconds", ""),
                 "processing_stage": record.metadata.get("processing_stage", ""),
                 "experiment_type_number": record.metadata.get("experiment_type_number", ""),
                 "round_number": record.metadata.get("round_number", ""),
@@ -214,12 +229,12 @@ def _peak_search_task(records, definitions, default_nir, calculate_half_area=Fal
 def _export_peak_task(
     records, peak_rows, peak_points, definitions, output, limits, high_left,
     export_plots=True, figure_size=None,
-    calculate_half_area=False, x_axis_mode="ir_wavenumber_cm", progress=None,
+    calculate_half_area=False, x_axis_mode="ir_wavenumber_cm", export_excel=True, progress=None,
 ):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
 
-    tasks = ["peak_results"]
+    tasks = ["peak_results"] if export_excel else []
     if export_plots:
         tasks.append("plots")
     tasks.append("settings")
@@ -249,8 +264,11 @@ def _export_peak_task(
     peak_columns.append("app_version")
     ordered = [column for column in peak_columns if column in dataframe.columns]
     ordered.extend(column for column in dataframe.columns if column not in ordered)
-    dataframe.to_excel(output / "peak_search_results.xlsx", index=False, columns=ordered)
-    current += 1
+    if export_excel:
+        dataframe.to_excel(output / "peak_search_results.xlsx", index=False, columns=ordered)
+        from processing.excel_guide import explain
+        explain(output / "peak_search_results.xlsx","区间寻峰","peak")
+        current += 1
 
     if export_plots:
         if progress:
@@ -308,12 +326,13 @@ class PeakPage(QWidget):
         self._loaded_session_revision = None
         self._source_mode = None
         self._build_ui()
+        self._preview_records_dirty = True
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(80)
+        self._preview_timer.timeout.connect(self._update_preview)
         self._connect_signals()
         self._add_range_row("Peak 1", 900.0, 1100.0, "ir_wavenumber_cm")
-
-    @staticmethod
-    def _style_group(group):
-        apply_group_box_style(group)
 
     def _build_ui(self):
         outer = QVBoxLayout(self)
@@ -333,14 +352,14 @@ class PeakPage(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         source_group = QGroupBox("A. 选择数据来源")
-        self._style_group(source_group)
         source_layout = QVBoxLayout(source_group)
         source_layout.setSpacing(6)
         self.refresh_button = QPushButton("载入当前流程结果")
         self.import_button = QPushButton("读取处理结果 Excel")
+        theme.style_button(self.import_button, "auxiliary")
         self.clear_button = QPushButton("清空本页数据")
         set_uniform_button_width(self.refresh_button, self.import_button, self.clear_button)
-        self.refresh_button.setToolTip("载入当前处理流程正在向后传递的数据；若本页已有 Excel 数据，会先确认是否替换。")
+        self.refresh_button.setToolTip("使用当前处理流程传入的结果。若本页已有 Excel 数据，会先确认是否替换。")
         self.import_button.setToolTip("读取前面阶段导出的处理结果 Excel。读取在后台执行；同一 Excel 不会重复追加。")
         self.clear_button.setToolTip("清空本页已载入数据和本页生成的结果，不影响上一步数据。")
         self.source_label = QLabel("尚未载入数据")
@@ -373,7 +392,6 @@ class PeakPage(QWidget):
         layout.addWidget(source_group)
 
         range_group = QGroupBox("B. 设置寻峰区间")
-        self._style_group(range_group)
         range_layout = QVBoxLayout(range_group)
         self.range_table = QTableWidget(0, 4)
         self.range_table.setHorizontalHeaderLabels(["范围名称", "下限", "上限", "输入单位"])
@@ -395,8 +413,7 @@ class PeakPage(QWidget):
         range_layout.addLayout(buttons)
         layout.addWidget(range_group)
 
-        process_group = QGroupBox("C. 执行区间寻峰")
-        self._style_group(process_group)
+        process_group = QGroupBox("C. 寻峰设置与实时预览")
         process_layout = QVBoxLayout(process_group)
         self.half_area_check = QCheckBox("计算半峰面积（FWHM 区间）")
         self.half_area_check.setChecked(False)
@@ -409,18 +426,31 @@ class PeakPage(QWidget):
         self.process_button = QPushButton("执行区间寻峰")
         style_primary_action_button(self.process_button)
         self.process_button.setToolTip("在后台逐张光谱、逐区间寻找最高峰。")
+        preview_group = QGroupBox("实时预览")
+        preview_layout = QVBoxLayout(preview_group)
+        self.preview_combo = NoWheelComboBox()
+        self.preview_combo.setSizeAdjustPolicy(NoWheelComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.preview_combo.setMinimumContentsLength(24)
+        preview_selector = QHBoxLayout()
+        preview_selector.addWidget(QLabel("预览光谱："))
+        preview_selector.addWidget(self.preview_combo, 1)
+        preview_layout.addLayout(preview_selector)
+        self.preview_widget = SpectrumPreviewWidget()
+        self.preview_widget.set_scroll_area(scroll)
+        preview_layout.addWidget(self.preview_widget)
+        process_layout.addWidget(preview_group)
         add_output_action_row(process_layout, [self.process_button])
         layout.addWidget(process_group)
 
         result_group = QGroupBox("D. 寻峰结果")
-        self._style_group(result_group)
         result_layout = QVBoxLayout(result_group)
         self.result_table = QTableWidget(0, 9)
         self.result_table.setHorizontalHeaderLabels(
             ["文件", "范围", "IR 下限", "IR 上限", "峰位 / cm⁻¹", "SFG 波长 / nm", "峰强度", "边界峰", "处理阶段"]
         )
-        self.result_state_label = QLabel("当前结果：尚未执行区间寻峰")
-        self.result_state_label.setStyleSheet("color:#555555;")
+        self.result_state_label = QLabel()
+        self.result_state_label.setWordWrap(True)
+        show_feedback(self.result_state_label, "idle", "尚未执行")
         result_layout.addWidget(self.result_state_label)
         configure_scrollable_table(
             self.result_table,
@@ -433,13 +463,14 @@ class PeakPage(QWidget):
         layout.addWidget(result_group)
 
         output_group = QGroupBox("E. 输出与后续步骤")
-        self._style_group(output_group)
         output_layout = create_export_settings_layout(output_group)
         self.plot_range = PlotRangeWidget()
         add_labeled_widget_row(output_layout, "导出图横坐标设置：", self.plot_range)
         self.export_image_size = ImageExportSizeWidget(8.2, 5.2)
         add_labeled_widget_row(output_layout, "导出图片尺寸 / 长宽比：", self.export_image_size)
 
+        self.export_excel_check = QCheckBox("寻峰结果 Excel")
+        self.export_excel_check.setChecked(True)
         self.export_plot_check = QCheckBox("处理后谱图")
         self.export_plot_check.setChecked(True)
         self.export_plot_check.setToolTip(
@@ -453,7 +484,7 @@ class PeakPage(QWidget):
         )
         add_export_option_rows(
             output_layout,
-            [self.export_plot_check],
+            [self.export_excel_check, self.export_plot_check],
             location_checkbox=self.auto_export_check,
         )
 
@@ -500,20 +531,22 @@ class PeakPage(QWidget):
         self.half_area_check.toggled.connect(self._on_half_area_option_changed)
         self.export_button.clicked.connect(self._export)
         self.skip_button.clicked.connect(self._skip)
+        self.preview_combo.currentIndexChanged.connect(self._schedule_preview)
+        self.preview_widget.bind_plot_range(self.plot_range, self._schedule_preview)
 
     def _on_half_area_option_changed(self, _checked):
+        self._schedule_preview()
         if self.peak_rows:
             self._invalidate_peak_results()
-            self.result_state_label.setText("当前结果：⚠ 半峰面积选项已修改，需要重新执行区间寻峰")
-            self.result_state_label.setStyleSheet("color:#ef6c00;font-weight:bold;")
+            show_feedback(self.result_state_label, "attention", "输入或参数已变更 · 待重新执行")
             self.log_panel.append("半峰面积选项已变化，当前寻峰结果已重置，请重新执行区间寻峰。")
         self._configure_result_table(bool(self.half_area_check.isChecked()))
 
     def _on_range_definition_changed(self, *_args):
+        self._schedule_preview()
         if self.peak_rows:
             self._invalidate_peak_results()
-            self.result_state_label.setText("当前结果：⚠ 寻峰区间已修改，需要重新执行区间寻峰")
-            self.result_state_label.setStyleSheet("color:#ef6c00;font-weight:bold;")
+            show_feedback(self.result_state_label, "attention", "输入或参数已变更 · 待重新执行")
             self.log_panel.append("寻峰区间设置已修改，当前寻峰结果已重置，请重新执行区间寻峰。")
 
     def _configure_result_table(self, include_half_area=False):
@@ -545,6 +578,7 @@ class PeakPage(QWidget):
         self._source_mode = None
         self._invalidate_peak_results()
         self.sample_list.clear()
+        self._refresh_preview_records()
         self.source_label.setText("上游流程已变化，请重新载入当前流程结果")
         self.log_panel.append("当前流程结果已更新，本页已载入数据和寻峰结果已重置。")
 
@@ -578,15 +612,16 @@ class PeakPage(QWidget):
             self.log_panel.append("当前流程没有可用光谱；区间寻峰页保持为空，可读取处理结果 Excel 或返回前面步骤。")
 
     def _on_peak_selection_changed(self, _item):
+        self._refresh_preview_records()
         if self.peak_rows:
             self._invalidate_peak_results()
-            self.result_state_label.setText("当前结果：⚠ 光谱选择已修改，需要重新执行区间寻峰")
-            self.result_state_label.setStyleSheet("color:#ef6c00;font-weight:bold;")
+            show_feedback(self.result_state_label, "attention", "输入或参数已变更 · 待重新执行")
             self.log_panel.append("待区间寻峰光谱的选择已变化，当前寻峰结果已重置，请重新执行区间寻峰。")
 
     def _refresh_source_list(self):
         self.sample_list.set_records(self.records, checkable=True)
         self.experiment_type_selector.set_records(self.records)
+        self._refresh_preview_records()
         self.source_label.setText(
             workflow_source_text(
                 self.records, self._source_mode, input_stage=str(self.session.settings.get("current_stage", "") or "")
@@ -606,13 +641,16 @@ class PeakPage(QWidget):
         self.result_table.setRowCount(0)
         self.export_button.setEnabled(False)
         if hasattr(self, "result_state_label"):
-            self.result_state_label.setText("当前结果：尚未执行区间寻峰")
-            self.result_state_label.setStyleSheet("color:#555555;")
+            show_feedback(self.result_state_label, "idle", "尚未执行")
 
     def _import_excel(self):
         paths, _ = get_open_file_names(self, "读取处理结果 Excel", "", "Excel files (*.xlsx *.xlsm)")
         if not paths:
             return
+        self.load_project_excel_paths(paths)
+
+    def load_project_excel_paths(self, paths):
+        paths = [str(path) for path in paths]
         proceed, replace_existing = confirm_switch_to_excel_mode(
             self, self.records, self.imported_excel_paths
         )
@@ -670,11 +708,11 @@ class PeakPage(QWidget):
         self._source_mode = None
         self._invalidate_peak_results()
         self.sample_list.clear()
+        self._refresh_preview_records()
         self.source_label.setText("尚未载入数据")
         self.log_panel.append("已清空第五阶段数据。")
 
     def _add_range_row(self, name=None, lower=900.0, upper=1100.0, unit="ir_wavenumber_cm"):
-        had_results = bool(self.peak_rows)
         row = self.range_table.rowCount()
         self.range_table.insertRow(row)
         self.range_table.setItem(row, 0, QTableWidgetItem(name or f"Peak {row + 1}"))
@@ -689,15 +727,13 @@ class PeakPage(QWidget):
         combo.setCurrentIndex(max(0, index))
         self.range_table.setCellWidget(row, 3, combo)
         combo.currentIndexChanged.connect(self._on_range_definition_changed)
-        if had_results:
-            self._on_range_definition_changed()
+        self._on_range_definition_changed()
 
     def _remove_selected_ranges(self):
         rows = sorted({index.row() for index in self.range_table.selectedIndexes()}, reverse=True)
-        had_results = bool(self.peak_rows)
         for row in rows:
             self.range_table.removeRow(row)
-        if rows and had_results:
+        if rows:
             self._on_range_definition_changed()
 
     def _range_definitions(self):
@@ -712,6 +748,8 @@ class PeakPage(QWidget):
                 upper = float(upper_item.text())
             except Exception:
                 raise ValueError(f"第 {row + 1} 行的上下限不是有效数字")
+            if not np.isfinite([lower, upper]).all():
+                raise ValueError(f"第 {row + 1} 行的上下限必须是有限数值")
             if lower == upper:
                 raise ValueError(f"第 {row + 1} 行的上下限不能相同")
             definitions.append(
@@ -726,7 +764,87 @@ class PeakPage(QWidget):
             raise ValueError("至少需要一个寻峰区间")
         return definitions
 
+    def _refresh_preview_records(self):
+        self._preview_records_dirty = True
+        self._schedule_preview()
+
+    def _update_preview_choices(self):
+        previous = self.preview_combo.currentData()
+        selected = self.sample_list.checked_records()
+        with QSignalBlocker(self.preview_combo):
+            self.preview_combo.clear()
+            for index, record in enumerate(selected):
+                self.preview_combo.addItem(record.display_name, record)
+                self.preview_combo.setItemData(
+                    index, str(record.source_path), Qt.ItemDataRole.ToolTipRole
+                )
+                if record is previous:
+                    self.preview_combo.setCurrentIndex(index)
+
+    def _schedule_preview(self, *_args):
+        self._preview_timer.start()
+
+    def _update_preview(self):
+        if self._preview_records_dirty:
+            self._preview_records_dirty = False
+            self._update_preview_choices()
+        record = self.preview_combo.currentData()
+        if record is None:
+            self.preview_widget.clear("勾选待寻峰光谱后可实时预览。")
+            return
+        y = record.spectrum_for_stage()
+        if y is None:
+            self.preview_widget.clear("当前光谱没有可用于预览的数据。")
+            return
+        unit, _ = self.preview_widget.axis_display()
+        default_nir = float(self.config_manager.get("nir_wavelength_nm", 800.0))
+        x = spectrum_display_axis(record, unit, default_nir)
+        area_enabled = self.half_area_check.isChecked()
+        points = []
+        rows = []
+        details = []
+        try:
+            settings = {"definitions": self._range_definitions(), "default_nir": default_nir, "half_area": area_enabled}
+            stored = record.metadata.get("project_peak_parameters") if self.peak_rows else None
+            settings = stored or effective_preview_parameters(self, "peak", record, settings)
+            area_enabled = settings["half_area"]
+            rows, by_record = _peak_search_task([record], settings["definitions"], settings["default_nir"], area_enabled)
+            points = by_record.get(_record_peak_key(record), [])
+            for row in rows:
+                if row["message"]:
+                    details.append(f'{row["range_name"]}：{row["message"]}')
+        except (ValueError, FloatingPointError) as exc:
+            details.append(str(exc))
+
+        def draw_annotations(axis):
+            for row in rows:
+                edges = (row["ir_lower"], row["ir_upper"])
+                if unit == "wavelength_nm":
+                    edges = ir_wavenumber_to_sfg_wavelength(edges, row["nir_wavelength_nm"])
+                if not np.isfinite(edges).all():
+                    continue
+                axis.axvspan(*sorted(edges), facecolor="#ffc857", alpha=0.17, zorder=0)
+                for edge in edges:
+                    axis.axvline(edge, color="#a56816", linestyle="--", linewidth=0.9)
+            draw_peak_annotations(
+                axis, record, x, y, points, unit, "#2166ac",
+                default_nir=default_nir, show_range_names=True,
+            )
+
+        status = "浅黄色区域为寻峰范围，圆点为区间内的最高点。"
+        if area_enabled:
+            status += "蓝色填充表示半高全宽内、局部基线以上的积分区域。"
+        if details:
+            status += " " + "；".join(details)
+        self.preview_widget.set_plot_data(
+            x, [{"y": y, "linewidth": 1.1, "color": "#2166ac"}],
+            xlabel="SFG Wavelength / nm" if unit == "wavelength_nm" else "IR Wavenumber / cm$^{-1}$",
+            status=status, data_key=(id(record), unit), draw_annotations=draw_annotations,
+        )
+
     def _process(self):
+        if not can_start_project_step(self):
+            return
         records = self.sample_list.checked_records()
         if not records:
             QMessageBox.warning(self, "未选择光谱", "请至少勾选一张待区间寻峰光谱。")
@@ -746,27 +864,34 @@ class PeakPage(QWidget):
                 self, self.log_panel, self.session, start_revision, "区间寻峰"
             ):
                 return
+            if not accept_project_batch(self, result):
+                return
+            processed_records = result.records if isinstance(result, SavedBatch) else records
+            result = result_payload(result)
             rows, peak_points = result
             self.peak_rows = rows
             self.peak_points = peak_points
-            self.processed_records = list(records)
+            self.processed_records = list(processed_records)
             self._last_definitions = definitions
-            self._last_calculate_half_area = calculate_half_area
+            self._last_calculate_half_area = calculate_half_area or any(
+                "half_peak_area_ir_cm-1_intensity" in row for row in rows
+            )
             self._populate_results()
             self.export_button.setEnabled(bool(rows))
-            self.result_state_label.setText("当前结果：✓ 区间寻峰结果有效")
-            self.result_state_label.setStyleSheet("color:#2e7d32;font-weight:bold;")
+            show_feedback(self.result_state_label, "success" if rows else "attention",
+                          "已完成" if rows else "未找到峰 · 请核查区间")
             boundary_count = sum(bool(row["at_boundary"]) for row in rows)
             self.log_panel.append(f"寻峰完成：{len(rows)} 条结果，其中边界峰 {boundary_count} 条。")
             QMessageBox.information(self, "寻峰完成", f"生成 {len(rows)} 条峰信息。")
 
-        start_analysis_task(
+        start_step_task(
             self,
-            _peak_search_task,
-            list(records),
-            definitions,
-            default_nir,
-            calculate_half_area,
+            *project_call(self, "peak", _peak_search_task,
+                list(records),
+                definitions,
+                default_nir,
+                calculate_half_area,
+            ),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "寻峰失败", message),
             on_finished=lambda: (
@@ -786,6 +911,8 @@ class PeakPage(QWidget):
         include_half_area = bool(self._last_calculate_half_area)
         self._configure_result_table(include_half_area)
         self.result_table.setRowCount(len(self.peak_rows))
+        if getattr(self.session, "project_processing", None) is not None:
+            self._schedule_preview()
         keys = [
             "file", "range_name", "ir_lower", "ir_upper", "peak_ir_wavenumber_cm",
             "peak_sfg_wavelength_nm", "peak_intensity",
@@ -844,7 +971,22 @@ class PeakPage(QWidget):
         if not self.peak_rows:
             QMessageBox.warning(self, "没有结果", "请先执行区间寻峰。")
             return None
-        if self.auto_export_check.isChecked():
+        export_records = list(self.processed_records)
+        if not export_records:
+            QMessageBox.warning(self, "没有已寻峰光谱", "请先执行区间寻峰。")
+            return None
+        limits, high_left, x_axis_mode = self._plot_limits(export_records[0])
+        definitions = self._last_definitions or self._range_definitions()
+
+        if not (self.export_excel_check.isChecked() or self.export_plot_check.isChecked() or has_extra_output(self)):
+            QMessageBox.warning(self, "未选择导出内容", "请至少勾选一种导出内容。")
+            return None
+
+        if getattr(self.session, "project_processing", None) is not None:
+            parent = pick_export_parent(self)
+            if parent is None:
+                return None
+        elif self.auto_export_check.isChecked():
             parent = self._automatic_export_parent_or_prompt()
             if parent is None:
                 return None
@@ -858,39 +1000,38 @@ class PeakPage(QWidget):
                 return None
             parent = Path(folder)
         output = unique_timestamped_output_dir(parent, "peak_search")
-        export_records = list(self.processed_records)
-        if not export_records:
-            QMessageBox.warning(self, "没有已寻峰光谱", "请先执行区间寻峰。")
-            return None
-        limits, high_left, x_axis_mode = self._plot_limits(export_records[0])
-        definitions = self._last_definitions or self._range_definitions()
-
         def on_result(result_path):
             self.log_panel.append(f"寻峰结果已输出：{result_path}")
             QMessageBox.information(self, "输出完成", str(result_path))
 
-        start_analysis_task(
+        start_step_task(
             self,
-            _export_peak_task,
-            export_records,
-            list(self.peak_rows),
-            dict(self.peak_points),
-            definitions,
-            output,
-            limits,
-            high_left,
-            bool(self.export_plot_check.isChecked()),
-            self.export_image_size.value(),
-            bool(self._last_calculate_half_area),
-            x_axis_mode,
+            *project_export_call(self, "peak", _export_peak_task,
+                export_records,
+                list(self.peak_rows),
+                dict(self.peak_points),
+                definitions,
+                output,
+                limits,
+                high_left,
+                bool(self.export_plot_check.isChecked()),
+                self.export_image_size.value(),
+                bool(self._last_calculate_half_area),
+                x_axis_mode,
+                self.export_excel_check.isChecked(),
+            ),
             on_result=on_result,
-            on_error=lambda message: QMessageBox.critical(self, "输出失败", message),
+            on_error=lambda message: export_failed(self, message),
+            exporting=True,
             progress_bar=self.progress,
             busy_widgets=(self.export_button, self.process_button),
         )
         return output
 
     def _skip(self):
+        records = list(self.records or self.session.current_records)
+        if not project_skip(self, "peak", records, records_stage(records)):
+            return
         QMessageBox.information(
             self,
             "分析流程结束",

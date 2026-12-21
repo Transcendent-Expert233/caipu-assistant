@@ -34,6 +34,10 @@ from gui.widgets.scroll_layout import configure_page_scroll_area
 from gui.widgets.file_dialogs import get_open_file_names, get_existing_directory
 
 from gui.spectrum_analysis.analysis_worker import start_analysis_task
+from gui.spectrum_analysis.project_export_actions import export_failed, has_extra_output, pick_export_parent, project_export_call
+from gui.spectrum_analysis.project_runs import (
+    accept_project_batch, can_start_project_step, project_call, project_skip, result_payload,
+)
 from gui.spectrum_analysis.common_widgets import (
     ExperimentTypeQuickSelector,
     ImageExportSizeWidget,
@@ -47,6 +51,7 @@ from gui.spectrum_analysis.common_widgets import (
     distinct_parent_directories,
     set_uniform_button_width,
     split_records_before_stage,
+    explicit_project_input,
     records_stage,
     workflow_source_text,
     set_skip_button_state,
@@ -56,6 +61,8 @@ from gui.spectrum_analysis.common_widgets import (
     confirm_processing_input_compatibility,
 )
 from gui.widgets.table_layout import configure_scrollable_table, configure_table_height_policy
+from gui.spectrum_analysis.step_feedback import show_feedback, start_step_task
+from gui.widgets import theme
 from gui.widgets.button_styles import (
     style_primary_action_button,
     style_workflow_continue_button,
@@ -66,7 +73,6 @@ from gui.widgets.ui_layouts import (
     add_labeled_widget_row,
     add_output_action_row,
     add_workflow_action_row,
-    apply_group_box_style,
     create_export_settings_layout,
 )
 from gui.widgets.log_panel import LogPanel
@@ -101,6 +107,7 @@ def _load_background_excels(paths, progress=None):
 
 def _subtract_background_task(mapping, matching_name, progress=None):
     output = []
+    from processing.scan_basis import KEY, background, encode, infer
     total = len(mapping)
     for index, (experiment, ir_bg, nir_bg) in enumerate(mapping, start=1):
         if progress:
@@ -119,6 +126,8 @@ def _subtract_background_task(mapping, matching_name, progress=None):
                     "ir_background": "" if ir_bg is None else ir_bg.display_name,
                     "nir_background": "" if nir_bg is None else nir_bg.display_name,
                     "background_matching": matching_name,
+                    KEY: encode(background(infer(experiment.metadata),
+                                [infer(r.metadata) for r in (ir_bg, nir_bg) if r is not None])),
                 },
             )
         )
@@ -200,10 +209,6 @@ class BackgroundPage(QWidget):
         self._build_ui()
         self._connect_signals()
 
-    @staticmethod
-    def _style_group(group):
-        apply_group_box_style(group)
-
     def _build_ui(self):
         outer = QVBoxLayout(self)
         title = QLabel("2. 背景扣除（可选）")
@@ -222,14 +227,14 @@ class BackgroundPage(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         source_group = QGroupBox("A. 选择数据来源")
-        self._style_group(source_group)
         source_layout = QVBoxLayout(source_group)
         buttons = QHBoxLayout()
         self.refresh_button = QPushButton("载入当前流程结果")
         self.import_button = QPushButton("读取处理结果 Excel")
+        theme.style_button(self.import_button, "auxiliary")
         self.clear_button = QPushButton("清空本页数据")
         set_uniform_button_width(self.refresh_button, self.import_button, self.clear_button)
-        self.refresh_button.setToolTip("载入当前处理流程正在向后传递的数据。")
+        self.refresh_button.setToolTip("使用当前处理流程传入的结果。")
         self.import_button.setToolTip(
             "读取第一阶段导出的处理结果 Excel，或后续分析阶段导出的结果 Excel。"
             "读取在后台执行，不会阻塞界面。"
@@ -274,12 +279,10 @@ class BackgroundPage(QWidget):
         layout.addWidget(source_group)
 
         process_group = QGroupBox("B. 背景配对与扣除")
-        self._style_group(process_group)
         self._build_pairing_ui(QVBoxLayout(process_group))
         layout.addWidget(process_group)
 
         preview_group = QGroupBox("C. 背景扣除结果预览")
-        self._style_group(preview_group)
         preview_layout = QVBoxLayout(preview_group)
         preview_select_row = QHBoxLayout()
         preview_select_row.addWidget(QLabel("预览实验光谱："))
@@ -293,7 +296,6 @@ class BackgroundPage(QWidget):
         layout.addWidget(preview_group)
 
         output_group = QGroupBox("D. 输出与后续步骤")
-        self._style_group(output_group)
         output_layout = create_export_settings_layout(output_group)
         self.plot_range = PlotRangeWidget(include_y_range=True)
         add_labeled_widget_row(output_layout, "导出图坐标范围：", self.plot_range)
@@ -327,8 +329,9 @@ class BackgroundPage(QWidget):
         self.next_button.setToolTip("把背景扣除结果传递到第三阶段的光谱平滑与缩放。")
         self.skip_button = QPushButton()
         set_skip_button_state(self.skip_button, "背景扣除", processed=False, next_name="光谱平滑与缩放")
-        self.result_state_label = QLabel("当前结果：尚未执行背景扣除")
-        self.result_state_label.setStyleSheet("color:#555555;")
+        self.result_state_label = QLabel()
+        self.result_state_label.setWordWrap(True)
+        show_feedback(self.result_state_label, "idle", "尚未执行")
         output_layout.addWidget(self.result_state_label)
         add_workflow_action_row(
             output_layout,
@@ -423,7 +426,8 @@ class BackgroundPage(QWidget):
             self._on_rule_editor_closed
         )
         self.export_button.clicked.connect(self._export)
-        self.next_button.clicked.connect(lambda _checked=False: self.request_next_page.emit())
+        from .project_export_actions import confirm_step
+        self.next_button.clicked.connect(lambda _checked=False: confirm_step(self) and self.request_next_page.emit())
         self.skip_button.clicked.connect(self._skip)
         self.preview_combo.currentIndexChanged.connect(self._update_preview)
         self.preview_widget.bind_plot_range(self.plot_range, self._update_preview)
@@ -446,23 +450,23 @@ class BackgroundPage(QWidget):
             if record.is_valid and record.spectrum_for_stage() is not None
         ]
 
-    def _set_result_valid(self, valid):
+    def _set_result_valid(self, valid, *, feedback=True):
         self._result_valid = bool(valid)
         self.export_button.setEnabled(self._result_valid)
         self.next_button.setEnabled(self._result_valid)
         set_skip_button_state(
             self.skip_button, "背景扣除", processed=self._result_valid, next_name="光谱平滑与缩放"
         )
-        if hasattr(self, "result_state_label"):
-            self.result_state_label.setText(
-                "当前结果：✓ 背景扣除结果有效" if self._result_valid else "当前结果：尚未执行背景扣除"
-            )
-            self.result_state_label.setStyleSheet(
-                "color:#2e7d32;font-weight:bold;" if self._result_valid else "color:#555555;"
-            )
+        if feedback and hasattr(self, "result_state_label"):
+            show_feedback(self.result_state_label, "success" if self._result_valid else "idle",
+                          "已完成" if self._result_valid else "尚未执行")
 
     def _mark_result_dirty(self, *_args):
-        if self._suspend_dirty or not self._result_valid:
+        if self._suspend_dirty:
+            return
+        if not self._result_valid:
+            if self.result_state_label.property("caipuStepState") in {"error", "preview"}:
+                show_feedback(self.result_state_label, "idle", "尚未执行")
             return
         records = self._input_records()
         input_stage = records_stage(
@@ -473,8 +477,7 @@ class BackgroundPage(QWidget):
         )
         self._refresh_preview_records()
         self._set_result_valid(False)
-        self.result_state_label.setText("当前结果：⚠ 输入或设置已修改，需要重新执行背景扣除")
-        self.result_state_label.setStyleSheet("color:#ef6c00;font-weight:bold;")
+        show_feedback(self.result_state_label, "attention", "输入或参数已变更 · 待重新执行")
         self.records_changed.emit()
         self.log_panel.append("背景扣除输入或设置已修改，当前结果已重置，请重新执行背景扣除。")
 
@@ -509,7 +512,8 @@ class BackgroundPage(QWidget):
         if not confirm_replace_loaded_data(self, self.records, self.imported_excel_paths, "当前分析结果"):
             return
         records = list(self.session.current_records)
-        accepted, rejected = split_records_before_stage(records, "background_corrected")
+        accepted, rejected = ((records, []) if explicit_project_input(self)
+                              else split_records_before_stage(records, "background_corrected"))
         if rejected:
             QMessageBox.warning(self, "部分数据阶段不适用", f"有 {len(rejected)} 张光谱已经到达本步骤输出阶段或更后阶段，本页只载入其余可处理数据。")
         self.records = accepted
@@ -573,7 +577,7 @@ class BackgroundPage(QWidget):
             list(paths),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "Excel 读取失败", message),
-            on_finished=lambda: self._set_result_valid(self._result_valid),
+            on_finished=lambda: self._set_result_valid(self._result_valid, feedback=False),
             progress_bar=self.progress,
             busy_widgets=(self.import_button, self.refresh_button, self.clear_button, self.process_button, self.export_button, self.next_button, self.skip_button, self.rule_table, self.source_table, self.select_all_source_button, self.select_none_source_button, self.experiment_type_selector, self.suggest_button, self.add_rule_button, self.remove_rule_button, self.clear_rules_button),
         )
@@ -601,6 +605,22 @@ class BackgroundPage(QWidget):
         self._refresh_views()
         self.log_panel.append("已清空第二阶段数据。")
 
+    def add_project_background(self, record):
+        checks = [self.source_table.item(row, 1).checkState() for row in range(self.source_table.rowCount())]
+        rules = self._rules()
+        self.records.append(record)
+        self._refresh_views()
+        self._source_table_updating = True
+        try:
+            for row, state in enumerate(checks):
+                self.source_table.item(row, 1).setCheckState(state)
+            for rule in rules:
+                self._append_rule(rule)
+        finally:
+            self._source_table_updating = False
+        self._preview_mapping()
+        self._mark_result_dirty()
+
     def _refresh_views(self):
         valid = [record for record in self.records if record.is_valid and record.spectrum_for_stage() is not None]
         self._suspend_dirty = True
@@ -627,6 +647,7 @@ class BackgroundPage(QWidget):
             status_text = (
                 record.error
                 or ("JSON 文件身份不匹配" if record.metadata.get("sidecar_identity_mismatch") else "")
+                or ("附加背景候选" if record.metadata.get("project_background_candidate") else "")
                 or background_warning
                 or "正常"
             )
@@ -835,7 +856,7 @@ class BackgroundPage(QWidget):
 
     def _on_rule_editor_closed(self, *_args):
         """编辑器关闭并提交单元格后，在下一轮事件循环刷新预览。"""
-        QTimer.singleShot(0, self._refresh_mapping_preview_after_rule_edit)
+        QTimer.singleShot(0, self, self._refresh_mapping_preview_after_rule_edit)
 
     def _refresh_mapping_preview_after_rule_edit(self):
         # Tab/方向键可能在关闭一个编辑器后立即打开下一个；若仍处于编辑态，
@@ -990,6 +1011,11 @@ class BackgroundPage(QWidget):
         if not pairs:
             summary.append("尚无可执行配对。")
         self.mapping_status_label.setText(" ".join(summary))
+        if errors or warnings:
+            if not self._result_valid:
+                show_feedback(self.result_state_label, "attention", "配对预览需要核查")
+        elif pairs and not self._result_valid:
+            show_feedback(self.result_state_label, "preview", "配对预览已生成 · 尚未执行")
         return entries, pairs, errors, warnings, missing
 
     def _confirm_mapping_execution(self, entries, pairs, warnings, missing):
@@ -1105,6 +1131,8 @@ class BackgroundPage(QWidget):
         self._start_subtraction(mapping, "display_order_rules")
 
     def _start_subtraction(self, mapping, matching_name):
+        if not can_start_project_step(self):
+            return
         start_revision = session_revision(self.session)
 
         def on_result(output):
@@ -1112,16 +1140,20 @@ class BackgroundPage(QWidget):
                 self, self.log_panel, self.session, start_revision, "背景扣除"
             ):
                 return
+            if not accept_project_batch(self, output):
+                return
+            output = result_payload(output)
             self._finish_processing(output)
 
-        start_analysis_task(
+        start_step_task(
             self,
-            _subtract_background_task,
-            list(mapping),
-            matching_name,
+            *project_call(self, "background_corrected", _subtract_background_task,
+                list(mapping),
+                matching_name,
+            ),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "背景扣除失败", message),
-            on_finished=lambda: self._set_result_valid(self._result_valid),
+            on_finished=lambda: self._set_result_valid(self._result_valid, feedback=False),
             progress_bar=self.progress,
             busy_widgets=(
                 self.process_button, self.import_button, self.refresh_button, self.clear_button,
@@ -1145,7 +1177,7 @@ class BackgroundPage(QWidget):
     def _skip(self):
         had_result = bool(self._result_valid)
         # “跳过本步骤”表示原样传递本页输入，不受背景扣除页面的实验谱勾选状态影响。
-        records = self._input_records()
+        records = [record for record in self._input_records() if not record.metadata.get("project_background_candidate")]
         if records and self._result_valid:
             if not ask_yes_no(
                 self,
@@ -1156,6 +1188,8 @@ class BackgroundPage(QWidget):
             ):
                 return
         if records:
+            if not project_skip(self, "background_corrected", records, records_stage(records)):
+                return
             if self._source_mode == "excel" and not had_result:
                 self.session.clear_pipeline_history()
             pass_through_stage = records_stage(
@@ -1206,10 +1240,22 @@ class BackgroundPage(QWidget):
         if not records:
             QMessageBox.warning(self, "没有结果", "请先完成背景扣除。")
             return None
-        if not self.export_processed_check.isChecked() and not self.export_plot_check.isChecked():
+        if not self.export_processed_check.isChecked() and not self.export_plot_check.isChecked() and not has_extra_output(self):
             QMessageBox.warning(self, "未选择导出内容", "请至少勾选“处理结果 Excel”或“处理后谱图”。")
             return None
-        if self.auto_export_check.isChecked():
+        limits, high_left, x_axis_mode = self._plot_limits(records[0])
+        y_limits = self.plot_range.y_values()
+        if self.export_plot_check.isChecked() and (
+            y_limits is None or y_limits[0] >= y_limits[1]
+        ):
+            QMessageBox.warning(self, "纵坐标范围错误", "请保证导出图 Y 下限小于 Y 上限。")
+            return None
+
+        if getattr(self.session, "project_processing", None) is not None:
+            parent = pick_export_parent(self)
+            if parent is None:
+                return None
+        elif self.auto_export_check.isChecked():
             parent = self._automatic_export_parent_or_prompt(records)
             if parent is None:
                 return None
@@ -1223,13 +1269,6 @@ class BackgroundPage(QWidget):
                 return None
             parent = Path(folder)
         output = unique_timestamped_output_dir(parent, "background_corrected")
-        limits, high_left, x_axis_mode = self._plot_limits(records[0])
-        y_limits = self.plot_range.y_values()
-        if self.export_plot_check.isChecked() and (
-            y_limits is None or y_limits[0] >= y_limits[1]
-        ):
-            QMessageBox.warning(self, "纵坐标范围错误", "请保证导出图 Y 下限小于 Y 上限。")
-            return None
         settings = {
             "export_x_axis": x_axis_mode,
             "export_y_limits": y_limits,
@@ -1250,23 +1289,25 @@ class BackgroundPage(QWidget):
             self.log_panel.append(f"背景扣除结果已输出：{result_path}")
             QMessageBox.information(self, "输出完成", str(result_path))
 
-        start_analysis_task(
+        start_step_task(
             self,
-            _export_background_task,
-            records,
-            output,
-            limits,
-            y_limits,
-            high_left,
-            settings,
-            bool(self.export_processed_check.isChecked()),
-            bool(self.export_plot_check.isChecked()),
-            self.export_image_size.value(),
-            x_axis_mode,
+            *project_export_call(self, "background_corrected", _export_background_task,
+                records,
+                output,
+                limits,
+                y_limits,
+                high_left,
+                settings,
+                bool(self.export_processed_check.isChecked()),
+                bool(self.export_plot_check.isChecked()),
+                self.export_image_size.value(),
+                x_axis_mode,
+            ),
             on_result=on_result,
-            on_error=lambda message: QMessageBox.critical(self, "输出失败", message),
+            on_error=lambda message: export_failed(self, message),
+            exporting=True,
             progress_bar=self.progress,
             busy_widgets=(self.export_button, self.process_button, self.import_button, self.refresh_button, self.clear_button, self.source_table, self.rule_table, self.select_all_source_button, self.select_none_source_button, self.experiment_type_selector, self.suggest_button, self.add_rule_button, self.remove_rule_button, self.clear_rules_button, self.next_button, self.skip_button),
-            on_finished=lambda: self._set_result_valid(self._result_valid),
+            on_finished=lambda: self._set_result_valid(self._result_valid, feedback=False),
         )
         return output

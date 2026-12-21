@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from utils.windows_paths import children, disk, exists_checked
 import json
 import re
 import struct
@@ -220,7 +221,7 @@ def _extract_exposure_seconds(root) -> tuple[float | None, str]:
     return float(value) / 1000.0, f"SPE XML:{name}（无单位，按 ms 推断）"
 
 
-def _extract_frame_combination(root) -> tuple[str | None, int | None, str]:
+def _extract_frame_combination(root) -> tuple[str | None, int | None, str, bool | str | None]:
     """Read LightField frame-combination settings from SPE XML.
 
     LightField SPE files commonly serialize ``FramesCombined`` and ``Method``
@@ -230,7 +231,7 @@ def _extract_frame_combination(root) -> tuple[str | None, int | None, str]:
     """
     elements = _all_descendants(root, "FrameCombination")
     if not elements:
-        return None, None, ""
+        return None, None, "", None
 
     element = elements[-1]
 
@@ -281,7 +282,11 @@ def _extract_frame_combination(root) -> tuple[str | None, int | None, str]:
     except (TypeError, ValueError):
         frames_combined = None
 
-    return method, frames_combined, "SPE XML:FrameCombination"
+    method_nodes = _children_by_name(element, "Method")
+    relevance = attribute_value(method_nodes[-1], "relevance") if method_nodes else None
+    if relevance is not None:
+        relevance = {"true": True, "false": False, "1": True, "0": False}.get(relevance.strip().casefold(), relevance)
+    return method, frames_combined, "SPE XML:FrameCombination", relevance
 
 
 def find_sidecar_json_path(spe_path: Path) -> Path | None:
@@ -296,7 +301,7 @@ def find_sidecar_json_path(spe_path: Path) -> Path | None:
     # short extension without scanning the directory for every imported SPE.
     for suffix in (".json", ".JSON", ".jso", ".JSO"):
         candidate = spe_path.with_suffix(suffix)
-        if candidate.is_file():
+        if disk(candidate).is_file():
             return candidate
 
     # Retain case-insensitive support for mixed-case extensions on platforms
@@ -304,8 +309,8 @@ def find_sidecar_json_path(spe_path: Path) -> Path | None:
     try:
         candidates = [
             candidate
-            for candidate in spe_path.parent.iterdir()
-            if candidate.is_file()
+            for candidate in children(spe_path.parent)
+            if disk(candidate).is_file()
             and candidate.stem.casefold() == spe_path.stem.casefold()
             and candidate.suffix.casefold() in {".json", ".jso"}
         ]
@@ -448,6 +453,7 @@ class SpeReader:
         path: Path,
         handle,
         version: float,
+        source_name: str,
     ) -> SpeReadResult:
         handle.seek(0)
         header = handle.read(HEADER_SIZE)
@@ -472,7 +478,7 @@ class SpeReader:
 
         pixels_per_frame = int(width * height)
         bytes_per_frame = int(pixels_per_frame * dtype.itemsize)
-        file_size = path.stat().st_size
+        file_size = disk(path).stat().st_size
         data_bytes = file_size - HEADER_SIZE
         if data_bytes < bytes_per_frame:
             raise SpeReadError("SPE 2.x 数据区小于一个 frame，文件可能不完整")
@@ -578,8 +584,8 @@ class SpeReader:
             "wavelength_calibration_source": calibration_source,
             "wavelength_calibration_label": calibration_label,
             "legacy_data_reversed": data_reversed,
-            "background_type": _extract_background_type_from_name(path.name),
-            "round_number": _extract_round_number_from_name(path.name),
+            "background_type": _extract_background_type_from_name(source_name),
+            "round_number": _extract_round_number_from_name(source_name),
         }
 
         return SpeReadResult(
@@ -590,18 +596,19 @@ class SpeReader:
             xml_text="",
         )
 
-    def read(self, path) -> SpeReadResult:
+    def read(self, path, *, source_name=None) -> SpeReadResult:
         path = Path(path)
-        if not path.exists():
+        source_name = source_name or path.name
+        if not exists_checked(path):
             raise SpeReadError(f"SPE 文件不存在：{path}")
 
-        with path.open("rb") as handle:
+        with disk(path).open("rb") as handle:
             version = float(_read_struct(handle, SPE_VERSION_POS, "<f"))
             if not np.isfinite(version) or version < 3.0:
-                return self._read_legacy(path, handle, version)
+                return self._read_legacy(path, handle, version, source_name)
 
             footer_offset = int(_read_struct(handle, XML_FOOTER_OFFSET_POS, "<Q"))
-            file_size = path.stat().st_size
+            file_size = disk(path).stat().st_size
             if footer_offset < HEADER_SIZE or footer_offset >= file_size:
                 raise SpeReadError(
                     f"XML footer 偏移无效（{footer_offset}），文件可能损坏：{path.name}"
@@ -747,7 +754,7 @@ class SpeReader:
                     )
 
             exposure_seconds, exposure_source = _extract_exposure_seconds(root)
-            combination_mode, exposures_per_frame, combination_source = (
+            combination_mode, exposures_per_frame, combination_source, combination_relevance = (
                 _extract_frame_combination(root)
             )
 
@@ -773,9 +780,10 @@ class SpeReader:
                 "exposure_source": exposure_source,
                 "exposures_per_frame": exposures_per_frame,
                 "frame_combination": combination_mode,
+                "frame_combination_relevance": combination_relevance,
                 "frame_combination_source": combination_source,
-                "background_type": _extract_background_type_from_name(path.name),
-                "round_number": _extract_round_number_from_name(path.name),
+                "background_type": _extract_background_type_from_name(source_name),
+                "round_number": _extract_round_number_from_name(source_name),
             }
 
             return SpeReadResult(
@@ -790,15 +798,20 @@ class SpeReader:
 def load_sidecar_json(
     spe_path: Path,
     sidecar_path: Path | None = None,
+    *, on_error=None,
 ) -> dict[str, Any]:
     path = Path(sidecar_path) if sidecar_path is not None else find_sidecar_json_path(spe_path)
     if path is None:
         return {}
     try:
-        with path.open("r", encoding="utf-8-sig") as handle:
+        with disk(path).open("r", encoding="utf-8-sig") as handle:
             value = json.load(handle)
-        return value if isinstance(value, dict) else {}
-    except Exception:
+        if not isinstance(value, dict):
+            raise ValueError("逐谱 JSON 顶层应为对象。")
+        return value
+    except Exception as exc:
+        if on_error:
+            on_error(exc)
         return {}
 
 
@@ -809,14 +822,14 @@ def read_spe_laser_line_nm(path) -> float | None:
     的所有 frame 载入内存。SPE 2.x 没有该 XML 属性时返回 None。
     """
     path = Path(path)
-    if not path.is_file():
+    if not disk(path).is_file():
         raise SpeReadError(f"SPE 文件不存在：{path}")
-    with path.open("rb") as handle:
+    with disk(path).open("rb") as handle:
         version = float(_read_struct(handle, SPE_VERSION_POS, "<f"))
         if not np.isfinite(version) or version < 3.0:
             return None
         footer_offset = int(_read_struct(handle, XML_FOOTER_OFFSET_POS, "<Q"))
-        file_size = path.stat().st_size
+        file_size = disk(path).stat().st_size
         if footer_offset < HEADER_SIZE or footer_offset >= file_size:
             raise SpeReadError(f"XML footer 偏移无效：{path.name}")
         handle.seek(footer_offset)

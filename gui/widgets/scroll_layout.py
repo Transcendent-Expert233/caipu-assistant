@@ -4,103 +4,36 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from PySide6.QtCore import Qt
+from gui.widgets import theme
 from PySide6.QtWidgets import QFrame, QScrollArea
 
 
-_PAGE_SCROLLBAR_STYLE = """
-QScrollBar:vertical {
-    background: #eaf2f9;
-    width: 14px;
-    margin: 2px 2px 2px 2px;
-    border: 1px solid #c6d8e7;
-    border-radius: 6px;
-}
-QScrollBar::handle:vertical {
-    background: #6f9fc2;
-    min-height: 30px;
-    margin: 2px;
-    border-radius: 4px;
-}
-QScrollBar::handle:vertical:hover { background: #397eae; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0px;
-    border: none;
-    background: none;
-}
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-    background: transparent;
-}
-QScrollBar:horizontal {
-    background: #eaf2f9;
-    height: 14px;
-    margin: 2px 2px 2px 2px;
-    border: 1px solid #c6d8e7;
-    border-radius: 6px;
-}
-QScrollBar::handle:horizontal {
-    background: #6f9fc2;
-    min-width: 30px;
-    margin: 2px;
-    border-radius: 4px;
-}
-QScrollBar::handle:horizontal:hover { background: #397eae; }
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
-    width: 0px;
-    border: none;
-    background: none;
-}
-QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
-    background: transparent;
-}
-"""
-
-_TABLE_SCROLLBAR_STYLE = """
-QScrollBar:vertical {
-    background: #f0f2f4;
-    width: 9px;
-    margin: 1px;
-    border: 1px solid #d9dee3;
-    border-radius: 4px;
-}
-QScrollBar::handle:vertical {
-    background: #aab4be;
-    min-height: 24px;
-    margin: 1px;
-    border-radius: 3px;
-}
-QScrollBar::handle:vertical:hover { background: #7f8c98; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0px;
-    border: none;
-    background: none;
-}
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-    background: transparent;
-}
-QScrollBar:horizontal {
-    background: #f0f2f4;
-    height: 9px;
-    margin: 1px;
-    border: 1px solid #d9dee3;
-    border-radius: 4px;
-}
-QScrollBar::handle:horizontal {
-    background: #aab4be;
-    min-width: 24px;
-    margin: 1px;
-    border-radius: 3px;
-}
-QScrollBar::handle:horizontal:hover { background: #7f8c98; }
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
-    width: 0px;
-    border: none;
-    background: none;
-}
-QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
-    background: transparent;
-}
-"""
+@lru_cache(maxsize=2)
+def _scrollbar_style(page):
+    width, margin, handle = (14, 2, 30) if page else (9, 1, 24)
+    track, border, thumb, hover = (
+        theme.color(token) for token in ("scroll_track", "divider", "scroll_thumb", "scroll_hover")
+    )
+    rules = []
+    for direction, thickness, length in (("vertical", "width", "height"), ("horizontal", "height", "width")):
+        rules.append(f"""
+QScrollBar:{direction} {{
+    background: {track}; {thickness}: {width}px; margin: {margin}px;
+    border: 1px solid {border}; border-radius: 5px;
+}}
+QScrollBar::handle:{direction} {{
+    background: {thumb}; min-{length}: {handle}px; margin: {margin}px; border-radius: 3px;
+}}
+QScrollBar::handle:{direction}:hover {{ background: {hover}; }}
+QScrollBar::add-line:{direction}, QScrollBar::sub-line:{direction} {{
+    {length}: 0; border: none; background: none;
+}}
+QScrollBar::add-page:{direction}, QScrollBar::sub-page:{direction} {{ background: transparent; }}
+""")
+    return "".join(rules)
 
 
 def configure_page_scroll_area(scroll_area: QScrollArea) -> QScrollArea:
@@ -125,12 +58,12 @@ def configure_page_scroll_area(scroll_area: QScrollArea) -> QScrollArea:
     vertical = scroll_area.verticalScrollBar()
     vertical.setObjectName("pageVerticalScrollBar")
     vertical.setToolTip("页面纵向滚动：浏览当前页面上方或下方未显示的内容。")
-    vertical.setStyleSheet(_PAGE_SCROLLBAR_STYLE)
+    vertical.setStyleSheet(_scrollbar_style(True))
 
     horizontal = scroll_area.horizontalScrollBar()
     horizontal.setObjectName("pageHorizontalScrollBar")
     horizontal.setToolTip("页面横向滚动：查看当前页面右侧暂未显示的控件。")
-    horizontal.setStyleSheet(_PAGE_SCROLLBAR_STYLE)
+    horizontal.setStyleSheet(_scrollbar_style(True))
     return scroll_area
 
 
@@ -150,4 +83,4 @@ def configure_table_scrollbars(table) -> None:
             else "tableVerticalScrollBar"
         )
         bar.setToolTip(label)
-        bar.setStyleSheet(_TABLE_SCROLLBAR_STYLE)
+        bar.setStyleSheet(_scrollbar_style(False))

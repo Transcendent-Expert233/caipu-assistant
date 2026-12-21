@@ -5,7 +5,8 @@
 多 Frame 检测以同一 SPE 内其余 Frame 的稳健参考为基础，联合判断帧间异常、
 局部尖锐度和整张谱中的可见性。真实尖峰在多个 Frame 中重复出现时，算法还会
 比较候选附近的局部峰面积与峰顶集中程度，识别由正常峰高变化或轻微峰位漂移
-产生的差异，从而降低真实尖锐谱峰峰顶被误判为宇宙射线的概率。
+产生的差异。对于其余显著候选，用候选区外的两侧峰肩拟合各参照帧，
+只有多数参照帧能独立预测候选区的形状时才补充保护真实峰。
 
 修复值仅由当前 Frame 的相邻有效数据点线性插值得到，保持各 Frame 的实验数据
 相互独立。
@@ -400,6 +401,88 @@ def _shared_peak_is_consistent(
     )
 
 
+def _peak_explained_by_shoulders(
+    target: np.ndarray,
+    peers: np.ndarray,
+    left: int,
+    right: int,
+    noise: float,
+) -> bool:
+    """只用候选区以外的双侧数据拟合峰形，再检验留出的候选区。"""
+
+    if len(peers) < 2:
+        return False
+
+    # 每侧取最多八个像素，以局部峰形估计强度比例、基线和亚像素位移。
+    # 缺少任一侧的信息时沿用原判定。两端留一像素供位移插值。
+    start = max(1, left - 8)
+    stop = min(target.size - 1, right + 9)
+    if left - start < 3 or stop - right - 1 < 3:
+        return False
+    indices = np.arange(start, stop)
+    candidate = (indices >= left) & (indices <= right)
+    values = target[indices]
+    if not np.all(np.isfinite(values)):
+        return False
+
+    shoulder_noise = noise
+    # 强谱峰的计数波动可能远大于整帧暗背景噪声。用其他帧同一局部区域
+    # 的帧间差异估计波动，目标候选自身不参与估计。
+    peer_window = peers[:, indices]
+    valid_peers = peer_window[np.all(np.isfinite(peer_window), axis=1)]
+    if len(valid_peers) >= 3:
+        median_profile = np.median(valid_peers, axis=0)
+        shoulder_level = max(median_profile[0], median_profile[-1])
+        prominence = np.max(median_profile[candidate]) - shoulder_level
+        if prominence >= 8 * noise:
+            row, col = np.triu_indices(len(valid_peers), k=1)
+            differences = np.abs(valid_peers[row] - valid_peers[col])
+            local_noise = 1.4826 * np.median(differences) / np.sqrt(2.0)
+            noise = max(noise, min(local_noise, 0.025 * prominence))
+
+    # 两侧都要有可辨认的坡度信息。平基线上孤立的尖峰不能靠外推否决。
+    if min(np.ptp(target[start:left]), np.ptp(target[right + 1:stop])) < 8 * shoulder_noise:
+        return False
+
+    observed = values[~candidate]
+    observed_mean = np.mean(observed)
+    centered_observed = observed - observed_mean
+    support = 0
+    required = len(peers) // 2 + 1
+    for peer in peers:
+        peer_indices = np.arange(start - 1, stop + 1)
+        peer_values = peer[peer_indices]
+        if not np.all(np.isfinite(peer_values)):
+            continue
+        best_error = np.inf
+        best_prediction = None
+        for shift in np.linspace(-1.0, 1.0, 17):
+            profile = np.interp(indices - shift, peer_indices, peer_values)
+            fit = profile[~candidate]
+            fit_mean = np.mean(fit)
+            centered_fit = fit - fit_mean
+            variance = np.dot(centered_fit, centered_fit)
+            if variance <= 0:
+                continue
+            scale = np.dot(centered_fit, centered_observed) / variance
+            if not 0.2 <= scale <= 5.0:
+                continue
+            error = np.sqrt(np.mean((centered_observed - scale * centered_fit) ** 2))
+            if error < best_error:
+                best_error = error
+                best_prediction = observed_mean + scale * (profile - fit_mean)
+
+        if (
+            best_prediction is not None
+            and best_error <= 3 * noise
+            and np.all(np.abs(values[candidate] - best_prediction[candidate]) <= 5 * noise)
+        ):
+            support += 1
+            if support >= required:
+                return True
+    return False
+
+
 def _visible_cosmic_mask(
     excess: np.ndarray,
     expansion_excess: np.ndarray,
@@ -412,6 +495,8 @@ def _visible_cosmic_mask(
     single_frame: bool = False,
     target_peak_feature: np.ndarray | None = None,
     peer_peak_features: np.ndarray | None = None,
+    target_frame: np.ndarray | None = None,
+    peer_frames: np.ndarray | None = None,
 ) -> np.ndarray:
     """按人工缩略图判定习惯筛选明显核心，再沿肩部完整扩展。"""
 
@@ -467,9 +552,9 @@ def _visible_cosmic_mask(
     if not np.any(strong_joint | extreme):
         return output
 
-    accepted_regions: list[tuple[int, int]] = []
+    resolved_regions: list[tuple[int, int]] = []
     for peak in _candidate_peak_indices(excess):
-        if any(start <= peak <= end for start, end in accepted_regions):
+        if any(start <= peak <= end for start, end in resolved_regions):
             continue
         peak_value = float(excess[peak])
         if peak_value < 0.80 * base_floor:
@@ -530,10 +615,82 @@ def _visible_cosmic_mask(
             and (shape_visible or extremely_visible)
         )
         if single_pixel_visible or multi_pixel_visible or broad_visible:
+            if (
+                target_frame is not None
+                and peer_frames is not None
+                and _peak_explained_by_shoulders(
+                    target_frame, peer_frames, left, right, global_sigma
+                )
+            ):
+                # 候选区整体已通过独立检验，跳过其中的次级极大值。
+                resolved_regions.append((left, right))
+                continue
             output[left:right + 1] = True
-            accepted_regions.append((left, right))
+            resolved_regions.append((left, right))
 
     return _limit_group_width(output, expansion_excess, max_width)
+
+
+def _verify_peak_candidates(
+    mask: np.ndarray,
+    target: np.ndarray,
+    peers: np.ndarray,
+    reference: np.ndarray,
+    global_sigma: float,
+    sigma_threshold: float,
+) -> np.ndarray:
+    """在有跨帧共同峰证据时，用局部波动确认正向尖刺并收窄强异常边界。"""
+
+    if len(peers) < 3:
+        return mask
+
+    for left, right in _group_bounds(mask):
+        start = max(0, left - 12)
+        stop = min(target.size, right + 13)
+        if left - start < 4 or stop - right - 1 < 4:
+            continue
+
+        local_reference = reference[start:stop]
+        local_peers = peers[:, start:stop]
+        valid_peers = local_peers[np.all(np.isfinite(local_peers), axis=1)]
+        if len(valid_peers) < 3 or not np.all(np.isfinite(local_reference)):
+            continue
+
+        peak = start + int(np.argmax(local_reference))
+        if peak < left - 4 or peak > right + 4:
+            continue
+        shoulder = max(np.median(local_reference[:3]), np.median(local_reference[-3:]))
+        prominence = reference[peak] - shoulder
+
+        row, col = np.triu_indices(len(valid_peers), k=1)
+        differences = np.abs(valid_peers[row] - valid_peers[col])
+        noise = max(global_sigma, 1.4826 * np.median(differences) / np.sqrt(2.0))
+        if prominence <= 8 * noise:
+            continue
+
+        # 用未标记的双侧区间估计偏移。只有目标帧在候选内部显著高出
+        # 同一像素上的帧间参考时，才保留该段自动标记。
+        window_mask = mask[start:stop]
+        difference = target[start:stop] - local_reference
+        flank = difference[~window_mask & np.isfinite(difference)]
+        if flank.size < 8:
+            continue
+        excess = difference[left - start:right - start + 1] - np.median(flank)
+        if not np.all(np.isfinite(excess)):
+            continue
+
+        core_floor = max(4.0, 0.6 * sigma_threshold) * noise
+        if np.max(excess) < core_floor:
+            mask[left:right + 1] = False
+            continue
+
+        # 只收窄高置信候选的外侧边界，保留核心之间的连续电荷扩散区。
+        if np.max(excess) >= 2 * core_floor:
+            support = np.flatnonzero(excess >= 2 * noise)
+            mask[left:left + support[0]] = False
+            mask[left + support[-1] + 1:right + 1] = False
+
+    return mask
 
 
 def _detect_multi_frame(
@@ -598,7 +755,7 @@ def _detect_multi_frame(
     # 可保留宇宙射线较宽的电荷扩散肩部。
     expansion_excess = np.maximum(raw_difference, cross_excess)
 
-    return _visible_cosmic_mask(
+    mask = _visible_cosmic_mask(
         cross_excess,
         expansion_excess,
         sharp_excess,
@@ -610,6 +767,11 @@ def _detect_multi_frame(
         single_frame=False,
         target_peak_feature=target_peak_feature,
         peer_peak_features=peer_peak_features,
+        target_frame=y,
+        peer_frames=other_frames,
+    )
+    return _verify_peak_candidates(
+        mask, y, other_frames, raw_reference, global_sigma, sigma_threshold
     )
 
 
@@ -713,3 +875,58 @@ def toggle_mask_point(mask: np.ndarray, point_index: int) -> np.ndarray:
     if 0 <= point_index < mask.size:
         mask[point_index] = not bool(mask[point_index])
     return mask
+
+
+PEAK_REVIEW_REASON = "待去除点靠近谱峰，请对照其他帧检查峰形"
+
+
+def cosmic_review_reasons(frames: np.ndarray, masks: np.ndarray) -> dict[str, str]:
+    """为已有自动掩码安排核验顺序，键为零基帧号，掩码保持只读。"""
+    reasons = {}
+    for index in np.flatnonzero(np.any(masks, axis=1)):
+        peers = np.delete(frames, index, axis=0)
+        if not len(peers) or not np.isfinite(frames[index]).all() or not np.isfinite(peers).all():
+            reasons[str(index)] = "请根据当前光谱确认待去除点"
+            continue
+        ref = np.median(peers, axis=0)
+        smooth = _moving_median(ref, 3)
+        span = np.ptp(ref)
+        delta = frames[index] - ref
+        mask = masks[index]
+        if np.count_nonzero(~mask) < 2:
+            reasons[str(index)] = "可用于修复的点较少，请检查曲线或弃用此帧"
+            continue
+        preview = correct_cosmic_rays(frames[index:index+1], masks[index:index+1])[0]
+        flags = []
+        for left, right in _group_bounds(mask):
+            lo, hi = max(0, left - 15), min(ref.size, right + 16)
+            local = smooth[lo:hi]
+            noise = max(1e-12, robust_sigma((ref - smooth)[lo:hi]))
+            floor = max(5 * noise, 0.02 * span)
+            # 参照谱在候选附近有凸起，或跨候选区有显著斜率。
+            inner = smooth[max(0, left-2):min(ref.size, right+3)]
+            prominence = np.max(inner) - max(np.median(local[:3]), np.median(local[-3:]))
+            if prominence > floor or np.ptp(inner) > max(floor, 0.05 * span):
+                flags.append(PEAK_REVIEW_REASON)
+            neighbors = np.arange(max(0, left-5), min(ref.size, right+6))
+            neighbors = neighbors[~mask[neighbors]]
+            usable = ~mask[lo:hi]
+            if not np.any(usable):
+                flags.append("请检查这一段曲线是否适合修复")
+                continue
+            baseline = np.median(delta[lo:hi][usable])
+            if len(peers) >= 2:
+                # 同像素参照帧差分，避免候选帧残留和背景斜率抬高门槛。
+                pair_differences = np.diff(peers[:, lo:hi], axis=0)
+                spread = 1.4826 * np.median(np.abs(pair_differences)) / np.sqrt(2)
+            else:
+                spread = robust_sigma(delta[lo:hi][usable])
+            limit = max(floor, 5 * spread)
+            repaired_excess = preview[left:right+1] - ref[left:right+1] - baseline
+            if np.any(delta[neighbors] - baseline > limit) or np.any(repaired_excess > limit):
+                flags.append("去除后附近仍有小尖点，请检查两侧")
+            if left == 0 or right == ref.size - 1:
+                flags.append("待去除点在光谱端部，请检查边缘曲线")
+        if flags:
+            reasons[str(index)] = "；".join(dict.fromkeys(flags))
+    return reasons

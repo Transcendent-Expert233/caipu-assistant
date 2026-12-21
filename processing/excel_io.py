@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from utils.windows_paths import disk
+from contextlib import contextmanager
 import json
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,42 @@ from app_info import APP_VERSION
 from processing.spectrum_models import MetadataConflict, SpectrumRecord
 
 
+
+
+class WorkbookFormatError(ValueError):
+    """A reader rejected corrupt or unsupported workbook content."""
+
+
+@contextmanager
+def workbook_content_errors():
+    """Classify reader-format failures without swallowing unrelated code or I/O errors."""
+    from struct import error as StructError
+    from xml.etree.ElementTree import ParseError
+    from zipfile import BadZipFile
+    from zlib import error as CompressionError
+    from openpyxl.utils.exceptions import InvalidFileException
+
+    try:
+        yield
+    except WorkbookFormatError:
+        raise
+    except (BadZipFile, ParseError, InvalidFileException, EOFError, StructError,
+            CompressionError, UnicodeError, KeyError, IndexError, AttributeError,
+            TypeError, ValueError, SyntaxError) as exc:
+        # XLSX readers can expose e.g. zipfile.KeyError for missing OOXML
+        # parts or lxml.XMLSyntaxError while streaming an individual sheet.
+        # Only classify generic exceptions when the failing frame is a reader.
+        trace = exc.__traceback__
+        while trace is not None and trace.tb_next is not None:
+            trace = trace.tb_next
+        module = trace.tb_frame.f_globals.get("__name__", "") if trace is not None else ""
+        reader = module.partition(".")[0]
+        structured = isinstance(exc, (BadZipFile, ParseError, InvalidFileException, EOFError,
+                                      StructError, CompressionError, UnicodeError))
+        if not structured and reader not in {"openpyxl", "zipfile", "lxml", "xml", "et_xmlfile",
+                                             "pandas", "xlrd", "defusedxml"}:
+            raise
+        raise WorkbookFormatError(f"工作簿无效或损坏（{type(exc).__name__}）：{exc}") from exc
 
 
 _NORMALIZATION_SUMMARY_KEYS = {
@@ -62,7 +100,7 @@ SUMMARY_COLUMNS = [
     "frame_count",
     "used_frame_count_after_review",
     "excluded_frame_count",
-    "target_normalization_seconds",
+    "target_normalization_seconds", "peak_intensity_basis",
 ]
 
 
@@ -169,6 +207,9 @@ def export_records_to_excel(
             writer, sheet_name="CosmicRayLog", index=False
         )
 
+    from processing.excel_guide import explain
+    stage=records[0].metadata.get("processing_stage","") if records else ""
+    explain(output_path,"光谱处理结果",stage)
     return output_path
 
 
@@ -182,90 +223,119 @@ def _parse_metadata_json(value) -> dict[str, Any]:
         return {}
 
 
-def load_records_from_excel(path) -> list[SpectrumRecord]:
+def load_records_from_excel(path, *, include_workbook_locator=False, strict=False, logical_source=None) -> list[SpectrumRecord]:
     path = Path(path)
-    workbook = pd.ExcelFile(path)
-    records: list[SpectrumRecord] = []
+    with disk(path).open("rb") as input_stream, pd.ExcelFile(input_stream) as workbook:
+        path = Path(logical_source) if logical_source is not None else path
+        records: list[SpectrumRecord] = []
 
-    if "Summary" in workbook.sheet_names:
-        summary_df = pd.read_excel(path, sheet_name="Summary")
-        for _, row in summary_df.iterrows():
-            sheet_name = str(row.get("sheet_name", "")).strip()
-            if not sheet_name or sheet_name not in workbook.sheet_names:
-                continue
-            frame_df = pd.read_excel(path, sheet_name=sheet_name)
-            if "IR Wavenumber (cm-1)" not in frame_df.columns:
-                continue
-            ir_axis = pd.to_numeric(
-                frame_df["IR Wavenumber (cm-1)"], errors="coerce"
-            ).to_numpy(float)
-            if "SFG Wavelength (nm)" in frame_df.columns:
-                wavelength = pd.to_numeric(
-                    frame_df["SFG Wavelength (nm)"], errors="coerce"
-                ).to_numpy(float)
-            else:
-                wavelength = np.full(ir_axis.shape, np.nan)
-
-            intensity_column = (
-                "Final Intensity"
-                if "Final Intensity" in frame_df.columns
-                else frame_df.columns[-1]
-            )
-            intensity = pd.to_numeric(
-                frame_df[intensity_column], errors="coerce"
-            ).to_numpy(float)
-
-            metadata = _parse_metadata_json(row.get("metadata_json", ""))
-            for column in SUMMARY_COLUMNS[3:]:
-                value = row.get(column, "")
-                if value in (None, "") or (
-                    isinstance(value, float) and np.isnan(value)
-                ):
+        if "Summary" in workbook.sheet_names:
+            summary_df = workbook.parse(sheet_name="Summary")
+            for row_index, row in summary_df.iterrows():
+                sheet_name = str(row.get("sheet_name", "")).strip()
+                if not sheet_name or sheet_name not in workbook.sheet_names:
                     continue
-                normalization_key = _NORMALIZATION_SUMMARY_KEYS.get(column)
-                if normalization_key and normalization_key in metadata:
-                    metadata[normalization_key] = value
+                frame_df = workbook.parse(sheet_name=sheet_name)
+                if "IR Wavenumber (cm-1)" not in frame_df.columns:
+                    continue
+                ir_axis = pd.to_numeric(
+                    frame_df["IR Wavenumber (cm-1)"], errors="coerce"
+                ).to_numpy(float)
+                if "SFG Wavelength (nm)" in frame_df.columns:
+                    wavelength = pd.to_numeric(
+                        frame_df["SFG Wavelength (nm)"], errors="coerce"
+                    ).to_numpy(float)
                 else:
-                    metadata[column] = (
-                        str(value)
-                        if column in {"app_version", "od_value", "filter_value"}
-                        else value
-                    )
+                    wavelength = np.full(ir_axis.shape, np.nan)
 
-            display_name = str(row.get("display_name", sheet_name))
-            source_file = str(row.get("source_file", path))
+                recognized = [name for name in frame_df.columns
+                              if str(name).startswith(("Normalized Frame ", "Cleaned Frame ", "Raw Frame "))]
+                if strict and "Final Intensity" not in frame_df.columns and len(recognized) != 1:
+                    # An export with several separate frames does not declare a final spectrum.
+                    continue
+                intensity_column = (
+                    "Final Intensity"
+                    if "Final Intensity" in frame_df.columns
+                    else recognized[0] if strict else frame_df.columns[-1]
+                )
+                intensity = pd.to_numeric(
+                    frame_df[intensity_column], errors="coerce"
+                ).to_numpy(float)
+
+                metadata = _parse_metadata_json(row.get("metadata_json", ""))
+                for column in SUMMARY_COLUMNS[3:]:
+                    value = row.get(column, "")
+                    if value in (None, "") or (
+                        isinstance(value, float) and np.isnan(value)
+                    ):
+                        continue
+                    normalization_key = _NORMALIZATION_SUMMARY_KEYS.get(column)
+                    if normalization_key and normalization_key in metadata:
+                        metadata[normalization_key] = value
+                    else:
+                        metadata[column] = (
+                            str(value)
+                            if column in {"app_version", "od_value", "filter_value"}
+                            else value
+                        )
+
+                if strict:
+                    if ir_axis.size < 2 or not (np.isfinite(ir_axis) & np.isfinite(intensity)).all():
+                        continue
+                    if metadata.get("processing_stage") not in {
+                        "imported", "cosmic_cleaned", "cosmic_time_normalized", "time_normalized",
+                        "background_corrected", "smoothed", "reference_normalized",
+                    }:
+                        metadata["processing_stage"] = "unknown"
+                    metadata["project_input_source"] = "program_export"
+                if include_workbook_locator:
+                    metadata["project_excel_x_column"] = "IR Wavenumber (cm-1)"
+                    metadata["project_excel_y_column"] = str(intensity_column)
+                    metadata["project_excel_sheet"] = sheet_name
+                    metadata["project_excel_summary_row"] = int(row_index) + 2
+                display_name = str(row.get("display_name", sheet_name))
+                source_file = str(row.get("source_file", path))
+                record = SpectrumRecord(
+                    source_path=Path(source_file),
+                    display_name=display_name,
+                    wavelength_nm=wavelength,
+                    ir_wavenumber_cm=ir_axis,
+                    raw_frames=np.asarray([intensity], dtype=float),
+                    metadata=metadata,
+                )
+                record.final_spectrum = intensity
+                records.append(record)
+            return records
+
+        # 普通 workbook 以每个可读取工作表作为一张独立光谱。
+        for sheet_name in workbook.sheet_names:
+            if sheet_name == "说明":
+                continue
+            frame_df = workbook.parse(sheet_name=sheet_name)
+            if frame_df.shape[1] < 2 or (strict and frame_df.shape[1] != 2):
+                continue
+            x = pd.to_numeric(frame_df.iloc[:, 0], errors="coerce").to_numpy(float)
+            y = pd.to_numeric(frame_df.iloc[:, 1], errors="coerce").to_numpy(float)
+            valid = np.isfinite(x) & np.isfinite(y)
+            if strict and any(word in str(frame_df.columns[0]).casefold() for word in ("wavelength", "波长")):
+                continue
+            if np.count_nonzero(valid) < 2:
+                continue
+            x = x[valid]
+            y = y[valid]
             record = SpectrumRecord(
-                source_path=Path(source_file),
-                display_name=display_name,
-                wavelength_nm=wavelength,
-                ir_wavenumber_cm=ir_axis,
-                raw_frames=np.asarray([intensity], dtype=float),
-                metadata=metadata,
+                source_path=path,
+                display_name=sheet_name,
+                wavelength_nm=np.full(x.shape, np.nan),
+                ir_wavenumber_cm=x,
+                raw_frames=np.asarray([y], dtype=float),
+                metadata={"processing_stage": "unknown" if strict else "imported_excel",
+                          "project_input_source": "external_excel"},
             )
-            record.final_spectrum = intensity
+            if include_workbook_locator:
+                record.metadata["project_excel_x_column"] = f"{frame_df.columns[0]}（按红外波数读取）"
+                record.metadata["project_excel_y_column"] = str(frame_df.columns[1])
+                record.metadata["project_excel_sheet"] = sheet_name
+            record.final_spectrum = y
             records.append(record)
         return records
-
-    # 普通 workbook 以每个可读取工作表作为一张独立光谱。
-    for sheet_name in workbook.sheet_names:
-        frame_df = pd.read_excel(path, sheet_name=sheet_name)
-        if frame_df.shape[1] < 2:
-            continue
-        x = pd.to_numeric(frame_df.iloc[:, 0], errors="coerce").to_numpy(float)
-        y = pd.to_numeric(frame_df.iloc[:, 1], errors="coerce").to_numpy(float)
-        valid = np.isfinite(x) & np.isfinite(y)
-        if np.count_nonzero(valid) < 2:
-            continue
-        x = x[valid]
-        y = y[valid]
-        record = SpectrumRecord(
-            source_path=path,
-            display_name=sheet_name,
-            wavelength_nm=np.full(x.shape, np.nan),
-            ir_wavenumber_cm=x,
-            raw_frames=np.asarray([y], dtype=float),
-            metadata={"processing_stage": "imported_excel"},
-        )
-        record.final_spectrum = y
-        records.append(record)
-    return records

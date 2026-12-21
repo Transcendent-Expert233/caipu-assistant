@@ -162,7 +162,7 @@ class LightFieldController:
                 self.auto.Dispose()
                 messages.append("LightField Automation 已 Dispose")
             except Exception as exc:
-                messages.append(f"LightField Dispose 失败，已忽略：{type(exc).__name__}: {exc}")
+                return False, f"LightField Dispose 失败，请重试安全退出：{type(exc).__name__}: {exc}"
 
         try:
             import System
@@ -211,6 +211,7 @@ class LightFieldController:
         if experiment_name == "":
             return False, "实验名为空，无法加载"
 
+        self._grating_raw_lookup.clear()
         try:
             self.experiment.Load(experiment_name)
             self.experiment = self.application.Experiment
@@ -726,6 +727,11 @@ class LightFieldController:
         )
         acquisition_started_at = time.time()
 
+        stop_event = request.get("project_stop_event")
+
+        def stop_pending():
+            return self._stop_requested or (stop_event is not None and stop_event.is_set())
+
         completed_event = None
         completed_handler = None
 
@@ -744,7 +750,7 @@ class LightFieldController:
             # 用户可能在参数配置期间按下 STOP。此时尚未发送 Acquire，
             # 取消请求在采集启动前直接结束本次任务。
             with self._state_lock:
-                stop_before_acquire = bool(self._stop_requested)
+                stop_before_acquire = bool(stop_pending())
 
             if stop_before_acquire:
                 return {
@@ -793,7 +799,7 @@ class LightFieldController:
                 if completed_event.WaitOne(250):
                     completed_by_event = True
                     with self._state_lock:
-                        stopped = bool(self._stop_requested)
+                        stopped = bool(stop_pending())
                     break
 
                 running_now = self._safe_bool_property(
@@ -804,7 +810,7 @@ class LightFieldController:
                 seen_running = seen_running or running_now
 
                 with self._state_lock:
-                    stopped = bool(self._stop_requested)
+                    stopped = bool(stop_pending())
 
                 if not stopped and time.time() > watchdog_deadline:
                     timeout_message = (

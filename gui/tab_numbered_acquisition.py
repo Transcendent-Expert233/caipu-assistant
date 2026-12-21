@@ -27,9 +27,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.widgets import theme
+from gui.widgets.action_icons import decorate
+from utils.acquisition_naming import ACQUISITION_PATH_LIMIT
+from gui.widgets.device_status_badge import DeviceStatusBadge
 from gui.widgets.button_styles import (
     style_primary_action_button,
-    style_safe_exit_button,
 )
 
 from gui.widgets.scroll_layout import configure_page_scroll_area
@@ -43,7 +46,6 @@ from gui.acquisition_thread import (
 from gui.widgets.ui_layouts import (
     add_labeled_widget_row,
     add_left_aligned_action_row,
-    add_safe_exit_footer,
 )
 from gui.widgets.log_panel import LogPanel
 from gui.widgets.message_boxes import ask_yes_no
@@ -87,7 +89,7 @@ class NumberedAcquisitionTab(QWidget):
     """普通采谱页面。"""
 
     acquisition_state_changed = Signal(bool)
-    safe_exit_requested = Signal()
+    hardware_settings_requested = Signal()
 
     POLARIZATION_OPTIONS = [
         "PPP", "PPS", "PSP", "PSS",
@@ -99,13 +101,18 @@ class NumberedAcquisitionTab(QWidget):
         config_manager,
         lightfield_controller,
         parent=None,
+        *,
+        project=None,
+        project_tags=None,
     ):
         super().__init__(parent)
 
         self.config_manager = config_manager
         self.lightfield_controller = lightfield_controller
         self._external_busy_provider = None
-        self.tag_manager = TagManager()
+        self.device_status_source = None
+        self.project = project
+        self.tag_manager = project_tags if project_tags is not None else TagManager()
 
         stored_type_names = self.config_manager.get(
             "experiment_type_names",
@@ -132,6 +139,11 @@ class NumberedAcquisitionTab(QWidget):
         self._build_ui()
         self._connect_signals()
         self._load_defaults()
+        if self.project is not None:
+            self.root_path_edit.setReadOnly(True)
+            self.browse_root_button.hide()
+            self.root_path_edit.setToolTip("采集保存到当前项目的 Experiments 目录。")
+            self._attach_project_records()
         self._update_combination_state()
         self._update_round_mode_state()
         self._rebuild_quick_tag_buttons()
@@ -144,6 +156,50 @@ class NumberedAcquisitionTab(QWidget):
         self._refresh_connection_status()
         if getattr(self.tag_manager, "last_warning", ""):
             self.log_panel.append("命名标签配置警告：" + self.tag_manager.last_warning)
+
+    def _attach_project_records(self):
+        from gui.project_manager.acquisition import CaptureRecords
+        self.project_records = CaptureRecords(self.project, self.project_mode)
+        layout = self.scroll_content.layout()
+        layout.insertWidget(layout.indexOf(self.preview_group) + 1, self.project_records)
+
+    project_mode = "numbered"
+
+    def _add_hardware_notice(self, layout):
+        if self.project is None:
+            return
+        self.hardware_notice = QWidget(self)
+        self.hardware_notice.setObjectName("acquisitionHardwareNotice")
+        theme.mark(self.hardware_notice, "caipuNotice", "attention")
+        notice_layout = QHBoxLayout(self.hardware_notice)
+        notice_layout.setContentsMargins(10, 6, 10, 6)
+        self.hardware_notice_text = QLabel()
+        self.hardware_notice_text.setWordWrap(True)
+        notice_layout.addWidget(self.hardware_notice_text, 1)
+        self.hardware_settings_button = QPushButton("前往硬件与设备")
+        self.hardware_settings_button.clicked.connect(self.hardware_settings_requested)
+        notice_layout.addWidget(self.hardware_settings_button)
+        layout.addWidget(self.hardware_notice)
+
+    def _project_setup_blocker(self):
+        if self.project is None:
+            return ""
+        return self.project.setup.capture_blocker(self.project_mode)
+
+    def _refresh_hardware_notice(self):
+        blocker = self._project_setup_blocker()
+        if self.project is not None:
+            if blocker:
+                self.hardware_notice_text.setText(blocker)
+            self.hardware_notice.setVisible(bool(blocker))
+        return not blocker
+
+    def _check_project_setup(self):
+        blocker = self._project_setup_blocker()
+        if blocker:
+            QMessageBox.warning(self, "采谱前需要设置硬件", f"请前往「硬件与设备」。{blocker}")
+            return False
+        return True
 
     @property
     def is_acquiring(self):
@@ -166,29 +222,13 @@ class NumberedAcquisitionTab(QWidget):
     # ================================================================
 
     def _create_widgets(self):
-        self.connection_status = QLabel("LightField：未连接")
+        self.connection_status = DeviceStatusBadge("LightField")
         self.current_experiment_label = QLabel("当前实验：未读取")
 
-        self.stop_button = QPushButton("■ STOP")
+        self.stop_button = QPushButton("STOP")
+        decorate(self.stop_button, "stop_light")
         self.stop_button.setEnabled(False)
-        self.stop_button.setStyleSheet(
-            """
-            QPushButton {
-                background-color: #c62828;
-                color: white;
-                font-size: 12pt;
-                font-weight: bold;
-                padding: 8px 22px;
-                border-radius: 6px;
-            }
-            QPushButton:hover { background-color: #b71c1c; }
-            QPushButton:pressed { background-color: #8e0000; }
-            QPushButton:disabled {
-                background-color: #bdbdbd;
-                color: #eeeeee;
-            }
-            """
-        )
+        theme.style_button(self.stop_button, "danger")
 
         # 采谱参数
         self.shutter_combo = NoWheelComboBox()
@@ -262,38 +302,39 @@ class NumberedAcquisitionTab(QWidget):
         self.background_combo.setFixedWidth(140)
 
         self.include_polarization_check = QCheckBox("包含")
-        self.include_polarization_check.setChecked(False)
+        self.include_polarization_check.setChecked(True)
         self.polarization_combo = NoWheelComboBox()
         self.polarization_combo.setEditable(True)
         self.polarization_combo.addItems(self.POLARIZATION_OPTIONS)
         self.polarization_combo.setFixedWidth(150)
 
         self.include_sample_check = QCheckBox("包含")
-        self.include_sample_check.setChecked(False)
-        self.sample_edit = QLineEdit()
+        self.include_sample_check.setChecked(True)
+        self.sample_edit = QLineEdit("")
         # 实验对象名称允许适度偏长，但不随窗口最大化而无限扩展。
-        self.sample_edit.setFixedWidth(840)
+        self.sample_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         self.include_grating_check = QCheckBox("包含")
-        self.include_grating_check.setChecked(False)
+        self.include_grating_check.setChecked(True)
         self.grating_edit = QLineEdit()
         self.grating_edit.setFixedWidth(220)
         self.sync_grating_button = QPushButton("从第一页同步")
         self.sync_grating_button.setFixedWidth(112)
 
         self.include_ir_power_check = QCheckBox("包含")
-        self.include_ir_power_check.setChecked(False)
+        self.include_ir_power_check.setChecked(True)
         self.ir_power_spin = NoWheelDoubleSpinBox()
-        self.ir_power_spin.setRange(0.0, 1000000.0)
         self.ir_power_spin.setDecimals(1)
+        self.ir_power_spin.setRange(-0.1, 1000000.0)
+        self.ir_power_spin.setSpecialValueText("未填写")
         self.ir_power_spin.setSingleStep(0.1)
         self.ir_power_spin.setSuffix(" mW")
         self.ir_power_spin.setFixedWidth(150)
-        self.ir_power_location_edit = QLineEdit()
+        self.ir_power_location_edit = QLineEdit("")
         self.ir_power_location_edit.setFixedWidth(180)
 
         self.include_ir_wavenumber_check = QCheckBox("包含")
-        self.include_ir_wavenumber_check.setChecked(False)
+        self.include_ir_wavenumber_check.setChecked(True)
         self.ir_wavenumber_spin = NoWheelSpinBox()
         self.ir_wavenumber_spin.setRange(1, 100000)
         self.ir_wavenumber_spin.setSingleStep(10)
@@ -303,33 +344,35 @@ class NumberedAcquisitionTab(QWidget):
         self.sync_ir_wavenumber_button.setFixedWidth(112)
 
         self.include_nir_power_check = QCheckBox("包含")
-        self.include_nir_power_check.setChecked(False)
+        self.include_nir_power_check.setChecked(True)
         self.nir_power_spin = NoWheelDoubleSpinBox()
-        self.nir_power_spin.setRange(0.0, 1000000.0)
         self.nir_power_spin.setDecimals(1)
+        self.nir_power_spin.setRange(-0.1, 1000000.0)
+        self.nir_power_spin.setSpecialValueText("未填写")
         self.nir_power_spin.setSingleStep(0.1)
         self.nir_power_spin.setSuffix(" mW")
         self.nir_power_spin.setFixedWidth(150)
-        self.nir_power_location_edit = QLineEdit()
+        self.nir_power_location_edit = QLineEdit("")
         self.nir_power_location_edit.setFixedWidth(180)
 
         self.include_od_check = QCheckBox("包含")
         self.include_od_check.setChecked(False)
         self.od_value_edit = QLineEdit()
         self.od_value_edit.setFixedWidth(140)
-        self.od_value_edit.setPlaceholderText("填写 OD 数值")
+        self.od_value_edit.setPlaceholderText("例如 10")
 
         self.include_filter_check = QCheckBox("包含")
         self.include_filter_check.setChecked(False)
         self.filter_value_edit = QLineEdit()
         self.filter_value_edit.setFixedWidth(180)
-        self.filter_value_edit.setPlaceholderText("填写滤光片标识")
+        self.filter_value_edit.setPlaceholderText("例如 型号 A")
 
         self.include_delay_check = QCheckBox("包含")
-        self.include_delay_check.setChecked(False)
+        self.include_delay_check.setChecked(True)
         self.delay_spin = NoWheelDoubleSpinBox()
-        self.delay_spin.setRange(-1000000.0, 1000000.0)
         self.delay_spin.setDecimals(3)
+        self.delay_spin.setRange(-1000000.001, 1000000.0)
+        self.delay_spin.setSpecialValueText("未填写")
         self.delay_spin.setFixedWidth(150)
 
         self.include_summary_check = QCheckBox("包含")
@@ -368,17 +411,12 @@ class NumberedAcquisitionTab(QWidget):
 
         self.preview_warning = QLabel()
         self.preview_warning.setWordWrap(True)
-        self.preview_warning.setStyleSheet("color: #c62828;")
+        self.preview_warning.setStyleSheet("color: " + theme.color("warning_ink"))
 
-        self.start_button = QPushButton("开始编号采谱")
+        self.start_button = QPushButton("开始采谱")
         style_primary_action_button(self.start_button)
+        decorate(self.start_button, "record")
 
-        self.safe_exit_button = QPushButton("安全退出并释放资源")
-        style_safe_exit_button(self.safe_exit_button)
-        self.safe_exit_button.setToolTip(
-            "释放 LightField 和 Kinesis 资源。采谱过程中请先使用 STOP。"
-        )
-        self.safe_exit_button.setToolTipDuration(15000)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
@@ -399,7 +437,7 @@ class NumberedAcquisitionTab(QWidget):
         header_layout = QHBoxLayout()
         title_layout = QVBoxLayout()
         title = QLabel("普通采谱")
-        title.setStyleSheet("font-size: 14.25pt; font-weight: bold;")
+        theme.heading(title)
         subtitle = QLabel(
             "设置 LightField 采谱参数、双编号和文件名后执行一次采谱。"
         )
@@ -410,6 +448,8 @@ class NumberedAcquisitionTab(QWidget):
         add_left_aligned_action_row(
             outer_layout, [self.start_button, self.stop_button], spacing=8, top_margin=0
         )
+
+        self._add_hardware_notice(outer_layout)
 
         status_layout = QHBoxLayout()
         status_layout.addWidget(self.connection_status)
@@ -429,7 +469,8 @@ class NumberedAcquisitionTab(QWidget):
         content_layout.addWidget(self._build_acquisition_group())
         content_layout.addWidget(self._build_numbering_group())
         content_layout.addWidget(self._build_naming_group())
-        content_layout.addWidget(self._build_preview_group())
+        self.preview_group = self._build_preview_group()
+        content_layout.addWidget(self.preview_group)
 
         content_layout.addWidget(self.progress_bar)
         content_layout.addWidget(QLabel("日志："))
@@ -438,34 +479,10 @@ class NumberedAcquisitionTab(QWidget):
         scroll.setWidget(self.scroll_content)
         outer_layout.addWidget(scroll, 1)
 
-        add_safe_exit_footer(outer_layout, self.safe_exit_button)
 
-    @staticmethod
-    def _apply_group_title_style(group):
-        group.setStyleSheet(
-            """
-            QGroupBox {
-                font-size: 12pt;
-                font-weight: bold;
-            }
-            QGroupBox QLabel,
-            QGroupBox QPushButton,
-            QGroupBox QLineEdit,
-            QGroupBox QComboBox,
-            QGroupBox QDoubleSpinBox,
-            QGroupBox QSpinBox,
-            QGroupBox QRadioButton,
-            QGroupBox QCheckBox,
-            QGroupBox QTabWidget {
-                font-size: 9.75pt;
-                font-weight: normal;
-            }
-            """
-        )
 
     def _build_acquisition_group(self):
         group = QGroupBox("LightField 采谱参数")
-        self._apply_group_title_style(group)
         layout = QVBoxLayout(group)
         layout.setSpacing(7)
 
@@ -503,6 +520,8 @@ class NumberedAcquisitionTab(QWidget):
             "Sum 表示将多次曝光的对应像素求和后保存为一个 frame。"
         )
         combination_note.setWordWrap(True)
+        combination_note.setMinimumWidth(0)
+        combination_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(combination_note)
 
         cosmic_warning = QLabel(
@@ -510,7 +529,9 @@ class NumberedAcquisitionTab(QWidget):
             "如需可靠识别和去除宇宙射线，建议每帧曝光次数设为 1，并保存多个独立 frame。"
         )
         cosmic_warning.setWordWrap(True)
-        cosmic_warning.setStyleSheet("color: #c62828;")
+        cosmic_warning.setMinimumWidth(0)
+        cosmic_warning.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        theme.mark(cosmic_warning, "caipuText", "error")
         layout.addWidget(cosmic_warning)
 
         add_labeled_widget_row(layout, "命名中的采谱摘要：", self.acquisition_summary_label)
@@ -519,7 +540,6 @@ class NumberedAcquisitionTab(QWidget):
 
     def _build_numbering_group(self):
         group = QGroupBox("保存路径与双编号")
-        self._apply_group_title_style(group)
         layout = QGridLayout(group)
 
         # ============================================================
@@ -545,6 +565,9 @@ class NumberedAcquisitionTab(QWidget):
             0,
             5,
         )
+        copy_root = QPushButton("复制路径")
+        copy_root.clicked.connect(lambda: self._copy_path(self.root_path_edit.text()))
+        layout.addWidget(copy_root, 0, 6)
 
         # ============================================================
         # 第 2 行：实验类型编号
@@ -662,7 +685,6 @@ class NumberedAcquisitionTab(QWidget):
 
     def _build_naming_group(self):
         group = QGroupBox("文件名命名方式")
-        self._apply_group_title_style(group)
         layout = QVBoxLayout(group)
 
         structured_tab = QWidget()
@@ -699,7 +721,7 @@ class NumberedAcquisitionTab(QWidget):
         structured_layout.addWidget(QLabel("实验对象"), 3, 1)
         structured_layout.addWidget(self.sample_edit, 3, 2)
         structured_layout.addWidget(
-            QLabel("填写当前样品或实验对象名称。"), 3, 3
+            QLabel("填写这次测量的样品名称。"), 3, 3
         )
 
         structured_layout.addWidget(self.include_grating_check, 4, 0)
@@ -727,7 +749,7 @@ class NumberedAcquisitionTab(QWidget):
         ir_power_box.addStretch(1)
         structured_layout.addLayout(ir_power_box, 5, 2)
         structured_layout.addWidget(
-            QLabel("填写 IR 功率及其测量位置说明。"), 5, 3
+            QLabel("按实际测量填写 IR 功率和位置。"), 5, 3
         )
 
         structured_layout.addWidget(self.include_ir_wavenumber_check, 6, 0)
@@ -754,28 +776,28 @@ class NumberedAcquisitionTab(QWidget):
         nir_power_box.addStretch(1)
         structured_layout.addLayout(nir_power_box, 7, 2)
         structured_layout.addWidget(
-            QLabel("填写 NIR 功率及其测量位置说明。"), 7, 3
+            QLabel("按实际测量填写 NIR 功率和位置。"), 7, 3
         )
 
         structured_layout.addWidget(self.include_od_check, 8, 0)
         structured_layout.addWidget(QLabel("光强滤光片"), 8, 1)
         structured_layout.addWidget(self.od_value_edit, 8, 2)
         structured_layout.addWidget(
-            QLabel("可填写收集光路的 OD 标识。"), 8, 3
+            QLabel("命名为 od 数值，例如 od 10。"), 8, 3
         )
 
         structured_layout.addWidget(self.include_filter_check, 9, 0)
         structured_layout.addWidget(QLabel("光谱滤光片"), 9, 1)
         structured_layout.addWidget(self.filter_value_edit, 9, 2)
         structured_layout.addWidget(
-            QLabel("可填写本次实验使用的光谱滤光片标识。"), 9, 3
+            QLabel("命名为 filter 型号，例如 filter 型号 A。"), 9, 3
         )
 
         structured_layout.addWidget(self.include_delay_check, 10, 0)
         structured_layout.addWidget(QLabel("Delay"), 10, 1)
         structured_layout.addWidget(self.delay_spin, 10, 2)
         structured_layout.addWidget(
-            QLabel("填写本次实验的时间延迟。"), 10, 3
+            QLabel("填写实际延迟；未测量时可留空。"), 10, 3
         )
 
         structured_layout.addWidget(self.include_summary_check, 11, 0)
@@ -825,20 +847,29 @@ class NumberedAcquisitionTab(QWidget):
             "建议按规范填写 NIR BG、IR BG、1s(5 exp per frame, avg)×3 等关键词，便于后续识别。"
         )
         naming_note.setWordWrap(True)
-        naming_note.setStyleSheet("color: #c62828;")
+        naming_note.setStyleSheet("color: " + theme.color("muted"))
         layout.addWidget(naming_note)
 
+        for row in range(1, structured_layout.rowCount()):
+            item = structured_layout.itemAtPosition(row, 3)
+            if item is not None and isinstance(item.widget(), QLabel):
+                item.widget().setWordWrap(True)
         return group
 
     def _build_preview_group(self):
         group = QGroupBox("即时预览")
-        self._apply_group_title_style(group)
         layout = QVBoxLayout(group)
 
         layout.addWidget(QLabel("完整文件名预览："))
         layout.addWidget(self.filename_preview)
         layout.addWidget(QLabel("保存文件夹预览："))
         layout.addWidget(self.folder_preview)
+        self.path_status = QLabel()
+        self.path_status.setWordWrap(True)
+        self.path_status.hide()
+        layout.addWidget(self.path_status)
+        self._path_ready = False
+        self._planned_path = ""
         layout.addWidget(self.preview_warning)
 
         return group
@@ -857,7 +888,6 @@ class NumberedAcquisitionTab(QWidget):
         )
         self.start_button.clicked.connect(self.start_acquisition)
         self.stop_button.clicked.connect(self.request_stop)
-        self.safe_exit_button.clicked.connect(self._request_safe_exit)
 
         self.exposures_per_frame_spin.valueChanged.connect(
             self._update_combination_state
@@ -937,10 +967,7 @@ class NumberedAcquisitionTab(QWidget):
             widget.toggled.connect(self._on_naming_changed)
 
     def _load_defaults(self):
-        default_root = str(
-            self.config_manager.get("default_data_root", "")
-            or ""
-        )
+        default_root = str(self.config_manager.get("default_data_root") or "")
         self.root_path_edit.setText(default_root)
 
         shutter = str(
@@ -1007,15 +1034,15 @@ class NumberedAcquisitionTab(QWidget):
         self.sample_edit.setText(
             str(self.config_manager.get("default_sample", ""))
         )
-        self.ir_power_spin.setValue(
-            float(self.config_manager.get("default_ir_power_mw", 0.0))
-        )
+        ir_power_value = self.config_manager.get("default_ir_power_mw")
+        self.ir_power_spin.setValue(self.ir_power_spin.minimum() if ir_power_value is None else float(ir_power_value))
+        self.include_ir_power_check.setChecked(ir_power_value is not None)
         self.ir_power_location_edit.setText(
             str(self.config_manager.get("default_ir_power_location", ""))
         )
-        self.nir_power_spin.setValue(
-            float(self.config_manager.get("default_nir_power_mw", 0.0))
-        )
+        nir_power_value = self.config_manager.get("default_nir_power_mw")
+        self.nir_power_spin.setValue(self.nir_power_spin.minimum() if nir_power_value is None else float(nir_power_value))
+        self.include_nir_power_check.setChecked(nir_power_value is not None)
         self.nir_power_location_edit.setText(
             str(
                 self.config_manager.get(
@@ -1030,9 +1057,9 @@ class NumberedAcquisitionTab(QWidget):
         self.filter_value_edit.setText(
             str(self.config_manager.get("default_filter_value", ""))
         )
-        self.delay_spin.setValue(
-            float(self.config_manager.get("default_delay", 0.0))
-        )
+        delay_value = self.config_manager.get("default_delay")
+        self.delay_spin.setValue(self.delay_spin.minimum() if delay_value is None else float(delay_value))
+        self.include_delay_check.setChecked(delay_value is not None)
 
         self.sync_from_home_settings(log=False)
         self._refresh_deletable_tag_combo()
@@ -1111,6 +1138,9 @@ class NumberedAcquisitionTab(QWidget):
         custom_name,
     ):
         """处理同一编号下不同自定义文件夹名称的冲突。"""
+
+        if self.project is not None:
+            return self.project.select_folder(self, int(experiment_type), custom_name)
 
         target_folder, warnings = resolve_experiment_folder(
             root,
@@ -1237,7 +1267,7 @@ class NumberedAcquisitionTab(QWidget):
         value = float(
             self.config_manager.get(
                 "default_center_ir_wavenumber_cm",
-                1000.0,
+                3000.0,
             )
         )
         rounded_value = self._round_wavenumber_to_integer(value)
@@ -1266,26 +1296,29 @@ class NumberedAcquisitionTab(QWidget):
         except Exception:
             return True
 
-    def _refresh_connection_status(self):
-        connected = bool(
-            self.lightfield_controller is not None
-            and self.lightfield_controller.is_connected
+    def _refresh_lightfield_badge(self):
+        source = self.device_status_source
+        return self.connection_status.refresh_from_controller(
+            self.lightfield_controller, source.lightfield_status if source is not None else None,
         )
 
+    def _refresh_connection_status(self):
+        connected = self._refresh_lightfield_badge()
         if connected:
-            self.connection_status.setText("LightField：已连接")
             experiment_name = str(
                 self.config_manager.get("default_lightfield_experiment", "")
             ).strip()
+            if self.project is not None:
+                experiment_name = self.project.setup.runtime.last_experiment or ""
             self.current_experiment_label.setText(
                 f"当前实验：{experiment_name or '已连接，未记录实验名'}"
             )
         else:
-            self.connection_status.setText("LightField：未连接")
             self.current_experiment_label.setText("当前实验：未读取")
 
+        hardware_ready = self._refresh_hardware_notice()
         self.start_button.setEnabled(
-            connected and not self._is_acquiring and not self._external_busy()
+            connected and hardware_ready and self._path_ready and not self._is_acquiring and not self._external_busy()
         )
 
     def _update_combination_state(self, value=None):
@@ -1326,19 +1359,19 @@ class NumberedAcquisitionTab(QWidget):
             "include_grating": self.include_grating_check.isChecked(),
             "grating": self.grating_edit.text().strip(),
             "include_ir_power": self.include_ir_power_check.isChecked(),
-            "ir_power_mw": self.ir_power_spin.value(),
+            "ir_power_mw": None if self.ir_power_spin.value() == self.ir_power_spin.minimum() else self.ir_power_spin.value(),
             "ir_power_location": self.ir_power_location_edit.text().strip(),
             "include_ir_wavenumber": self.include_ir_wavenumber_check.isChecked(),
             "ir_wavenumber_cm": self.ir_wavenumber_spin.value(),
             "include_nir_power": self.include_nir_power_check.isChecked(),
-            "nir_power_mw": self.nir_power_spin.value(),
+            "nir_power_mw": None if self.nir_power_spin.value() == self.nir_power_spin.minimum() else self.nir_power_spin.value(),
             "nir_power_location": self.nir_power_location_edit.text().strip(),
             "include_od": self.include_od_check.isChecked(),
             "od_value": self.od_value_edit.text().strip(),
             "include_filter": self.include_filter_check.isChecked(),
             "filter_value": self.filter_value_edit.text().strip(),
             "include_delay": self.include_delay_check.isChecked(),
-            "delay": self.delay_spin.value(),
+            "delay": None if self.delay_spin.value() == self.delay_spin.minimum() else self.delay_spin.value(),
             "include_acquisition_summary": self.include_summary_check.isChecked(),
             "acquisition_summary": summary,
         }
@@ -1348,9 +1381,11 @@ class NumberedAcquisitionTab(QWidget):
             return "-".join(build_structured_tokens(self._structured_values()))
         return normalize_free_suffix(self.free_suffix_edit.text())
 
-    def _current_round_number(self, folder):
+    def _current_round_number(self, folder, *, refresh=False):
         if self.manual_round_radio.isChecked():
             return int(self.manual_round_spin.value())
+        if self.project is not None:
+            return self.project.next_round(folder, int(self.auto_round_start_spin.value()), refresh=refresh)
         return int(
             scan_next_round_number(
                 folder,
@@ -1370,6 +1405,53 @@ class NumberedAcquisitionTab(QWidget):
         self.acquisition_summary_label.setText(summary)
         self._rebuild_quick_tag_buttons()
         self.update_preview()
+
+    @staticmethod
+    def _copy_path(path):
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.clipboard().setText(path)
+
+    def _planned_names(self, experiment_type, round_number):
+        yield build_numbered_base_name(experiment_type, round_number, self._current_suffix())
+
+    def _check_planned_paths(self, folder, experiment_type, round_number):
+        longest = ""
+        problems = []
+        for name in self._planned_names(experiment_type, round_number):
+            path = str(folder / f"{name}.spe")
+            if len(path) > len(longest):
+                longest = path
+            if not problems:
+                problems = validate_output_path(folder, name)
+        return longest, problems
+
+    def _show_path_summary(self, folder=None, round_number=None):
+        self._planned_path = ""
+        self._path_ready = False
+        message = ""
+        state = "attention"
+        if folder is not None:
+            try:
+                self._planned_path, problems = self._check_planned_paths(folder, self.experiment_type_spin.value(), round_number)
+            except (ValueError, OSError) as exc:
+                problems = [str(exc)]
+            length = len(self._planned_path)
+            self._path_ready = bool(self._planned_path) and not problems
+            if length > ACQUISITION_PATH_LIMIT:
+                state = "error"
+                message = f"完整文件路径过长（{length}/{ACQUISITION_PATH_LIMIT} 字符），请缩短文件名或保存位置。"
+            elif problems:
+                state = "error"
+                message = "无法开始采谱。" + " ".join(problems)
+            elif length >= ACQUISITION_PATH_LIMIT - 15:
+                message = f"完整文件路径已接近长度上限（{length}/{ACQUISITION_PATH_LIMIT} 字符）。"
+        self.path_status.setText(message)
+        self.path_status.setToolTip(self._planned_path)
+        theme.set_status(self.path_status, state)
+        self.path_status.setVisible(bool(message))
+        if hasattr(self, "connection_timer"):
+            self._refresh_connection_status()
 
     def update_preview(self):
         root_text = self.root_path_edit.text().strip()
@@ -1402,11 +1484,13 @@ class NumberedAcquisitionTab(QWidget):
                 self.folder_preview.setText(
                     f"实验类型{int(experiment_type):02d}-<请填写自定义名称>"
                 )
+            self.preview_warning.show()
             self.preview_warning.setText(
                 "请填写实验类型名称。正式采谱时文件夹将按“实验类型01-自定义名称”创建。"
             )
             self._preview_folder = None
             self._preview_base_name = base_name
+            self._show_path_summary()
             return
 
         if not root_text:
@@ -1419,19 +1503,24 @@ class NumberedAcquisitionTab(QWidget):
             self.folder_preview.setText(
                 f"实验类型{int(experiment_type):02d}-{cleaned_name}"
             )
+            self.preview_warning.show()
             self.preview_warning.setText("请先选择实验数据根目录")
             self._preview_folder = None
             self._preview_base_name = base_name
+            self._show_path_summary()
             return
 
-        root = Path(root_text)
-        folder, warnings = resolve_experiment_folder(
-            root,
-            experiment_type,
-            custom_folder_name,
-            create=False,
-        )
-        round_number = self._current_round_number(folder)
+        root = Path(root_text).absolute()
+        if self.project is not None:
+            folder, warnings = self.project.preview_folder(experiment_type, custom_folder_name)
+        else:
+            folder, warnings = resolve_experiment_folder(
+                root, experiment_type, custom_folder_name, create=False,
+            )
+        try:
+            round_number = self._current_round_number(folder)
+        except (ValueError, OSError, RuntimeError) as exc:
+            warnings.append(str(exc))
         base_name = build_numbered_base_name(
             experiment_type,
             round_number,
@@ -1442,12 +1531,12 @@ class NumberedAcquisitionTab(QWidget):
         self.filename_preview.setText(f"{base_name}.spe")
         self.folder_preview.setText(str(folder))
 
-        problems = list(warnings)
-        problems.extend(validate_output_path(folder, base_name))
-        self.preview_warning.setText("\n".join(problems))
+        self.preview_warning.setText("\n".join(warnings))
+        self.preview_warning.setVisible(bool(warnings))
 
         self._preview_folder = folder
         self._preview_base_name = base_name
+        self._show_path_summary(folder, round_number)
 
     def _preset_quick_tags(self):
         values = dict(self._structured_values())
@@ -1535,14 +1624,14 @@ class NumberedAcquisitionTab(QWidget):
 
         if tag.lower() == "od":
             value, accepted = QInputDialog.getText(
-                self, "光强滤光片", "请输入 OD 数值："
+                self, "光强滤光片", "请输入 OD 数值（例如 10）："
             )
             if not accepted or not value.strip():
                 return
             tag = f"od {value.strip()}"
         elif tag.lower() == "filter":
             value, accepted = QInputDialog.getText(
-                self, "光谱滤光片", "请输入滤光片型号（填写滤光片标识）："
+                self, "光谱滤光片", "请输入滤光片型号（例如 型号 A）："
             )
             if not accepted or not value.strip():
                 return
@@ -1614,29 +1703,6 @@ class NumberedAcquisitionTab(QWidget):
             self.delete_tag_combo.setCurrentIndex(index)
         self.delete_tag_combo.blockSignals(False)
 
-    def _request_safe_exit(self):
-        if self.is_acquiring:
-            QMessageBox.warning(
-                self,
-                "正在采谱",
-                "当前正在采谱，不能直接释放资源。请先使用右上角 STOP，"
-                "等待采谱停止后再安全退出。",
-            )
-            return
-
-        self.log_panel.append("已请求安全退出并释放资源...")
-        self.safe_exit_requested.emit()
-
-    def notify_safe_exit_result(self, success):
-        if success:
-            self.log_panel.append(
-                "安全退出与资源释放完成，现在可以直接关闭程序。"
-            )
-        else:
-            self.log_panel.append(
-                "安全退出未完成，请查看第一页日志中的详细信息。"
-            )
-
     # ================================================================
     # 保存路径与冲突处理
     # ================================================================
@@ -1676,6 +1742,8 @@ class NumberedAcquisitionTab(QWidget):
             )
 
     def _resolve_duplicate(self, folder, base_name):
+        if self.project is not None:
+            return self.project.rename_if_needed(self, folder, base_name), {}
         target_spe = Path(folder) / f"{base_name}.spe"
         target_json = Path(folder) / f"{base_name}.json"
 
@@ -1837,7 +1905,7 @@ class NumberedAcquisitionTab(QWidget):
     # 采谱执行
     # ================================================================
 
-    def _save_defaults(self):
+    def _form_values(self):
         experiment_type_number = int(self.experiment_type_spin.value())
         experiment_type_name = self.experiment_type_name_edit.text().strip()
         if experiment_type_name:
@@ -1847,7 +1915,7 @@ class NumberedAcquisitionTab(QWidget):
         else:
             self._experiment_type_names.pop(str(experiment_type_number), None)
 
-        settings = {
+        return {
             "default_data_root": self.root_path_edit.text().strip(),
             "default_shutter_mode": self.shutter_combo.currentData(),
             "default_exposure_seconds": self.exposure_spin.value(),
@@ -1864,15 +1932,17 @@ class NumberedAcquisitionTab(QWidget):
             "default_manual_round_number": self.manual_round_spin.value(),
             "default_polarization": self.polarization_combo.currentText().strip(),
             "default_sample": self.sample_edit.text().strip(),
-            "default_ir_power_mw": self.ir_power_spin.value(),
+            "default_ir_power_mw": None if self.ir_power_spin.value() == self.ir_power_spin.minimum() else self.ir_power_spin.value(),
             "default_ir_power_location": self.ir_power_location_edit.text().strip(),
-            "default_nir_power_mw": self.nir_power_spin.value(),
+            "default_nir_power_mw": None if self.nir_power_spin.value() == self.nir_power_spin.minimum() else self.nir_power_spin.value(),
             "default_nir_power_location": self.nir_power_location_edit.text().strip(),
             "default_od_value": self.od_value_edit.text().strip(),
             "default_filter_value": self.filter_value_edit.text().strip(),
-            "default_delay": self.delay_spin.value(),
+            "default_delay": None if self.delay_spin.value() == self.delay_spin.minimum() else self.delay_spin.value(),
         }
-        self.config_manager.update_many(settings)
+
+    def _save_defaults(self):
+        self.config_manager.update_many(self._form_values())
 
     def _build_metadata(self, base_name, folder, round_number):
         values = self._structured_values()
@@ -1968,8 +2038,11 @@ class NumberedAcquisitionTab(QWidget):
             QMessageBox.warning(
                 self,
                 "LightField 未连接",
-                "请先在第一页连接 LightField。",
+                "请先在「硬件与设备」连接 LightField。",
             )
+            return
+
+        if not self._check_project_setup():
             return
 
         root_text = self.root_path_edit.text().strip()
@@ -1977,7 +2050,7 @@ class NumberedAcquisitionTab(QWidget):
             QMessageBox.warning(self, "保存路径为空", "请选择实验数据根目录。")
             return
 
-        root = Path(root_text)
+        root = self.project.root if self.project is not None else Path(root_text).absolute()
         try:
             root.mkdir(parents=True, exist_ok=True)
         except Exception as exc:
@@ -2021,7 +2094,11 @@ class NumberedAcquisitionTab(QWidget):
         for warning in warnings:
             self.log_panel.append(warning)
 
-        round_number = self._current_round_number(folder)
+        try:
+            round_number = self._current_round_number(folder, refresh=True)
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "无法计算采集编号", str(exc))
+            return
         base_name = build_numbered_base_name(
             experiment_type,
             round_number,
@@ -2050,7 +2127,11 @@ class NumberedAcquisitionTab(QWidget):
             self.log_panel.append("用户返回检查采谱设置，本次未开始采谱。")
             return
 
-        resolved_name, backup_map = self._resolve_duplicate(folder, base_name)
+        try:
+            resolved_name, backup_map = self._resolve_duplicate(folder, base_name)
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "采集文件名不可用", str(exc))
+            return
         if resolved_name is None:
             self.log_panel.append("用户取消了本次采谱。")
             return
@@ -2079,12 +2160,18 @@ class NumberedAcquisitionTab(QWidget):
             f"最终保存帧数 = {self.frames_spin.value()}。"
         )
 
+        plan = None
         try:
+            if self.project is not None:
+                plan = self.project.prepare(folder, request, self.project_mode)
             self.acquisition_thread = NumberedAcquisitionThread(
                 self.lightfield_controller,
                 request,
                 parent=self,
+                project_plan=plan,
             )
+            if plan is not None:
+                self.acquisition_thread.project_record.connect(self.project_records.update_record)
             self.acquisition_thread.log_message.connect(self.log_panel.append)
             self.acquisition_thread.result_ready.connect(
                 self._on_acquisition_result
@@ -2098,6 +2185,8 @@ class NumberedAcquisitionTab(QWidget):
 
         except Exception as exc:
             self._set_acquiring_state(False)
+            if self.project is not None:
+                self.project.launch_failed(plan, exc)
             for restore_message in restore_backups(backup_map):
                 self.log_panel.append(restore_message)
             self.acquisition_thread = None
@@ -2114,7 +2203,9 @@ class NumberedAcquisitionTab(QWidget):
         self.stop_button.setEnabled(acquiring)
         self.start_button.setEnabled(
             not acquiring
+            and self._path_ready
             and self.lightfield_controller.is_connected
+            and not self._project_setup_blocker()
             and not self._external_busy()
         )
         self.acquisition_state_changed.emit(bool(acquiring))
@@ -2130,8 +2221,8 @@ class NumberedAcquisitionTab(QWidget):
             QMessageBox.warning(
                 self,
                 "采谱已终止",
-                "当前采谱已停止。实验轮数不会推进，"
-                "修复异常后可以使用相同名称重新采集。",
+                (message if self.project is not None else
+                 "当前采谱已停止。实验轮数不会推进，修复异常后可以使用相同名称重新采集。"),
             )
         else:
             QMessageBox.critical(self, "采谱失败", message)
@@ -2168,6 +2259,12 @@ class NumberedAcquisitionTab(QWidget):
         if self.stop_thread is not None and self.stop_thread.isRunning():
             return
 
+        if self.acquisition_thread is not None and self.project is not None:
+            self.acquisition_thread.request_project_stop()
+            if not self.lightfield_controller.is_acquiring:
+                self.stop_button.setEnabled(False)
+                self.log_panel.append("已请求停止，正在等待当前采集流程结束。")
+                return
         self.stop_button.setEnabled(False)
         self.log_panel.append("正在向 LightField 发送 STOP 命令...")
 
@@ -2181,7 +2278,7 @@ class NumberedAcquisitionTab(QWidget):
 
     def _on_stop_result(self, ok, message):
         self.log_panel.append(message)
-        if not ok:
+        if not ok and (self.project is None or self.lightfield_controller.is_acquiring):
             QMessageBox.critical(self, "STOP 失败", message)
             if self._is_acquiring:
                 self.stop_button.setEnabled(True)

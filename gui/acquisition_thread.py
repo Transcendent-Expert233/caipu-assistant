@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 
 from PySide6.QtCore import QThread, Signal
 
@@ -23,16 +24,25 @@ from utils.acquisition_metadata import (
 class NumberedAcquisitionThread(QThread):
     log_message = Signal(str)
     result_ready = Signal(dict)
+    project_record = Signal(dict)
 
-    def __init__(self, lightfield_controller, request, parent=None):
+    def __init__(self, lightfield_controller, request, parent=None, *, project_plan=None):
         super().__init__(parent)
         self.lightfield_controller = lightfield_controller
         self.request = dict(request)
+        self.project_plan = project_plan
+        self.project_stop = Event()
+
+    def request_project_stop(self):
+        self.project_stop.set()
 
     def _log(self, message):
         self.log_message.emit(str(message))
 
     def run(self):
+        if self.project_plan is not None:
+            self._run_project()
+            return
         output_folder = Path(self.request["output_directory"])
         base_name = str(self.request["base_name"])
         backup_map = dict(self.request.get("backup_map", {}))
@@ -192,6 +202,17 @@ class NumberedAcquisitionThread(QThread):
                 pass
 
         result["metadata"] = metadata
+        self.result_ready.emit(result)
+
+    def _run_project(self):
+        from application.project_capture import ProjectCaptureRun
+
+        try:
+            with ProjectCaptureRun(self.project_plan, log=self._log, report_record=self.project_record.emit) as capture:
+                result = capture.acquire(self.lightfield_controller, self.request, stop_event=self.project_stop)
+                capture.finish(result)
+        except Exception as exc:
+            result = {"status": "error", "message": f"项目采集失败：{exc}", "actual_file": ""}
         self.result_ready.emit(result)
 
 

@@ -1,0 +1,296 @@
+/* Caipu Assistant. Qt Metrics and QPalette complement this stylesheet. */
+QWidget[caipuSurface="window"] { background-color: ${window}; }
+QWidget[caipuSurface="panel"] { background-color: ${surface}; }
+QLabel[caipuText="secondary"] { color: ${muted}; }
+QLabel[caipuText="warning"] {
+    color: ${warning_ink}; background-color: ${warning}; padding: 4px 8px;
+}
+
+QPushButton {
+    color: ${ink}; background-color: ${surface};
+    border: 1px solid ${control_border}; border-radius: ${radius}px;
+    padding: 4px ${button_pad_x}px;
+}
+QPushButton:enabled:hover { background-color: ${control_hover}; }
+QPushButton:enabled:pressed,
+QPushButton:enabled:checked { background-color: ${control_pressed}; }
+
+QPushButton[caipuAction="auxiliary"]:enabled {
+    color: ${aux_ink}; background-color: ${surface}; border-color: ${aux_border};
+}
+QPushButton[caipuAction="auxiliary"]:enabled:hover {
+    background-color: ${aux_hover}; border-color: ${aux_hover_border}; color: ${aux_hover_ink};
+}
+QPushButton[caipuAction="auxiliary"]:enabled:pressed {
+    background-color: ${aux_pressed}; border-color: ${export}; color: ${aux_pressed_ink};
+}
+QPushButton[caipuAction="auxiliary"]:disabled {
+    background-color: ${disabled}; border-color: ${divider}; color: ${disabled_ink};
+}
+QPushButton[caipuAction="auxiliary"]:enabled:focus { border-color: ${focus}; border-width: 2px; }
+QPushButton[caipuShortcut="true"][caipuAction="auxiliary"]:enabled QLabel[caipuShortcutText] { color: ${aux_ink}; }
+QPushButton[caipuShortcut="true"][caipuAction="auxiliary"]:disabled QLabel[caipuShortcutText] { color: ${aux_disabled_ink}; }
+
+QToolButton[caipuPanelButton] {
+    border: 1px solid ${divider}; border-radius: ${radius}px; background: ${surface}; padding: 2px;
+}
+QToolButton[caipuPanelButton]:checked { background: ${selected}; border-color: ${aux_border}; }
+QToolButton[caipuPanelButton]:hover { background: ${aux_hover}; }
+QToolButton[caipuPanelButton]:focus { border-color: ${focus}; }
+
+QPushButton[caipuAction="primary"]:enabled { color: ${on_action}; background-color: ${primary}; border-color: ${primary}; }
+QPushButton[caipuAction="primary"]:enabled:hover { background-color: ${primary_hover}; border-color: ${primary_hover}; }
+QPushButton[caipuAction="primary"]:enabled:pressed { background-color: ${primary_pressed}; border-color: ${primary_pressed}; }
+
+QPushButton[caipuAction="export"]:enabled { color: ${on_action}; background-color: ${export}; border-color: ${export}; }
+QPushButton[caipuAction="export"]:enabled:hover { background-color: ${export_hover}; border-color: ${export_hover}; }
+QPushButton[caipuAction="export"]:enabled:pressed { background-color: ${export_pressed}; border-color: ${export_pressed}; }
+
+QPushButton[caipuAction="skip"]:enabled { color: ${on_action}; background-color: ${skip}; border-color: ${skip}; }
+QPushButton[caipuAction="skip"]:enabled:hover { background-color: ${skip_hover}; border-color: ${skip_hover}; }
+QPushButton[caipuAction="skip"]:enabled:pressed { background-color: ${skip_pressed}; border-color: ${skip_pressed}; }
+
+QPushButton[caipuAction="danger"]:enabled { color: ${on_action}; background-color: ${danger}; border-color: ${danger}; }
+QPushButton[caipuAction="danger"]:enabled:hover { background-color: ${danger_hover}; border-color: ${danger_hover}; }
+QPushButton[caipuAction="danger"]:enabled:pressed { background-color: ${danger_pressed}; border-color: ${danger_pressed}; }
+
+QPushButton[caipuAction="primary"], QPushButton[caipuAction="export"],
+QPushButton[caipuAction="skip"], QPushButton[caipuAction="danger"] { font-weight: bold; }
+
+QPushButton:disabled, QToolButton:disabled {
+    color: ${disabled_ink}; background-color: ${disabled}; border-color: ${aux_disabled_border};
+}
+QPushButton:enabled:focus { border-color: ${focus}; }
+QPushButton[caipuAction="primary"]:enabled:focus,
+QPushButton[caipuAction="export"]:enabled:focus,
+QPushButton[caipuAction="skip"]:enabled:focus,
+QPushButton[caipuAction="danger"]:enabled:focus { border-color: ${on_action}; }
+
+QLineEdit[caipuField] {
+    color: ${ink}; background-color: ${surface};
+    border: 2px solid ${control_border}; border-radius: ${radius}px;
+    padding: 0 ${input_pad_x}px;
+    selection-color: ${selected_ink}; selection-background-color: ${selected};
+}
+QLineEdit[caipuField]:read-only { background-color: ${readonly}; }
+QLineEdit[caipuField]:enabled:focus { border-color: ${focus}; }
+QLineEdit[caipuField][caipuInvalid="true"] { border-color: ${danger}; }
+QLineEdit[caipuField]:disabled {
+    color: ${disabled_ink}; background-color: ${disabled}; border-color: ${divider};
+}
+
+/* Keep native combo/spin indicators, check marks, scrollbars and toolbar hit areas. */
+QTabBar::tab:top {
+    color: ${heading}; background-color: ${status_surface};
+    border: 1px solid ${divider}; border-bottom: 3px solid ${divider};
+    border-top-left-radius: ${radius}px; border-top-right-radius: ${radius}px;
+    padding: 6px ${button_pad_x}px; margin-right: 4px;
+}
+QTabBar::tab:top:enabled:hover { background-color: ${control_hover}; }
+QTabBar::tab:top:selected {
+    color: ${heading}; background-color: ${surface};
+    border-bottom-color: ${indicator}; font-weight: 700;
+}
+QTabBar::tab:top:disabled { color: ${disabled_ink}; }
+QTabBar::tab:top:selected:focus { border-top-color: ${focus}; border-left-color: ${focus}; border-right-color: ${focus}; }
+
+QTableView {
+    color: ${ink}; background-color: ${surface}; border: 1px solid ${divider};
+    alternate-background-color: ${table_alternate_bg}; gridline-color: ${table_grid};
+    selection-color: ${selected_ink}; selection-background-color: ${table_selected};
+}
+QTableView::item:hover:!selected { background-color: ${table_hover}; }
+QTableView::item:selected { background-color: ${table_selected}; color: ${selected_ink}; }
+QTableView::item:focus, QTreeView::item:focus, QListView::item:focus { border: none; outline: none; }
+QTableView[caipuKeyboardFocus="true"]::item:focus, QTreeView[caipuKeyboardFocus="true"]::item:focus, QListView[caipuKeyboardFocus="true"]::item:focus { border: 1px dashed ${focus}; }
+QTableView QHeaderView::section {
+    color: ${heading}; background-color: ${table_header_bg};
+    border: none; border-right: 1px solid ${table_grid}; border-bottom: 1px solid ${table_grid}; padding: 4px ${input_pad_x}px;
+}
+
+QLabel[caipuStatus="info"] {
+    background-color: ${surface}; color: ${heading};
+    border: 1px solid ${aux_border}; border-left: 3px solid ${indicator};
+    border-radius: ${radius}px; padding: 5px 8px;
+}
+QLabel[caipuStatus="attention"] {
+    background-color: ${warning}; color: ${warning_ink};
+    border-left: 3px solid ${skip}; padding: 5px 8px;
+}
+QGroupBox[caipuSection="primary"] {
+    background: ${surface}; border: 1px solid ${divider}; border-radius: ${radius}px;
+    margin-top: 28px; padding: 0;
+}
+QGroupBox[caipuSection="secondary"] {
+    border: none; border-top: 1px solid ${divider}; margin-top: 28px; padding: 0;
+}
+QGroupBox[caipuSection]::title {
+    subcontrol-origin: margin; subcontrol-position: top left;
+    left: ${section_inset}px; padding: ${section_v_pad}px ${section_text_gap}px; color: ${heading}; font-weight: 600;
+    background: ${section_header_bg}; border-left: 3px solid ${indicator};
+}
+QGroupBox[caipuSection][caipuCustomHeader="true"] { margin-top: 0; }
+QLabel[caipuSectionHeader], QLabel[caipuSectionHeading="true"] {
+    color: ${heading}; background: ${section_header_bg};
+    border-left: 3px solid ${indicator}; border-bottom: 1px solid ${divider};
+    padding: ${section_v_pad}px ${section_text_gap}px;
+}
+QLabel[caipuSectionHeader="secondary"] { background: ${subtle}; border-left-color: ${table_grid}; }
+QFrame[caipuDeviceBadge] { border: none; border-radius: 9px; background: ${disabled}; }
+QLabel[caipuDeviceDot] { border: none; border-radius: 4px; background: ${muted}; }
+QLabel[caipuDeviceBadgeText="true"] { color: ${ink}; }
+QFrame[caipuDeviceBadge="warning"] { background: ${warning}; }
+QLabel[caipuDeviceDot="warning"] { background: ${skip}; }
+QFrame[caipuHistoryPanel="true"] { background: ${surface}; border: 1px solid ${divider}; border-radius: ${radius}px; }
+QFrame[caipuDeviceBadge="connecting"] { background: ${running_surface}; }
+QLabel[caipuDeviceDot="connecting"] { background: ${export}; }
+QFrame[caipuDeviceBadge="connected"] { background: ${device_connected_surface}; }
+QLabel[caipuDeviceDot="connected"] { background: ${primary}; }
+QFrame[caipuDeviceBadge="error"] { background: ${device_error_surface}; }
+QLabel[caipuDeviceDot="error"] { background: ${danger}; }
+QTabWidget::pane {
+    border: 1px solid ${divider};
+}
+QWidget[caipuPage="true"] QFrame[caipuDivider="true"] {
+    border: none; background: ${divider}; max-height: 1px; min-height: 1px;
+}
+QWidget[caipuPage="true"] QPushButton[caipuAction="caution"]:enabled {
+    color: ${danger}; background-color: ${surface};
+}
+QWidget[caipuPage="true"] QPushButton[caipuAction="caution"]:enabled:hover {
+    background-color: ${control_hover};
+}
+QWidget[caipuPage="true"] QPushButton[caipuAction="caution"]:enabled:pressed {
+    background-color: ${control_pressed};
+}
+
+QLabel[caipuHeading="true"] { color: ${heading}; }
+QLabel[caipuBadge="true"] {
+    color: ${heading}; background: ${status_surface};
+    border-radius: ${radius}px; padding: 5px 9px;
+}
+QListWidget[caipuNavigation="true"] {
+    background: ${nav_surface}; color: ${ink}; padding: 8px 0; outline: 0;
+    border: 1px solid ${divider}; border-radius: ${radius}px;
+}
+QListWidget[caipuNavigation="true"]::item {
+    padding: 6px 12px; border-left: 3px solid transparent;
+}
+QListWidget[caipuNavigation="true"]::item:hover { background: ${control_pressed}; }
+QListWidget[caipuNavigation="true"]::item:selected {
+    color: ${selected_ink}; background: ${selected}; border-left-color: ${indicator};
+}
+QListWidget[caipuNavigation="true"]:focus {
+    border-top: 1px solid ${focus}; border-bottom: 1px solid ${focus};
+}
+QFrame[caipuCard="true"] {
+    background-color: ${surface}; border: 1px solid ${divider}; border-radius: 6px;
+}
+QTreeView, QPlainTextEdit {
+    background-color: ${surface}; border: 1px solid ${divider};
+    selection-color: ${selected_ink}; selection-background-color: ${selected};
+}
+QProgressBar {
+    border: 1px solid ${divider}; border-radius: ${radius}px;
+    background: ${subtle}; color: ${ink}; text-align: center;
+}
+QProgressBar::chunk { background: ${indicator}; }
+
+/* The same check geometry applies on white and selected table rows. */
+QCheckBox::indicator, QTableView::indicator, QTreeView::indicator, QListView::indicator {
+    width: 16px; height: 16px; border: 1px solid ${control_border};
+    background: ${surface}; border-radius: 3px;
+}
+QCheckBox::indicator:hover, QTableView::indicator:hover, QTreeView::indicator:hover,
+QListView::indicator:hover, QCheckBox::indicator:focus {
+    border-color: ${focus};
+}
+QCheckBox::indicator:checked, QTableView::indicator:checked, QTreeView::indicator:checked, QListView::indicator:checked {
+    background: ${indicator}; border-color: ${indicator}; image: url("${check_icon}");
+}
+QCheckBox::indicator:indeterminate, QTableView::indicator:indeterminate, QTreeView::indicator:indeterminate,
+QListView::indicator:indeterminate {
+    background: ${indicator}; border-color: ${indicator}; image: url("${partial_icon}");
+}
+QCheckBox::indicator:checked:hover, QCheckBox::indicator:focus:checked,
+QCheckBox::indicator:indeterminate:hover, QCheckBox::indicator:focus:indeterminate,
+QTableView::indicator:checked:hover, QTreeView::indicator:checked:hover, QListView::indicator:checked:hover {
+    background: ${focus}; border-color: ${focus};
+}
+QCheckBox::indicator:disabled, QTableView::indicator:disabled, QTreeView::indicator:disabled,
+QListView::indicator:disabled {
+    background: ${disabled}; border-color: ${control_border};
+}
+QCheckBox::indicator:checked:disabled, QCheckBox::indicator:indeterminate:disabled,
+QTableView::indicator:checked:disabled, QTableView::indicator:indeterminate:disabled,
+QTreeView::indicator:checked:disabled, QTreeView::indicator:indeterminate:disabled,
+QListView::indicator:checked:disabled, QListView::indicator:indeterminate:disabled {
+    background: ${disabled_ink}; border-color: ${disabled_ink};
+}
+QPushButton[caipuShortcut="true"] { border-color: ${divider}; }
+QPushButton[caipuShortcut="true"]:hover { background: ${control_hover}; border-color: ${control_border}; }
+QPushButton[caipuShortcut="true"]:focus { border-color: ${focus}; }
+QLabel[caipuShortcutText="title"] { font-weight: 600; color: ${heading}; }
+QLabel[caipuShortcutText="detail"] { color: ${muted}; font-size: 10pt; }
+
+QLabel[caipuStatus="ready"], QLabel[caipuStatus="success"] {
+    background: ${device_connected_surface}; color: ${primary};
+    border-left: 3px solid ${primary}; padding: 5px 8px;
+}
+QLabel[caipuStatus="error"] {
+    background: ${device_error_surface}; color: ${danger};
+    border-left: 3px solid ${danger}; padding: 5px 8px;
+}
+QWidget[caipuNotice="attention"] {
+    background: ${warning}; border: 1px solid ${notice_border}; border-radius: ${radius}px;
+}
+QWidget[caipuNotice="attention"] QLabel { color: ${warning_ink}; }
+QLabel[caipuText="error"] { color: ${danger}; }
+QLabel[caipuText="attention"] { color: ${warning_ink}; }
+
+QWidget[caipuAccent="teal"] QLabel[caipuPageHeading="true"] { color: ${teal}; }
+QWidget[caipuAccent="teal"] QLabel[caipuSectionHeader="primary"],
+QWidget[caipuAccent="teal"] QLabel[caipuSectionHeading="true"] {
+    background: ${teal_soft}; border-left-color: ${teal};
+}
+QWidget[caipuAccent="teal"] QGroupBox[caipuSection="primary"]::title {
+    background: ${teal_soft}; border-left-color: ${teal};
+}
+
+QWidget[caipuAccent="violet"] QLabel[caipuPageHeading="true"] { color: ${violet}; }
+QWidget[caipuAccent="violet"] QLabel[caipuSectionHeader="primary"],
+QWidget[caipuAccent="violet"] QLabel[caipuSectionHeading="true"] {
+    background: ${violet_soft}; border-left-color: ${violet};
+}
+QWidget[caipuAccent="violet"] QGroupBox[caipuSection="primary"]::title {
+    background: ${violet_soft}; border-left-color: ${violet};
+}
+
+QWidget[caipuAccent="log_accent"] QLabel[caipuPageHeading="true"] { color: ${log_accent}; }
+QWidget[caipuAccent="log_accent"] QLabel[caipuSectionHeader="primary"],
+QWidget[caipuAccent="log_accent"] QLabel[caipuSectionHeading="true"] {
+    background: ${log_soft}; border-left-color: ${log_accent};
+}
+QWidget[caipuAccent="log_accent"] QGroupBox[caipuSection="primary"]::title {
+    background: ${log_soft}; border-left-color: ${log_accent};
+}
+
+QLabel[caipuStepState] { background: ${status_surface}; color: ${muted}; border-radius: ${radius}px; padding: 5px 8px; }
+QLabel[caipuStepState="running"], QLabel[caipuStepState="preview"] { background: ${running_surface}; color: ${export}; }
+QLabel[caipuStepState="success"] { background: ${device_connected_surface}; color: ${primary}; }
+QLabel[caipuStepState="attention"] { background: ${warning}; color: ${warning_ink}; }
+QLabel[caipuStepState="error"] { background: ${device_error_surface}; color: ${danger}; }
+
+QFrame[caipuGraphOverview="true"] { background: ${brand_soft}; border: 1px solid ${divider}; border-radius: ${radius}px; }
+
+QPushButton[caipuLocate="true"]:enabled {
+    background-color: #E0EEF4; border: 1px solid #83A6BB; color: #245970;
+}
+QPushButton[caipuLocate="true"]:enabled:hover { background-color: #D3E6EF; }
+QPushButton[caipuLocate="true"]:enabled:focus { border: 2px solid #245970; }
+
+QPushButton[caipuLocated="true"] { border: 2px solid #176AAA; }
+
+QPushButton[caipuProcessingComplete="true"]:enabled { background: ${device_connected_surface}; color: ${primary}; border: 1px solid ${primary}; }
+QPushButton[caipuProcessingComplete="true"]:enabled:hover { background: #d9efdf; }
+QPushButton[caipuProcessingComplete="true"]:enabled:pressed { background: #c7e5d0; }

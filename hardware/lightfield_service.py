@@ -103,10 +103,9 @@ class LightFieldService:
         """停止专用线程；只应在主窗口最终关闭时调用。"""
 
         with self._shutdown_lock:
-            if self._shutdown_requested:
-                return
-            self._shutdown_requested = True
-            self._queue.put(self._STOP_SENTINEL)
+            if not self._shutdown_requested:
+                self._shutdown_requested = True
+                self._queue.put(self._STOP_SENTINEL)
 
         if wait and threading.get_ident() != self._worker_ident:
             self._thread.join(timeout=float(timeout))

@@ -32,17 +32,23 @@ class AnalysisWorker(QThread):
         self.function = function
         self.args = args
         self.kwargs = kwargs
+        self.feedback = (0, 0, "")
+        self.task_label = "光谱导入与处理"
         _ACTIVE_ANALYSIS_WORKERS.add(self)
         self.finished.connect(self._unregister_global)
 
     def _unregister_global(self):
         _ACTIVE_ANALYSIS_WORKERS.discard(self)
 
+    def report(self, current, total, message=""):
+        self.feedback = (current, total, message)
+        self.progress_changed.emit(current, total, message)
+
     def run(self):
         try:
             kwargs = dict(self.kwargs)
             if "progress" not in kwargs:
-                kwargs["progress"] = self.progress_changed.emit
+                kwargs["progress"] = self.report
             result = self.function(*self.args, **kwargs)
             self.result_ready.emit(result)
         except Exception as exc:
@@ -74,6 +80,11 @@ def has_running_analysis_tasks(owner=None) -> bool:
     return bool(running_analysis_workers(owner))
 
 
+def pending_analysis_tasks():
+    """Include completion callbacks still waiting for delivery to the UI."""
+    return tuple(_ACTIVE_ANALYSIS_WORKERS)
+
+
 def start_analysis_task(
     owner,
     function: Callable[..., Any],
@@ -81,8 +92,10 @@ def start_analysis_task(
     on_result: Callable[[Any], None] | None = None,
     on_error: Callable[[str], None] | None = None,
     on_finished: Callable[[], None] | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
     progress_bar=None,
     busy_widgets: Iterable[Any] = (),
+    task_title: str = "",
     **kwargs,
 ):
     """启动分析任务，并统一管理按钮、进度条和任务生命周期。
@@ -98,6 +111,12 @@ def start_analysis_task(
 
     # 分析任务独立于页面对象运行，由任务注册表统一管理生命周期。
     worker = AnalysisWorker(function, *args, parent=None, **kwargs)
+    worker.finished.disconnect(worker._unregister_global)
+    widget = owner
+    while not task_title and widget is not None:
+        task_title = getattr(widget, "project_task_title", "")
+        widget = getattr(widget, "parent", lambda: None)()
+    worker.task_label = task_title or "光谱分析"
     workers.append(worker)
     _ACTIVE_ANALYSIS_WORKERS.add(worker)
 
@@ -207,5 +226,8 @@ def start_analysis_task(
         worker.deleteLater()
 
     worker.finished.connect(finalize)
+    if on_progress is not None:
+        # Bound QObject slots receive queued progress in their owning GUI thread.
+        worker.progress_changed.connect(on_progress)
     worker.start()
     return worker

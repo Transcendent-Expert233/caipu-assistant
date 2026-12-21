@@ -287,8 +287,7 @@ class KinesisController:
 
     def connect(self, kinesis_root):
         if not self.serial_number:
-            return False, "请先填写 Kinesis 控制器序列号"
-
+            return False, "请先填写电动波片架控制器的序列号。"
         ok, message = self.validate_installation(kinesis_root)
         if not ok:
             return False, message
@@ -331,8 +330,8 @@ class KinesisController:
 
             configuration_message = ""
             try:
-                # 保留已验证的 KDC101 + PRM1Z8 初始化方式。
-                # 只读取并记录 RotationMode/RotationDirection，不主动
+                # 保留 v1.0.3 已在实机验证可连接的 KDC101 + PRM1Z8 初始化方式。
+                # v1.0.5 只读取并记录 RotationMode/RotationDirection，不主动
                 # 把设备切换到 RotationalUnlimited 或其他旋转模式。
                 use_file_settings = (
                     self._DeviceConfiguration
@@ -353,7 +352,7 @@ class KinesisController:
                     parts.append(f"RotationMode={rotation_mode}")
                 if rotation_direction:
                     parts.append(f"RotationDirection={rotation_direction}")
-                parts.append("程序不会主动切换 RotationMode")
+                parts.append("v1.0.5 不主动切换 RotationMode")
                 configuration_message = "；".join(parts)
             except Exception as exc:
                 # 配置加载失败时不伪装成其他型号；保留控制器已有配置，
@@ -1270,8 +1269,9 @@ class KinesisController:
                 messages.append("Kinesis 已断开连接")
             except Exception as exc:
                 messages.append(
-                    f"Kinesis Disconnect 失败，已忽略：{type(exc).__name__}: {exc}"
+                    f"Kinesis Disconnect 失败，请重试安全退出：{type(exc).__name__}: {exc}"
                 )
+                return False, "；".join(messages)
 
         self._clear_runtime_state()
         return True, "；".join(messages)

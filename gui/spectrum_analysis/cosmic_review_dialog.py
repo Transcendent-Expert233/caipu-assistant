@@ -8,7 +8,7 @@ import math
 
 import numpy as np
 from matplotlib.backend_bases import MouseButton
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from gui.widgets.plot_canvas import FigureCanvasQTAgg as FigureCanvas
 from gui.widgets.button_styles import style_primary_action_button
 from gui.widgets.table_layout import configure_scrollable_table, configure_table_height_policy
 from gui.widgets.matplotlib_toolbar import SvgPreferredNavigationToolbar as NavigationToolbar
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QButtonGroup,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -129,10 +130,17 @@ class CosmicReviewDialog(QDialog):
         self.page_index = 0
         self.selected_flat_index = 0
 
-        self.entries = []
-        for record_index, record in enumerate(records):
-            for frame_index in range(record.frame_count):
-                self.entries.append((record_index, frame_index))
+        self.all_entries = [
+            (ri, fi) for ri, record in enumerate(records)
+            for fi in range(record.frame_count)
+        ]
+        self.review_reasons = [
+            record.metadata.get("cosmic_review_reasons", {}) for record in records
+        ]
+        self.review_entries = [
+            entry for entry in self.all_entries if self.review_reasons[entry[0]]
+        ]
+        self._set_frame_scope(False)
 
         self.original_masks = [
             None if record.cosmic_masks is None else record.cosmic_masks.copy()
@@ -178,7 +186,7 @@ class CosmicReviewDialog(QDialog):
         self.previous_button.setToolTip("查看前一页待核验光谱。")
         self.next_button = QPushButton("下一页")
         self.next_button.setToolTip("查看后一页待核验光谱。")
-        self.exclude_frame_button = QPushButton("弃用当前 Frame")
+        self.exclude_frame_button = QPushButton("弃用当前帧")
         self.exclude_frame_button.setToolTip(
             "将当前 Frame 排除出后续处理；再次点击可恢复。原始 SPE 文件不会被修改。"
         )
@@ -293,6 +301,35 @@ class CosmicReviewDialog(QDialog):
         )
 
         navigation = QHBoxLayout()
+        scope_switch = QWidget()
+        scope_layout = QHBoxLayout(scope_switch)
+        scope_layout.setContentsMargins(0, 0, 0, 0)
+        scope_layout.setSpacing(0)
+        self.doubtful_frames_button = QPushButton("仅核验疑难帧")
+        self.all_frames_button = QPushButton("显示全部帧")
+        self.frame_scope_group = QButtonGroup(self)
+        self.frame_scope_group.setExclusive(True)
+        for button, side in (
+            (self.doubtful_frames_button, "left"),
+            (self.all_frames_button, "right"),
+        ):
+            button.setCheckable(True)
+            button.setMinimumHeight(32)
+            self.frame_scope_group.addButton(button)
+            scope_layout.addWidget(button)
+            button.setStyleSheet(
+                "QPushButton { background: #edf0f3; color: #465566;"
+                "border: 1px solid #aebac7; padding: 4px 12px;"
+                f"border-top-{side}-radius: 7px; border-bottom-{side}-radius: 7px;"
+                "}"
+                "QPushButton:hover:!checked { background: #dfe7ef; }"
+                "QPushButton:checked { background: #2166ac; color: white;"
+                "border-color: #2166ac; font-weight: bold; }"
+                "QPushButton:focus { border-color: #133759; }"
+            )
+        self.doubtful_frames_button.setChecked(True)
+        self.all_frames_button.toggled.connect(self._change_frame_scope)
+        navigation.addWidget(scope_switch)
         navigation.addWidget(self.previous_button)
         navigation.addWidget(self.page_label)
         navigation.addWidget(self.next_button)
@@ -401,7 +438,7 @@ class CosmicReviewDialog(QDialog):
         self.detail_canvas.mpl_connect("motion_notify_event", self._on_detail_motion)
 
         if not self.entries:
-            self.accept_button.setEnabled(False)
+            self.accept_button.setEnabled(bool(self.all_entries))
             self.data_index_spin.setEnabled(False)
             self.add_index_button.setEnabled(False)
             self.remove_index_button.setEnabled(False)
@@ -434,6 +471,34 @@ class CosmicReviewDialog(QDialog):
             min(1250, geometry.width()),
             min(800, geometry.height()),
         )
+
+    def _set_frame_scope(self, show_all):
+        current = (
+            self.entries[self.selected_flat_index]
+            if getattr(self, "entries", None) else None
+        )
+        self.show_all_frames = show_all
+        self.entries = self.all_entries if show_all else self.review_entries
+        # 在当前视图按文件轮换颜色，筛选跳过文件时也保持相邻文件颜色不同。
+        record_order = dict.fromkeys(ri for ri, _ in self.entries)
+        self.record_colors = {
+            ri: ("#2166ac", "#0d765d")[i % 2]
+            for i, ri in enumerate(record_order)
+        }
+        if current in self.entries:
+            self.selected_flat_index = self.entries.index(current)
+        else:
+            self.selected_flat_index = next(
+                (i for i, (ri, fi) in enumerate(self.entries)
+                 if str(fi) in self.review_reasons[ri]), 0
+            )
+        self.page_index = self.selected_flat_index // self.page_size
+
+    def _change_frame_scope(self, show_all):
+        self._set_frame_scope(show_all)
+        self.point_table.clearSelection()
+        self._draw_page()
+        self._draw_detail()
 
     def _page_count(self):
         return max(1, math.ceil(len(self.entries) / self.page_size))
@@ -569,7 +634,7 @@ class CosmicReviewDialog(QDialog):
         display_limits = self._display_x_limits(record)
         original, mask, corrected = self._corrected_frame(record, frame_index)
         plot_indices = _display_indices(corrected, max_points=1800)
-        axis.plot(x[plot_indices], corrected[plot_indices], linewidth=0.75)
+        axis.plot(x[plot_indices], corrected[plot_indices], linewidth=0.75, color=self.record_colors[record_index])
         if np.any(mask):
             axis.scatter(x[mask], original[mask], color="red", s=20, zorder=4)
         if excluded:
@@ -586,11 +651,15 @@ class CosmicReviewDialog(QDialog):
             max_lines=2,
         )
         title_lines = wrapped_name.splitlines() or [record.display_name]
-        state_suffix = "  |  已弃用" if excluded else ""
+        reason = self.review_reasons[record_index].get(str(frame_index), "")
+        role = "疑难帧" if reason else ("参考帧" if not self.show_all_frames else "")
+        state_suffix = "".join(f"  |  {label}" for label in (role, "已弃用" if excluded else "") if label)
         title_lines[-1] = f"{title_lines[-1]}  |  Frame {frame_index + 1}{state_suffix}"
         axis.set_title(
             "\n".join(title_lines),
             fontsize=7,
+            color=self.record_colors[record_index],
+            fontweight="bold" if reason else "normal",
             pad=4,
             linespacing=1.0,
             loc="center",
@@ -651,7 +720,7 @@ class CosmicReviewDialog(QDialog):
         self._flat_to_axis = flat_to_axis
         self.grid_canvas.draw_idle()
         self.page_label.setText(
-            f"第 {self.page_index + 1}/{self._page_count()} 页"
+            f"第 {self.page_index + 1}/{self._page_count()} 页 · {len(self.entries)} 帧"
         )
         self.previous_button.setEnabled(self.page_index > 0)
         self.next_button.setEnabled(self.page_index + 1 < self._page_count())
@@ -722,7 +791,10 @@ class CosmicReviewDialog(QDialog):
         self.detail_figure.clear()
         axis = self.detail_figure.add_subplot(111)
         if not self.entries:
-            axis.text(0.5, 0.5, "没有可核验的 Frame", ha="center", va="center")
+            message = "本批没有疑难帧。可接受自动结果，或切换为显示全部帧。"
+            axis.text(0.5, 0.5, message, ha="center", va="center", transform=axis.transAxes)
+            self.selection_label.setText(message)
+            self.exclude_frame_button.setEnabled(False)
             self.point_table.setRowCount(0)
             self.delete_selected_button.setEnabled(False)
             self.clear_all_points_button.setEnabled(False)
@@ -752,6 +824,7 @@ class CosmicReviewDialog(QDialog):
             x[plot_indices],
             corrected[plot_indices],
             linewidth=1.0,
+            color=self.record_colors[record_index],
             label="去除后预览",
         )
         if np.any(mask):
@@ -795,14 +868,16 @@ class CosmicReviewDialog(QDialog):
             else "单 frame 局部判定"
         )
         state_text = "已弃用，不参与后续平均" if excluded else "保留"
+        reason = record.metadata.get("cosmic_review_reasons", {}).get(str(frame_index), "")
         self.selection_label.setText(
             f"当前：{record.display_name} / Frame {frame_index + 1}；"
             f"状态：{state_text}；待去除点数：{int(np.count_nonzero(mask))}；"
             f"数据索引范围：0～{max(0, record.point_count - 1)}；"
             f"判定方式：{comparison_text}。"
+            + (f" 请查看：{reason}。" if reason else "")
         )
         self.exclude_frame_button.setEnabled(True)
-        self.exclude_frame_button.setText("恢复当前 Frame" if excluded else "弃用当前 Frame")
+        self.exclude_frame_button.setText("恢复当前帧" if excluded else "弃用当前帧")
         self._refresh_point_table(x, original, mask)
         max_index = max(0, int(record.point_count) - 1)
         previous_value = int(self.data_index_spin.value())

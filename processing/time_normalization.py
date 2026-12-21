@@ -133,7 +133,7 @@ def clear_normalization_metadata(metadata) -> None:
         "normalization_frame_combination",
         "normalization_manual_fields",
         "normalization_used_manual_defaults",
-        "target_normalization_seconds",
+        "target_normalization_seconds", "peak_intensity_basis",
     ):
         metadata.pop(key, None)
 

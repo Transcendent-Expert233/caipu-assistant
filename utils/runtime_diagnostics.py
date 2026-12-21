@@ -114,3 +114,23 @@ def install_exception_hooks() -> None:
                 pass
 
         threading.excepthook = thread_hook
+
+
+def install_qt_message_handler() -> None:
+    """忽略 Qt 解码外部图标时的已知 sRGB 配置提示，保留其他诊断。"""
+
+    from PySide6.QtCore import QtMsgType, qFormatLogMessage, qInstallMessageHandler
+
+    def handle_message(level, context, message):
+        if (
+            level == QtMsgType.QtWarningMsg
+            and message == "libpng warning: iCCP: known incorrect sRGB profile"
+        ):
+            return
+        if previous_handler is not None:
+            previous_handler(level, context, message)
+        elif sys.stderr is not None:
+            print(qFormatLogMessage(level, context, message), file=sys.stderr, flush=True)
+
+    previous_handler = None
+    previous_handler = qInstallMessageHandler(handle_message)

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from utils.windows_paths import exists_checked
 from datetime import datetime
 from pathlib import Path
 
@@ -18,13 +19,13 @@ def unique_timestamped_output_dir(parent, prefix: str, when=None) -> Path:
     parent = Path(parent)
     timestamp = (when or datetime.now()).strftime("%Y%m%d_%H%M%S")
     base = parent / f"{str(prefix)}_{timestamp}"
-    if not base.exists():
+    if not exists_checked(base):
         return base
 
     index = 2
     while True:
         candidate = parent / f"{str(prefix)}_{timestamp}__{index:03d}"
-        if not candidate.exists():
+        if not exists_checked(candidate):
             return candidate
         index += 1
 
@@ -39,13 +40,13 @@ def unique_output_file(parent, stem: str, suffix: str) -> Path:
     if suffix and not suffix.startswith("."):
         suffix = "." + suffix
     base = parent / f"{str(stem)}{suffix}"
-    if not base.exists():
+    if not exists_checked(base):
         return base
 
     index = 2
     while True:
         candidate = parent / f"{str(stem)}__{index:03d}{suffix}"
-        if not candidate.exists():
+        if not exists_checked(candidate):
             return candidate
         index += 1
 
