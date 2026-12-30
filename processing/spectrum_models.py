@@ -51,6 +51,7 @@ class SpectrumRecord:
     cleaned_frames: np.ndarray | None = None
     normalized_frames: np.ndarray | None = None
     final_spectrum: np.ndarray | None = None
+    project_experiment: object = None  # Runtime DB-backed ownership, never an Excel input
 
     @property
     def frame_count(self) -> int:
@@ -99,7 +100,7 @@ class SpectrumRecord:
             metadata=metadata,
             conflicts=list(self.conflicts),
             error=self.error,
-            selected=self.selected,
+            selected=self.selected, project_experiment=self.project_experiment,
         )
         copied.cosmic_masks = (
             None if self.cosmic_masks is None else np.asarray(self.cosmic_masks).copy()

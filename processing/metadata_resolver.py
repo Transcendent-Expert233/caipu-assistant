@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from utils.windows_paths import disk
 import csv
+import json
 from decimal import Decimal, InvalidOperation
 import re
 import unicodedata
@@ -307,10 +308,61 @@ def index_manifest_rows(folder: Path, *, on_error=None) -> dict[str, list[dict[s
         return {}
 
 
+def merge_manifest_rows(candidates) -> dict[str, Any]:
+    """Combine exact-file matches without giving an arbitrary CSV row precedence.
+
+    When multiple rows supply different values, preserve all evidence and omit
+    the contested value. Missing cells provide no evidence of disagreement.
+    Numeric position values compare exactly (no acquisition tolerance).
+    """
+    from processing.position_identity import FIELDS as PF
+    keys = set(PF)
+    numeric = {k for k in keys if k.endswith(("_mm", "_s"))} - {"position_targets_mm"}
+    numeric.update(("position_axis", "position_point", "position_count"))
+    def comparable(k, v):
+        if k == "spe_file":
+            return str(v).replace("\\", "/").rsplit("/", 1)[-1].strip().casefold()
+        if k in numeric:
+            try:
+                n = Decimal(str(v).strip())
+                if n.is_finite():
+                    return n
+            except (InvalidOperation, ValueError):
+                pass
+        if k == "position_targets_mm":
+            try:
+                x = json.loads(v, parse_float=Decimal, parse_int=Decimal) if isinstance(v,str) else v
+                if isinstance(x,list):
+                    nums = tuple(Decimal(str(n)) for n in x)
+                    if all(n.is_finite() for n in nums):return nums
+            except (InvalidOperation, ValueError, TypeError):
+                pass
+        return str(v).strip()
+    by_content = {}
+    for row in candidates:
+        clean = {k:v for k,v in row.items() if k is not None and k not in ("_manifest_conflicting_fields","_manifest_matched_rows")}
+        by_content[json.dumps(clean,ensure_ascii=False,sort_keys=True)] = clean
+    rows = [by_content[k] for k in sorted(by_content)]
+    if not rows:return {}
+    if len(rows)==1:return rows[0]
+    out = {}; disagreements = []
+    for field in sorted({k for row in rows for k in row}):
+        values = [row[field] for row in rows if row.get(field) not in (None,"")]
+        if not values:continue
+        if all(comparable(field,v)==comparable(field,values[0]) for v in values[1:]):
+            out[field]=values[0]
+        else:
+            disagreements.append(field)
+    if disagreements:
+        out["_manifest_conflicting_fields"]=disagreements
+        out["_manifest_matched_rows"]=rows
+    return out
+
+
 def load_manifest_row(spe_path: Path) -> dict[str, Any]:
     spe_path = Path(spe_path)
     candidates = index_manifest_rows(spe_path.parent).get(spe_path.name.casefold(), [])
-    return candidates[-1] if candidates else {}
+    return merge_manifest_rows(candidates)
 
 
 def resolve_import_display_name(path, sidecar, manifest_rows, *, sidecar_identity_mismatch=False):
@@ -372,7 +424,7 @@ def resolve_metadata(
             "同名 JSON 的文件身份记录与当前 SPE 文件名不一致："
             f"{identity_details}；当前 SPE={actual_name}。"
             "已忽略该 JSON 中的 background_type，改用与当前文件对应的 "
-            "manifest、实际文件名或 SPE 信息；其他可用采集元数据仍保留。"
+            "manifest、实际文件名或 SPE 信息；不继承其波片架身份。其他可用采集元数据仍保留。"
         )
         resolved["sidecar_identity_warning"] = identity_message
         conflicts.append(
@@ -496,6 +548,31 @@ def resolve_metadata(
                 resolved.setdefault("background_pairing_conflicts", []).append(target)
                 conflicts.append(MetadataConflict(field=target, json_value=source_values[0], manifest_value=source_values[1], filename_value=source_values[2], spe_value=source_values[3], chosen_value=value, message="背景配对相关元数据来源不一致，请人工核对。"))
 
+    from processing.controller_identity import resolve_identity, MODEL, SOURCE, SERIAL, BACKEND, FIELDS as WAVE_FIELDS
+    anchors = [_identity_stem(sidecar_json.get(k)) for k in ("base_name","spe_file") if sidecar_json.get(k)]
+    actual_stem = _identity_stem(Path(current_spe_path).name) if current_spe_path is not None else ""
+    # An alias cannot validate two different long names sharing a prefix.
+    trusted = bool(actual_stem and anchors and not sidecar_identity_mismatch and len(set(anchors)-{actual_stem})<=1)
+    identity = resolve_identity(sidecar_json,manifest_row,trusted)
+    from .position_identity import resolved as position_identity, FIELDS as POSITION_FIELDS
+    fields = set(manifest_row.get("_manifest_conflicting_fields", ()))
+    if fields:
+        names = "、".join(sorted(fields))
+        conflicts.append(MetadataConflict(field="manifest_identity",manifest_value=names,
+            message="同一 SPE 有多条采集清单记录且存在冲突；不任意采用最后一行，原记录保留待核查。"))
+        resolved["manifest_conflicting_fields"] = sorted(fields)
+    wave_fields = set(WAVE_FIELDS)|{"waveplate_controller","waveplate_type","actual_angle_deg","target_angle_deg"}
+    if fields & wave_fields:
+        identity = {MODEL:"unknown",SOURCE:"conflict",BACKEND:"",SERIAL:""}
+    resolved.update(identity)
+    position = position_identity(sidecar_json,manifest_row,trusted,identity)
+    if fields & (set(POSITION_FIELDS)|wave_fields) and (position or fields & set(POSITION_FIELDS)):
+        position = {"linked_device_model":"unknown","linked_device_source":"conflict"}
+    resolved.update(position)
+    if position.get("linked_device_source")=="conflict":
+        conflicts.append(MetadataConflict(field="linked_device_model",chosen_value="unknown",message="位移联动记录的文件绑定或设备/位置声明不一致，来源及位置待核实。"))
+    if identity[SOURCE]=="conflict":
+        conflicts.append(MetadataConflict(field=MODEL,chosen_value="unknown",message="波片架身份声明不一致，保留原记录，型号待核实。"))
     # Laser Line 是逐文件属性。SPE 原始 XML 优先，JSON/manifest 用于恢复和交叉核验。
     nir_spe = _as_float(spe_metadata.get("nir_wavelength_nm"))
     nir_json = _as_float(sidecar_json.get("nir_wavelength_nm") or sidecar_json.get("near_ir_wavelength_nm"))

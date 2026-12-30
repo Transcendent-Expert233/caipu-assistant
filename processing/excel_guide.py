@@ -29,6 +29,7 @@ def explain(path,feature,stage=""):
                 elif fullmatch(r"S\d+",s.title):desc="一条光谱的红外/和频坐标、已导出的帧和当前阶段光谱"
                 elif s.title.startswith("图层_"):desc="当前图层实际选用的横纵坐标；偏移/归一化另列源值"
                 elif s.title.startswith("角度来源_"):desc="角度扫描逐个点的来源、原区间、机械角及绘图峰组"
+                elif s.title.startswith("设备来源_"):desc="按点序号关联角度来源表，给出原始设备型号和序列号"
                 elif s.title=="辅助线与标注":desc="绘图设置，不属于实测数据"
                 elif stage=="chi2":desc="本通道光谱坐标和样品有效二阶非线性极化率模方"
                 elif stage=="peak":desc="每条谱每个区间的实际峰位、峰高及可选半峰面积"

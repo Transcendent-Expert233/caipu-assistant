@@ -14,14 +14,14 @@ from utils.windows_paths import logical, problem
 
 
 def _registered_inputs(root, ids):
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as data:
+    with ProjectService.open_active(root) as data:
         return data.spectra.analysis_inputs(ids, refresh=False)
 
 
 def dispatch_catalog_action(workspace, action, rows):
     if not rows:
         return
-    if workspace.hardware_busy or workspace.data_job_busy() or has_running_analysis_tasks():
+    if workspace.data_job_busy() or has_running_analysis_tasks():
         QMessageBox.information(workspace, "项目正在处理", "请等待当前任务结束。")
         return
     try:
@@ -57,11 +57,13 @@ def _dispatch(workspace, action, rows):
         return
     if action == "plot" or (action == "open" and kind == "spectrum"):
         selected = [item for item in rows if item["kind"] in PLOT_KINDS]
-        if selected and action=="plot" and any(r["kind"]=="workbook" for r in selected):
-            choices=["二维直角坐标绘图","极坐标绘图"]
+        if selected and action=="plot" and any(r["kind"] in {"workbook","peak"} for r in selected):
+            choices=["直角坐标绘图","极坐标绘图"]
+            if all(r["kind"]=="peak" or r["kind"]=="workbook" and r.get("stage")=="peak" for r in selected):
+                choices.append("位移扫描绘图")
             picked,ok=QInputDialog.getItem(workspace,"选择绘图坐标","添加到哪个绘图页？保留该页已有图层。",choices,0,False)
             if not ok:return
-            tabs=page("plotting");target=tabs.editors["polar" if picked==choices[1] else "cartesian"];tabs.setCurrentWidget(target);target.add_project_rows(selected)
+            tabs=page("plotting");target=tabs.editors[("cartesian","polar","position")[choices.index(picked)]];tabs.setCurrentWidget(target);target.add_project_rows(selected)
         elif selected:
             page("plotting").add_project_rows(selected)
         return

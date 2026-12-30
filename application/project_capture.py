@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from infrastructure.project.files import ProjectError, managed_path, require_file, sync_directory, write_json
 from infrastructure.project.preview_cache import save_preview
+from infrastructure.project.spectrum_files import CommittedCleanupPending
 from processing.spe_reader import SpeReadError, SpeReader, read_spe_laser_line_nm
 from utils.acquisition_metadata import append_manifest, reconcile_acquisition_nir_metadata, utc_local_timestamp
 from utils.acquisition_naming import validate_output_path
@@ -23,9 +24,22 @@ class CapturePlan:
     task_id: str
     folder: Path
     hardware: dict
+    gate: object = None
+    token: object = None
 
 
 def prepare_capture(data, setup, folder, request, mode):
+    gate = getattr(getattr(setup, "runtime", None), "gate", None)
+    token = gate.reserve(mode) if gate else None
+    try:
+        return _prepare_capture(data,setup,folder,request,mode,gate,token)
+    except BaseException:
+        if gate:
+            gate.release(token)
+        raise
+
+
+def _prepare_capture(data, setup, folder, request, mode, gate, token):
     hardware = setup.snapshot(mode)
     folder = Path(folder)
     experiment = data.spectra.acquisition_experiment_at(folder)
@@ -45,7 +59,7 @@ def prepare_capture(data, setup, folder, request, mode):
     parameters["hardware_setup"] = hardware
     project_uuid = data.context.project_uuid
     task_id = data.spectra.begin_acquisition(experiment_id, parameters, mode=mode)
-    return CapturePlan(data.context.root, project_uuid, experiment_id, task_id, folder, hardware)
+    return CapturePlan(data.context.root, project_uuid, experiment_id, task_id, folder, hardware, gate, token)
 
 
 def readable_spe(path, expected_frames, *, timeout=5.0, quiet_interval=0.12):
@@ -81,13 +95,14 @@ class ProjectCaptureRun:
         self.log = log
         self.report_record = report_record
         self.finished = False
+        self.output_controller = None
         self.data = None
 
     def __enter__(self):
         # The active project window holds a process lease. The acquisition
         # worker opens its own SQLite connection without transferring ownership.
         from .project_service import ProjectService
-        data = ProjectService._open_locked(self.plan.root)
+        data = ProjectService.open_active(self.plan.root, expected_uuid=self.plan.project_uuid)
         if data.context.project_uuid != self.plan.project_uuid:
             data.close()
             raise ProjectError("当前项目身份已变化，不能登记采谱。")
@@ -109,16 +124,33 @@ class ProjectCaptureRun:
         return self.data.spectra.acquisition_name_occupied(self.plan.folder, name)
 
     def next_round(self, start=1):
-        return self.data.spectra.next_round(self.plan.experiment_id, start=start)
+        return self.data.spectra.next_round(self.plan.experiment_id, start=start, refresh=False)
+
+    def begin_output(self, controller):
+        notice = controller.begin_output_session(self.plan.task_id)
+        self.output_controller = controller
+        if notice: self.log(notice)
 
     def finish(self, result):
+        if self.output_controller is not None:
+            try:
+                notice=self.output_controller.finish_output_session(self.plan.task_id)
+                result["output_restored"]=True
+            except Exception as exc:
+                result["output_restored"]=False
+                notice=("LightField 手动保存设置尚未恢复。已登记的光谱不会撤销；暂存目录保留。"
+                        "请等待 LightField 空闲，核对保存设置后再重试断开或开始任务。详情："+str(exc))
+            self.output_controller=None
+            result["message"]=str(result.get("message",""))+"\n"+notice
+            self.log(notice)
         status = {"success": "completed", "aborted": "aborted"}.get(result.get("status"), "failed")
         self.data.spectra.finish_acquisition(self.plan.task_id, status=status,
                                             error_summary=str(result.get("message") or "") if status != "completed" else None)
         self.finished = True
 
-    def acquire(self, controller, request, *, stop_event=None):
+    def acquire(self, controller, request, *, stop_event=None, exposure_guard=None):
         metadata = dict(request.get("metadata", {}))
+        metadata.update({k:v for k,v in self.plan.hardware.items() if k.startswith("waveplate_")})
         round_number = int(metadata["round_number"])
         base_name = str(request["base_name"])
         folder = self.data.spectra.acquisition_folder(self.plan.experiment_id)
@@ -137,13 +169,15 @@ class ProjectCaptureRun:
         stage = managed_path(self.plan.root, stage_relative)
         if problems := validate_output_path(stage, STAGED_BASE_NAME):
             raise ProjectError("\n".join(problems))
+        created_parent=not stage.parent.exists()
         stage.parent.mkdir(exist_ok=True)
         stage.mkdir()
+        controller.remember_output_stage(self.plan.task_id,stage,created_parent)
         sync_directory(stage.parent)
         sync_directory(self.plan.root)
         angle = metadata.get("target_angle_deg")
         try:
-            self.records.start_attempt(self.plan.task_id, attempt_id, round_number, angle, base_name, stage_relative)
+            self.records.start_attempt(self.plan.task_id, attempt_id, round_number, angle, base_name, stage_relative, **({"position":metadata} if metadata.get("linked_device_model")=="ESP301" else {}))
         except BaseException:
             stage.rmdir()
             raise
@@ -154,10 +188,14 @@ class ProjectCaptureRun:
             if stop_event is not None and stop_event.is_set():
                 result.update(status="aborted", message="采集在发出请求前已停止")
             else:
-                sdk_request = {**request, "output_directory": str(stage), "base_name": STAGED_BASE_NAME}
+                sdk_request = {**request,"project_output_task":self.plan.task_id, "output_directory": str(stage), "base_name": STAGED_BASE_NAME}
                 if stop_event is not None:
                     sdk_request["project_stop_event"] = stop_event
-                result = dict(controller.acquire_numbered_spectrum(sdk_request, log_callback=self.log))
+                from contextlib import nullcontext
+                with exposure_guard(metadata,attempt_id) if exposure_guard else nullcontext():
+                    result = dict(controller.acquire_numbered_spectrum(sdk_request, log_callback=self.log))
+                if exposure_guard and stop_event is not None and stop_event.is_set() and result.get("status")=="success":
+                    raise ProjectError("STOP 或定位核查失败，暂存文件未登记")
             if result.get("status") == "success":
                 actual = Path(result.get("actual_file") or "")
                 if actual.parent != stage or actual.suffix.casefold() != ".spe":
@@ -168,7 +206,7 @@ class ProjectCaptureRun:
                     "message": f"采集完成：{final.name}", "base_name": base_name,
                     "requested_base_name": base_name, "requested_output_directory": str(folder),
                     "spe_file": str(final), "metadata_file": str(final.with_suffix(".json")),
-                    "lightfield_output_name": actual.name,
+                    "lightfield_output_name": result.get("lightfield_output_name",actual.name),
                     "project_uuid": self.plan.project_uuid, "acquisition_task_id": self.plan.task_id,
                     "lightfield_experiment": self.plan.hardware["lightfield_experiment"],
                     "applied_grating": self.plan.hardware["lightfield_grating"],
@@ -183,7 +221,7 @@ class ProjectCaptureRun:
                     self.log(f"SPE Laser Line 读取提示：{exc}")
                 if notice := reconcile_acquisition_nir_metadata(metadata, laser_line):
                     self.log(notice)
-                sidecar = stage / "project.json"
+                sidecar = stage / f"project-{attempt_id}.json"
                 write_json(sidecar, metadata)
                 spectrum_id = self.data.spectra.publish_captured(
                     self.plan.task_id, attempt_id, actual, sidecar, final.name, round_number,
@@ -194,39 +232,42 @@ class ProjectCaptureRun:
                     append_manifest(folder, metadata)
                 except (OSError, RuntimeError, ValueError) as exc:
                     self.log(f"SPE 已登记，旧版兼容清单写入失败：{exc}")
-                self._clean_empty(stage)
-                packet = {"round_number": round_number, "target_angle_deg": angle,
-                                    "actual_file": final.name, "status": "completed",
-                                    "spectrum_id": spectrum_id, "wavelength_nm": preview.wavelength_nm,
-                                    "nir_wavelength_nm": (metadata["nir_wavelength_spe_nm"]
-                                                          or metadata["nir_wavelength_nm"]),
-                                    "intensity": preview.frames.mean(axis=0), "experiment_id": self.plan.experiment_id}
                 try:
+                    packet = {**{k:v for k,v in metadata.items() if k.startswith(("waveplate_","position_","linked_device_")) or k in {"target_logical_angle_deg","target_physical_angle_deg","actual_physical_angle_deg","actual_raw_angle_deg"}}, "round_number": round_number, "target_angle_deg": angle,
+                                        "actual_file": final.name, "status": "completed",
+                                        "spectrum_id": spectrum_id, "wavelength_nm": preview.wavelength_nm,
+                                        "nir_wavelength_nm": (metadata["nir_wavelength_spe_nm"]
+                                                              or metadata["nir_wavelength_nm"]),
+                                        "intensity": preview.frames.mean(axis=0), "experiment_id": self.plan.experiment_id}
                     mode = self.data.spectra.records.task(self.plan.task_id)["mode"]
                     save_preview(self.plan.root, mode, packet)
+                    summary={key:value for key,value in packet.items() if key not in {"intensity","wavelength_nm"}}
                 except Exception as exc:
-                    self.log(f"SPE 已登记，预览缓存写入失败：{exc}")
-                self.report_record(packet)
+                    self.log(f"SPE 已登记，预览不可用：{exc}")
+                    summary={"status":"completed","spectrum_id":spectrum_id,"actual_file":final.name,"preview_error":str(exc)}
+                try:
+                    self.report_record(summary)
+                except Exception as exc:
+                    self.log(f"SPE 已登记，界面预览通知未送达：{exc}")
                 return result
+        except CommittedCleanupPending as exc:
+            # The attempt and spectrum were atomically committed together. Do not
+            # overwrite the finished attempt or publish a synthetic success/preview.
+            result.update(status="error", actual_file="", message=str(exc))
+            self.report_record({"round_number":round_number,"target_angle_deg":angle,
+                                "actual_file":stage_relative,"status":"needs_review"})
+            return result
         except Exception as exc:
             result.update(status="error", message=str(exc))
 
         retained = any(stage.iterdir())
         status = "needs_review" if retained else ("aborted" if result.get("status") == "aborted" else "failed")
         self.records.finish_attempt(attempt_id, status, str(result.get("message", "")))
-        self._clean_empty(stage)
         result["actual_file"] = ""
         if retained:
             result["message"] = f"{result.get('message', '')}。暂存文件待核查：{stage_relative}"
-        self.report_record({"round_number": round_number, "target_angle_deg": angle,
+        self.report_record({**{k:v for k,v in metadata.items() if k.startswith(("waveplate_","position_","linked_device_"))}, "round_number": round_number, "target_angle_deg": angle,
                             "actual_file": stage_relative if retained else base_name,
                             "status": status})
         return result
 
-    @staticmethod
-    def _clean_empty(stage):
-        for path in (stage, stage.parent):
-            try:
-                path.rmdir()
-            except OSError:
-                break

@@ -267,7 +267,7 @@ class AngleScanDialog(QDialog):
                 return
         risks = []
         for p in selected:
-            if p.warnings:
+            if any(w != "部分波片架来源未知，请核对机械角基准" for w in p.warnings):
                 origins = list(dict.fromkeys(self.origins[i] for i in p.rows))
                 risks.append(f"{p.name}：" + "；".join(p.warnings) + "（" + " / ".join(origins[:4]) + (" 等" if len(origins)>4 else "") + "）")
         if risks and QMessageBox.question(self, "确认扫描分组",
@@ -289,6 +289,8 @@ class AngleScanDialog(QDialog):
                     if old_reference is not None and (self.previous.get("preserve_reference") or old_reference != self.previous["mechanical"][0]):
                         angle0 = old_reference
                 group_options = {**self.group_settings.get(p.key,settings), "reference_angle":angle0}
+                from processing.controller_identity import facts
+                group_options["confirmed_controller_serials"] = facts(records)[1]
                 ref = scan_reference(records, p.angles, group_options, self.metric_combo.currentData(), p.name)
                 ref["scan"].update(grouping_mode=self.group_mode.currentData(), value_basis=p.key[1],
                                    group=self.rows.item(p.rows[0],2).text(),

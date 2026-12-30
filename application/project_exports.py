@@ -97,7 +97,7 @@ def export_processing(root, stage, mode, parent, function, args, output_index, p
     # Open SQLite on the worker thread. The workspace holds the project lease.
     from application.project_service import ProjectService
 
-    with ProjectService._open_locked(root, recover_files=False) as data:
+    with ProjectService.open_active(root) as data:
         versions = [record.metadata.get("project_result_id") for record in args[0]]
         versions = list(dict.fromkeys(version for version in versions if version))
         steps = list(dict.fromkeys(data.processing._result_row(version)["step_id"] for version in versions))
@@ -125,7 +125,7 @@ def export_processing(root, stage, mode, parent, function, args, output_index, p
 def export_professional(root, stage, mode, parent, versions, writer, progress=None):
     from application.project_service import ProjectService
 
-    with ProjectService._open_locked(root, recover_files=False) as data:
+    with ProjectService.open_active(root) as data:
         if not versions:
             raise ProjectError("请先完成分析或打开相应的历史结果。")
         for version in versions:

@@ -130,7 +130,9 @@ QGroupBox[caipuSection]::title {
     background: ${section_header_bg}; border-left: 3px solid ${indicator};
 }
 QGroupBox[caipuSection][caipuCustomHeader="true"] { margin-top: 0; }
-QLabel[caipuSectionHeader], QLabel[caipuSectionHeading="true"] {
+/* An explicit frame also suppresses the native QToolButton bevel on Windows. */
+QToolButton[caipuDeviceSection="true"] { border: 0px solid transparent; }
+QToolButton[caipuDeviceSection="true"], QLabel[caipuSectionHeader], QLabel[caipuSectionHeading="true"] {
     color: ${heading}; background: ${section_header_bg};
     border-left: 3px solid ${indicator}; border-bottom: 1px solid ${divider};
     padding: ${section_v_pad}px ${section_text_gap}px;
@@ -249,6 +251,7 @@ QLabel[caipuText="error"] { color: ${danger}; }
 QLabel[caipuText="attention"] { color: ${warning_ink}; }
 
 QWidget[caipuAccent="teal"] QLabel[caipuPageHeading="true"] { color: ${teal}; }
+QToolButton[caipuDeviceSection="true"],
 QWidget[caipuAccent="teal"] QLabel[caipuSectionHeader="primary"],
 QWidget[caipuAccent="teal"] QLabel[caipuSectionHeading="true"] {
     background: ${teal_soft}; border-left-color: ${teal};
@@ -294,3 +297,6 @@ QPushButton[caipuLocated="true"] { border: 2px solid #176AAA; }
 QPushButton[caipuProcessingComplete="true"]:enabled { background: ${device_connected_surface}; color: ${primary}; border: 1px solid ${primary}; }
 QPushButton[caipuProcessingComplete="true"]:enabled:hover { background: #d9efdf; }
 QPushButton[caipuProcessingComplete="true"]:enabled:pressed { background: #c7e5d0; }
+
+QToolButton[caipuDeviceSection="true"] { text-align:left; }
+QToolButton[caipuDeviceSection="true"]:hover { border-bottom-color: ${teal}; }

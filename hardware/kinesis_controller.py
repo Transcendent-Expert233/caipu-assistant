@@ -124,13 +124,11 @@ class KinesisController:
 
     def _load_api(self, root):
         try:
-            import clr
+            from hardware.clr_diagnostics import load_bridge
+            clr = load_bridge()
         except Exception as exc:
-            return (
-                False,
-                "无法导入 pythonnet 的 clr 模块。请先运行：pip install pythonnet。"
-                f"原始错误：{type(exc).__name__}: {exc}",
-            )
+            from hardware.clr_diagnostics import explain
+            return False, explain(exc)
 
         root_str = str(root)
         if root_str not in sys.path:

@@ -79,30 +79,14 @@ from gui.widgets.log_panel import LogPanel
 from gui.widgets.message_boxes import ask_yes_no
 from gui.widgets.no_wheel_spinbox import NoWheelComboBox
 from utils.output_paths import unique_timestamped_output_dir
-from processing.experiment_type import record_experiment_type_number, record_experiment_identity
+from processing.experiment_type import experiment_selection_key, record_experiment_type_number, record_experiment_identity
 from processing.background_pairing import PairRule, expand_rules, suggest_rules, background_identity, SEQUENCE_HINT
 from gui.spectrum_analysis.common_widgets import stage_display_name
 from processing.axis_conversion import display_range_to_ir_range, spectrum_display_axis
-from processing.excel_io import export_records_to_excel, load_records_from_excel
+from processing.excel_io import export_records_to_excel, load_spectrum_workbooks
 from processing.plot_export import export_record_plots
 from processing.spectrum_math import subtract_backgrounds
 
-
-def _load_background_excels(paths, progress=None):
-    loaded = []
-    errors = []
-    total = len(paths)
-    for index, value in enumerate(paths, start=1):
-        path = Path(value)
-        if progress:
-            progress(index - 1, total, f"正在后台读取 {path.name}（{index}/{total}）")
-        try:
-            loaded.extend(load_records_from_excel(path))
-        except Exception as exc:
-            errors.append(f"{path.name}: {type(exc).__name__}: {exc}")
-    if progress:
-        progress(total, total, "Excel 读取完成")
-    return loaded, errors
 
 
 def _subtract_background_task(mapping, matching_name, progress=None):
@@ -355,6 +339,7 @@ class BackgroundPage(QWidget):
         layout.addWidget(note)
         actions = QHBoxLayout()
         self.suggest_button = QPushButton("自动建议配对")
+        style_primary_action_button(self.suggest_button)
         self.clear_rules_button = QPushButton("清空配对规则")
         self.add_rule_button = QPushButton("添加规则")
         self.remove_rule_button = QPushButton("删除所选规则")
@@ -573,7 +558,7 @@ class BackgroundPage(QWidget):
 
         start_analysis_task(
             self,
-            _load_background_excels,
+            load_spectrum_workbooks,
             list(paths),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "Excel 读取失败", message),
@@ -788,9 +773,9 @@ class BackgroundPage(QWidget):
         self._set_source_checks(lambda _record: bool(checked))
 
     def _set_checked_experiment_types(self, type_numbers):
-        selected_types = {int(value) for value in (type_numbers or set())}
+        selected_types = set(type_numbers or ())
         self._set_source_checks(
-            lambda record: record_experiment_type_number(record) in selected_types
+            lambda record: experiment_selection_key(record) in selected_types
         )
 
     def _checked_entries(self):

@@ -38,6 +38,8 @@ PATH_FIELDS = {"workbook", "source_file", "excel_path", "spe_path", "sidecar_jso
 BOOK_LOADERS = {"peak": load_peak_results_excel, "spectra": load_records_from_excel, "chi2": load_chi2_workbook}
 
 
+from application.project_activity import structural, starting_capture
+
 class PayloadCodec:
     """Separate numeric arrays and re-root project paths when opening a version."""
 
@@ -57,7 +59,7 @@ class PayloadCodec:
                     "typed": isinstance(value, Path)}
         if is_dataclass(value):
             return {"__analysis_type__": type(value).__name__,
-                    "fields": {field.name: self.encode(getattr(value, field.name), field.name) for field in fields(value)}}
+                    "fields": {field.name: self.encode(getattr(value, field.name), field.name) for field in fields(value) if field.name!='project_experiment'}}
         if isinstance(value, dict):
             return {key: self.encode(item, key) for key, item in value.items()}
         if isinstance(value, tuple):
@@ -162,6 +164,7 @@ class ProjectAnalysis:
                 metadata["imported_processing_excel"] = str(path)
         return records
 
+    @structural
     def apply_workbook_affiliations(self, identifier, approval):
         experiments = list(approval["experiments"])
         new = approval.get("new_experiment")
@@ -178,6 +181,7 @@ class ProjectAnalysis:
             experiments.append(experiment)
         self.data.catalog.assign_workbook_affiliations(identifier, experiments)
 
+    @structural
     def import_inputs(self, paths, kind, progress=None, **options):
         records, managed, errors = [], [], []
         for index, path in enumerate(paths):
@@ -253,6 +257,10 @@ class ProjectAnalysis:
         from processing.scan_basis import KEY, encode, infer
         from application.scan_lineage import stored_basis
         parent_meta = details.get("metadata", {})
+        from processing.controller_identity import needs_identity_projection, inherit_primary_identity
+        if row["spectrum_id"] and needs_identity_projection(parent_meta):
+            parent_meta = dict(parent_meta)
+            inherit_primary_identity(parent_meta,self.data.spectra.project_metadata(self.data.spectra.records.spectrum(row["spectrum_id"])))
         parent_basis = stored_basis(self.data, version, details)
         for index in requested:
             entry = entries[index]
@@ -270,6 +278,29 @@ class ProjectAnalysis:
             own = (entry.get("file") in {details.get("display_name"), Path(source_label).name, Path(source_label).stem} and
                    (not entry.get("processing_stage") or not parent_meta.get("processing_stage") or
                     entry["processing_stage"] == parent_meta["processing_stage"]))
+            if own and row["spectrum_id"]:
+                identity=self.data.spectra.project_experiment(self.data.spectra.records.spectrum(row["spectrum_id"]))
+                datum.project_experiment=identity
+                datum.metadata.update(experiment_type_number=identity.number,experiment_type_name=identity.name,
+                    source_experiment_type_number=identity.source_number,source_experiment_type_name=identity.source_name)
+            if own and needs_identity_projection(entry):
+                inherit_primary_identity(datum.metadata, parent_meta)
+            if own:
+                from processing.position_identity import geometry,series_role,series_fields,ROLE_KEY,UNKNOWN_ROLE
+                if geometry(datum.metadata):
+                    # The stored primary spectrum and its immutable processing
+                    # snapshot are authoritative for legacy rows lacking a role.
+                    # Do not spread this identity to unrelated historical rows.
+                    fields=series_fields(parent_meta)
+                    expected=fields[ROLE_KEY];actual=series_role(datum.metadata)
+                    if actual!=UNKNOWN_ROLE and expected!=UNKNOWN_ROLE and actual!=expected:
+                        datum.metadata[ROLE_KEY]=UNKNOWN_ROLE
+                    elif ROLE_KEY not in entry and "background_type" not in entry:
+                        datum.metadata[ROLE_KEY]=expected
+                    elif "background_type" in (parent_meta.get("background_pairing_conflicts") or []):
+                        datum.metadata[ROLE_KEY]=UNKNOWN_ROLE
+                    for key,val in fields.items():
+                        if key!=ROLE_KEY and key not in datum.metadata:datum.metadata[key]=val
             basis = row_basis
             if own and parent_basis is not None:
                 if KEY not in entry and row_basis is None and not entry.get("target_normalization_seconds"):
@@ -427,6 +458,8 @@ class ProjectAnalysis:
         loc=dict(ref.get("locator") or {})
         name=getattr(record,"display_name",None) or getattr(record,"channel",None)
         if name:loc.setdefault("name",str(name))
+        from processing.controller_identity import fields
+        loc.update(fields(record.metadata))
         return {**ref, "role": role, "locator":loc}
 
     def ellipse(self, records, angles, settings, progress=None, *, defer_publish=False):

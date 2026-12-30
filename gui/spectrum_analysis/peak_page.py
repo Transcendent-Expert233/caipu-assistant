@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from processing.position_identity import FIELDS as POSITION_FIELDS
 from app_info import APP_VERSION
 
 import json
@@ -84,7 +85,7 @@ from processing.axis_conversion import (
     ir_wavenumber_to_sfg_wavelength,
     spectrum_display_axis,
 )
-from processing.excel_io import load_records_from_excel
+from processing.excel_io import load_spectrum_workbooks
 from processing.plot_export import draw_peak_annotations, export_record_plots, record_plot_key
 from processing.scan_basis import KEY as BASIS_KEY, encode as encode_basis, infer as intensity_basis
 from processing.spectrum_math import calculate_half_peak_area, find_highest_point
@@ -94,22 +95,6 @@ def _record_peak_key(record) -> str:
     """区分不同目录/Excel 中 display_name 相同的光谱。"""
     return record_plot_key(record)
 
-
-def _load_peak_input_excels(paths, progress=None):
-    loaded = []
-    errors = []
-    total = len(paths)
-    for index, value in enumerate(paths, start=1):
-        path = Path(value)
-        if progress:
-            progress(index - 1, total, f"正在后台读取 {path.name}（{index}/{total}）")
-        try:
-            loaded.extend(load_records_from_excel(path))
-        except Exception as exc:
-            errors.append(f"{path.name}: {type(exc).__name__}: {exc}")
-    if progress:
-        progress(total, total, "Excel 读取完成")
-    return loaded, errors
 
 
 def _peak_search_task(records, definitions, default_nir, calculate_half_area=False, progress=None):
@@ -127,12 +112,21 @@ def _peak_search_task(records, definitions, default_nir, calculate_half_area=Fal
         if wavelength_axis.shape != np.asarray(record.ir_wavenumber_cm).shape or not np.any(np.isfinite(wavelength_axis)):
             wavelength_axis = ir_wavenumber_to_sfg_wavelength(record.ir_wavenumber_cm, nir)
 
+        from processing.controller_identity import fields as controller_fields
+        from processing.position_identity import geometry, series_fields
+        role={}
+        if geometry(record.metadata):
+            role=series_fields(record.metadata)
+            if any(getattr(c,"field","")=="background_type" for c in getattr(record,"conflicts",())):
+                role["position_series_role"]="unknown"
         for definition in definitions:
             lower, upper = display_range_to_ir_range(
                 definition["lower"], definition["upper"], definition["unit"], nir
             )
             result = find_highest_point(record.ir_wavenumber_cm, spectrum, lower, upper)
             common = {
+                **controller_fields(record.metadata),
+                **role,
                 "file": record.display_name,
                 "source_file": str(record.source_path),
                 "range_name": definition["name"],
@@ -255,6 +249,10 @@ def _export_peak_task(
     peak_columns.extend([
         "at_boundary", "processing_stage", "message", "source_file",
         "experiment_type_number", "round_number", "target_angle_deg",
+        *POSITION_FIELDS,
+        "background_type", "position_series_role", "experiment_type_name", "channel",
+        "waveplate_controller_model","waveplate_controller_backend","waveplate_serial_number","waveplate_controller_source",
+        "target_logical_angle_deg","target_physical_angle_deg","actual_raw_angle_deg","actual_physical_angle_deg",
         "actual_angle_deg", "actual_angle_source", "waveplate_type", "polarization", "sample",
         "nir_wavelength_nm", "nir_wavelength_source", "rotation_direction", "fixed_polarizer_angle_deg",
         "hwp_fast_axis_relative_deg",
@@ -405,6 +403,7 @@ class PeakPage(QWidget):
         )
         buttons = QHBoxLayout()
         self.add_range_button = QPushButton("添加区间")
+        style_primary_action_button(self.add_range_button)
         self.remove_range_button = QPushButton("删除所选区间")
         buttons.addWidget(self.add_range_button)
         buttons.addWidget(self.remove_range_button)
@@ -687,7 +686,7 @@ class PeakPage(QWidget):
 
         start_analysis_task(
             self,
-            _load_peak_input_excels,
+            load_spectrum_workbooks,
             list(paths),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "Excel 读取失败", message),

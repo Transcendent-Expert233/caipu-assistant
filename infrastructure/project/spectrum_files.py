@@ -86,9 +86,50 @@ def _finish(root, repository, work, entries):
             sql.execute("DELETE FROM spectrum_file_receipts WHERE operation_id=?", (work.name,))
 
 
+from threading import RLock
+from collections import Counter
+
+# Parent directory lifetime and startup recovery are synchronized, not the copies
+# or long computations. The on-disk project lease excludes other processes.
+_WORK_LOCK = RLock()
+_LIVE = Counter()
+_FINALIZING = {}
+
+def pending_publications(root):
+    with _WORK_LOCK: return frozenset(_FINALIZING.get(Path(root),()))
+
+from contextlib import contextmanager
+@contextmanager
+def capture_publication(root, relative):
+    key=Path(root);name=relative.casefold()
+    with _WORK_LOCK: _FINALIZING.setdefault(key,set()).add(name)
+    keep=False
+    try:
+        yield
+    except CommittedCleanupPending:
+        # Receipt and journal remain authoritative until genuine startup recovery.
+        keep=True
+        raise
+    finally:
+        if not keep:
+            with _WORK_LOCK:
+                names=_FINALIZING.get(key,set());names.discard(name)
+                if not names:_FINALIZING.pop(key,None)
+
+
 def recover_spectrum_files(root, repository):
+    with _WORK_LOCK:
+        if _LIVE.get(Path(root).resolve()):
+            raise ProjectError("项目有活动文件事务，不能执行恢复。")
+        _recover_abandoned(root, repository)
+        _FINALIZING.pop(Path(root),None)
+
+def _recover_abandoned(root, repository):
     directory = managed_path(root, WORK_DIR)
     if not exists_checked(directory):
+        # A failure between retiring the last UUID directory and receipt cleanup.
+        if repository.connection.execute("SELECT 1 FROM spectrum_file_receipts LIMIT 1").fetchone():
+            with repository.transaction() as sql:sql.execute("DELETE FROM spectrum_file_receipts")
         return
     for work in children(directory):
         file_info(work)
@@ -125,9 +166,18 @@ class SpectrumFileBatch:
         self.root = root
         self.repository = repository
         self.entries = []
+        self._committed = False
+        self._result = None
         self.phase = "创建同卷暂存区"
 
     def __enter__(self):
+        with _WORK_LOCK:
+            self._key=Path(self.root).resolve()
+            result=self._create()
+            _LIVE[self._key]+=1
+            return result
+
+    def _create(self):
         directory = managed_path(self.root, WORK_DIR)
         disk(directory).mkdir(exist_ok=True)
         self.work = directory / str(uuid4())
@@ -137,6 +187,21 @@ class SpectrumFileBatch:
         return self
 
     def __exit__(self, exc_type, exc, traceback):
+        with _WORK_LOCK:
+            try:
+                self._close_work()
+            except Exception as close_error:
+                # __exit__ runs after commit() returns and can itself fail on the
+                # final rmdir/fsync. Never reclassify a durable attempt as failed.
+                if self._committed:
+                    detail = f"{exc}；清理暂存目录：{close_error}" if exc is not None else close_error
+                    raise CommittedCleanupPending(self._result, detail) from close_error
+                raise
+            finally:
+                _LIVE[self._key]-=1
+                if not _LIVE[self._key]: del _LIVE[self._key]
+
+    def _close_work(self):
         if disk(self.work).is_dir() and not exists_checked(self.work / "operation.json"):
             _tidy(self.work)
         if disk(self.work.parent).is_dir() and not any(children(self.work.parent)):
@@ -206,11 +271,12 @@ class SpectrumFileBatch:
     def commit(self, update):
         if not self.entries:
             with self.repository.transaction() as sql:
-                return update(sql)
+                self._result = update(sql)
+            self._committed = True
+            return self._result
         self.phase = "写入事务日志"
         write_json(self.work / "operation.json", [asdict(entry) for entry in self.entries])
         self.phase = "原子发布目标文件"
-        committed = False
         try:
             for entry in self.entries:
                 if not entry.relative:
@@ -226,12 +292,15 @@ class SpectrumFileBatch:
             with self.repository.transaction() as sql:
                 result = update(sql)
                 sql.execute("INSERT INTO spectrum_file_receipts VALUES (?)", (self.work.name,))
-            committed = True
+            self._result = result
+            self._committed = True
             return result
         finally:
             try:
                 _finish(self.root, self.repository, self.work, self.entries)
-            except (OSError, ProjectError) as exc:
-                if committed:
-                    raise CommittedCleanupPending(result, exc) from exc
+            except Exception as exc:
+                # Filesystem, SQLite writer timeout, or another finalization
+                # exception after COMMIT all require identical recovery semantics.
+                if self._committed:
+                    raise CommittedCleanupPending(self._result, exc) from exc
                 raise

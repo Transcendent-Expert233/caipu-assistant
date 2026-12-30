@@ -2,10 +2,11 @@
 
 from pathlib import Path
 import stat
+import sqlite3
 
 import numpy as np
 
-from PySide6.QtCore import QSignalBlocker, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, QUrl, QTimer
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QGroupBox,
@@ -18,7 +19,10 @@ from gui.widgets.no_wheel_spinbox import NoWheelComboBox
 from gui.widgets.ui_layouts import add_labeled_widget_row, add_left_aligned_action_row
 from infrastructure.project.files import ProjectError, file_info, managed_path
 from processing.axis_conversion import sfg_wavelength_to_ir_wavenumber
-from processing.spe_reader import SpeReadError, SpeReader
+from gui.widgets.preview_legend import PreviewLegend, _PALETTE
+from gui.widgets.preview_picker import PreviewPicker
+from infrastructure.project import preview_cache
+from infrastructure.project.spectrum_files import pending_publications
 from utils.acquisition_naming import list_experiment_folders, resolve_experiment_folder, validate_output_path
 from .data_workspace import set_row, table
 from gui.widgets import theme
@@ -84,17 +88,19 @@ class AcquisitionBinding:
         if row is None:
             # Preview of an experiment that has not been created yet.
             return start
-        return self.data.spectra.next_round(row["experiment_type_id"], start, refresh=refresh)
+        return self.data.spectra.next_round(row["experiment_type_id"], start, refresh=False)
 
     def prepare(self, folder, request, mode):
         metadata = request.get("metadata", request.get("metadata_base"))
-        required = self.next_round(folder, 1, refresh=True)
+        required = self.next_round(folder, 1, refresh=False)
         if int(metadata["round_number"]) < required:
             raise ProjectError(f"该轮号已有采集历史。当前可用起始轮号为 {required:02d}。")
         return prepare_capture(self.data, self.setup, folder, request, mode)
 
     def launch_failed(self, plan, exc):
         if plan is not None:
+            if plan.gate:
+                plan.gate.release(plan.token)
             self.data.spectra.finish_acquisition(plan.task_id, status="failed", error_summary=str(exc))
 
     def rename_if_needed(self, page, folder, base, *, occupied=None):
@@ -117,14 +123,6 @@ class AcquisitionBinding:
         return None
 
 
-class RecentSpectrumCombo(NoWheelComboBox):
-    opening = Signal()
-
-    def showPopup(self):
-        self.opening.emit()
-        super().showPopup()
-
-
 class CaptureRecords(QWidget):
     def __init__(self, binding, mode):
         super().__init__()
@@ -133,11 +131,17 @@ class CaptureRecords(QWidget):
         self.rows = []
         layout = QVBoxLayout(self)
         self.canvas = None
-        self.preview_record = None
         self.selection_notice = ""
+        self.index = {}
+        self._records = {}
+        self._colors = {}
+        self._picker = None
+        self._refresh_pending = False
         state = binding.data.load_draft("acquisition", f"{mode}_preview") or {}
-        self.selected_id = state.get("spectrum_id")
-        self.follow_latest = state.get("follow_latest", True)
+        self.follow_latest = bool(state.get("follow_latest", True))
+        old = [state.get("spectrum_id")] if not self.follow_latest else []
+        ids = state.get("fixed_ids", old)
+        self.fixed_ids = list(dict.fromkeys(i for i in ids if isinstance(i,str)))[:10-int(self.follow_latest)] if isinstance(ids,list) else []
         self.x_limits = state.get("x_limits", {})
         self.y_limits = state.get("y_limits")
         self.preview_group = QGroupBox("光谱预览")
@@ -147,11 +151,12 @@ class CaptureRecords(QWidget):
         self.result_group = QGroupBox("采集文件与结果")
         results = QVBoxLayout(self.result_group)
         layout.addWidget(self.result_group)
-        self.has_angles = mode == "waveplate"
-        columns = ("轮号", *(("目标角度",) if self.has_angles else ()), "文件", "状态", "完成时间")
+        self.has_angles = mode in {"waveplate","waveplate_ell14"}
+        self.has_position=mode=="esp301"
+        columns = ("轮号", *(("目标 mm","实际 mm") if self.has_position else ()), *(("目标角度",) if self.has_angles else ()), "文件", "状态", "完成时间")
         self.files = table(columns)
         self.files.setMinimumHeight(153)
-        for index, width in enumerate((63, *((100,) if self.has_angles else ()), 310, 135, 151)):
+        for index, width in enumerate((63, *((95,95) if self.has_position else ()), *((100,) if self.has_angles else ()), 310, 135, 151)):
             self.files.setColumnWidth(index, width)
         results.addWidget(self.files)
         open_button = QPushButton("打开所选文件位置")
@@ -171,19 +176,22 @@ class CaptureRecords(QWidget):
             )
             finished = local_time(row["finished_at"]) if row["finished_at"] else ""
             angles = ("" if angle is None else f"{angle:.3f}°",) if self.has_angles else ()
+            if self.has_position:angles=tuple("—" if row.get(k) is None else str(row[k]) for k in ("position_target_mm","position_actual_mm"))
             state = row["status"]
             set_row(self.files, index, (f"{row['round_number']:02d}", *angles, name, ATTEMPT_LABELS[state], finished))
-            status = self.files.item(index, 3 if self.has_angles else 2)
+            status = self.files.item(index, 4 if self.has_position else 3 if self.has_angles else 2)
             status.setIcon(theme.status_icon({"needs_review": "attention"}.get(state, state)))
             status.setToolTip(row["detail"] or ATTEMPT_LABELS[state])
 
     def update_record(self, result):
         self.reload()
-        self.refresh_preview(result if "wavelength_nm" in result else None)
+        if not self._refresh_pending:
+            self._refresh_pending = True
+            QTimer.singleShot(0, self, self.refresh_preview)
 
     def preview_state(self):
         return {
-            "spectrum_id": self.selected_id,
+            "fixed_ids": list(self.fixed_ids),
             "follow_latest": self.follow_latest,
             "unit": self.axis_combo.currentData(),
             "high_left": self.high_left.isChecked(),
@@ -193,88 +201,101 @@ class CaptureRecords(QWidget):
             "y_limits": self.y_limits,
         }
 
-    def refresh_preview(self, captured=None):
-        spectra = self.binding.data.spectra
-        from infrastructure.project.preview_cache import recent_previews
-
-        cached = {item["spectrum_id"]: item for item in recent_previews(self.binding.root, self.mode)}
-        candidates = {}
-        for row in spectra.records.preview_candidates(self.mode):
-            if len(candidates) >= 40:
-                break
-            identifier = row["spectrum_id"]
-            try:
-                path = managed_path(self.binding.data.context.root, row["spectrum_path"])
-                info = file_info(path)
-                if not stat.S_ISREG(info.st_mode) or info.st_size != row["file_size"]:
-                    continue
-            except (OSError, ProjectError):
-                continue
-            candidates.setdefault(identifier, (path, row["target_angle_deg"]))
-            if len(candidates) >= 40:
-                break
-
-        for key, item in cached.items():
-            candidates.setdefault(key, (Path(item["actual_file"]), item["target_angle_deg"]))
-        if captured is not None and captured.get("spectrum_id") in candidates:
-            key = captured["spectrum_id"]
-            candidates = {key: candidates[key], **candidates}
-        candidates = dict(list(candidates.items())[:40])
-        wanted = next(iter(candidates), None) if self.follow_latest else self.selected_id
-        previous = self.selected_id
-        record = None
-        order = dict.fromkeys([wanted, *candidates])
-        for identifier in order:
-            if identifier not in candidates:
-                continue
-            path, _ = candidates[identifier]
-            if captured is not None and captured.get("spectrum_id") == identifier:
-                record = captured
-            elif self.preview_record is not None and previous == identifier and captured is not None:
-                record = self.preview_record
-            elif identifier in cached:
-                record = cached[identifier]
-            else:
+    def refresh_preview(self):
+        self._refresh_pending = False
+        root = self.binding.data.context.root
+        try:
+            rows, invalid = preview_cache.preview_index(root, self.mode)
+            verified = {}
+            for row in self.binding.data.spectra.records.preview_candidates(
+                    self.mode, [entry["spectrum_id"] for entry in rows]):
+                # Only check file identity/status metadata; never open a formal SPE here.
                 try:
-                    item, = spectra.analysis_inputs([identifier], refresh=False)
-                    spectra._verify(item.path, spectra.records.spectrum(identifier))
-                    raw = SpeReader().read(item.path)
-                    record = {"actual_file": path.name, "wavelength_nm": raw.wavelength_nm,
-                              "nir_wavelength_nm": item.metadata.get("nir_wavelength_nm"),
-                              "intensity": raw.frames.mean(axis=0)}
-                except (OSError, ValueError, ProjectError, SpeReadError):
-                    candidates.pop(identifier)
+                    info = file_info(managed_path(root, row["spectrum_path"]))
+                    if (stat.S_ISREG(info.st_mode) and info.st_size == row["file_size"]
+                            and row["spectrum_path"].casefold() not in pending_publications(root)):
+                        verified[row["spectrum_id"]] = Path(row["spectrum_path"]).name
+                except (OSError, ProjectError):
                     continue
-            self.selected_id = identifier
-            break
-        if record is None:
-            self.selected_id = None
-        self.preview_record = record
-        self.selection_notice = (
-            "原选中的光谱已不可用或已超出最近 40 张，已切换到最近可用光谱。"
-            if not self.follow_latest and wanted and wanted != self.selected_id and record is not None
-            else ""
-        )
-        with QSignalBlocker(self.recent_combo):
-            self.recent_combo.clear()
-            for identifier, (path, angle) in candidates.items():
-                description = path.name if angle is None else f"{path.name} · {angle:g}°"
-                self.recent_combo.addItem(description, identifier)
-            self.recent_combo.setCurrentIndex(self.recent_combo.findData(self.selected_id)
-                                              if self.selected_id is not None else -1)
-        self.recent_combo.setEnabled(bool(candidates))
-        self.latest.setEnabled(bool(candidates) and not self.follow_latest)
+            self.index = {entry["spectrum_id"]: {**entry, "actual_file":verified[entry["spectrum_id"]]}
+                          for entry in rows if entry["spectrum_id"] in verified}
+        except (ProjectError, OSError, ValueError, sqlite3.Error) as exc:
+            self.index = {}
+            self.selection_notice = f"预览缓存暂不可用：{exc}"
+            self._records.clear()
+            self._draw_preview()
+            return
+        previous = len(self.fixed_ids)
+        self.fixed_ids = [i for i in self.fixed_ids if i in self.index]
+        lost = previous-len(self.fixed_ids)
+        self.selection_notice = (f"{lost} 条所选光谱已超出最近 40 张或不可用，已移除。" if lost else
+                                 "已跳过不可读取的缓存。" if invalid else "")
+        self._sync_records()
+
+    def describe(self, key):
+        if key is None:
+            latest = next(iter(self.index.values()), None)
+            return f"最新光谱（{latest['actual_file'] if latest else '待采集'}）"
+        return self.index[key]["actual_file"]
+
+    def _sync_records(self):
+        # Index is metadata-only; retained arrays must always belong to active choices.
+        while True:
+            latest = next(iter(self.index), None) if self.follow_latest else None
+            ids = list(dict.fromkeys(([latest] if latest else []) + self.fixed_ids))
+            keep = {}
+            bad = []
+            for key in ids:
+                entry = self.index.get(key)
+                if entry is None:continue
+                generation = entry["cache_path"], entry["cache_signature"]
+                cached = self._records.get(key)
+                if cached is None or cached[0] != generation:
+                    try:
+                        cached = generation, preview_cache.load_indexed(entry)
+                    except preview_cache._INVALID:
+                        bad.append(key);continue
+                keep[key] = cached
+            self._records = keep
+            if not bad:break
+            for key in bad:self.index.pop(key,None)
+            self.fixed_ids = [i for i in self.fixed_ids if i not in bad]
+            self.selection_notice = "部分预览已不可用，已从列表移除。"
+        self._colors = {i:c for i,c in self._colors.items() if i in self.fixed_ids}
+        for i in self.fixed_ids:
+            if i not in self._colors:
+                self._colors[i] = next(c for c in _PALETTE[1:] if c not in self._colors.values())
         self._draw_preview()
 
-    def _select_recent(self, *_):
-        identifier = self.recent_combo.currentData()
-        if identifier is not None:
-            self.follow_latest = False
-            self.selected_id = identifier
-            self.refresh_preview()
+    def set_checked(self,key,checked):
+        if key is not None and key not in self.index:return
+        total = len(self.fixed_ids) + int(self.follow_latest)
+        if key is None:
+            if checked and not self.follow_latest and total>=10:return
+            self.follow_latest=checked
+        elif checked and key not in self.fixed_ids:
+            if total>=10:return
+            self.fixed_ids.append(key)
+        elif not checked and key in self.fixed_ids:
+            self.fixed_ids.remove(key)
+        self.selection_notice=""
+        self._sync_records()
+
+    def open_selector(self):
+        self.refresh_preview()
+        if self._picker is not None:
+            self._picker.raise_();self._picker.activateWindow();return
+        dialog=PreviewPicker(self)
+        self._picker=dialog
+        def closed(*_):
+            if self._picker is dialog:self._picker=None
+            dialog.deleteLater()
+        dialog.finished.connect(closed)
+        dialog.show()
 
     def _return_to_latest(self):
         self.follow_latest = True
+        self.fixed_ids.clear()
         self.refresh_preview()
 
     def _create_preview(self, state):
@@ -284,14 +305,12 @@ class CaptureRecords(QWidget):
         self.preview_title = label("")
         self.preview_title.setStyleSheet("font-weight: bold;")
         self.preview_layout.addWidget(self.preview_title)
-        self.recent_combo = RecentSpectrumCombo()
-        self.recent_combo.setMinimumContentsLength(24)
-        self.recent_combo.setSizeAdjustPolicy(self.recent_combo.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.recent_combo.opening.connect(self.refresh_preview)
-        self.recent_combo.currentIndexChanged.connect(self._select_recent)
-        self.latest = QPushButton("返回最新")
+        self.select_button = QPushButton("选择光谱…")
+        self.select_button.clicked.connect(self.open_selector)
+        self.count_label = QLabel()
+        self.latest = QPushButton("仅显示最新光谱")
         self.latest.clicked.connect(self._return_to_latest)
-        add_left_aligned_action_row(self.preview_layout, [QLabel("最近 40 张"), self.recent_combo, self.latest])
+        add_left_aligned_action_row(self.preview_layout, [QLabel("预览光谱"), self.select_button, self.count_label, self.latest])
 
         self.axis_combo = NoWheelComboBox()
         self.axis_combo.addItem("红外波数 / cm⁻¹", "ir_wavenumber_cm")
@@ -314,6 +333,8 @@ class CaptureRecords(QWidget):
         self.canvas = FigureCanvasQTAgg(figure)
         self.canvas.setMinimumSize(360, 220)
         self.preview_layout.addWidget(self.canvas)
+        self.legend = PreviewLegend()
+        self.preview_layout.addWidget(self.legend)
         self.axis_combo.currentIndexChanged.connect(self._draw_preview)
         self.high_left.toggled.connect(self._draw_preview)
 
@@ -331,7 +352,7 @@ class CaptureRecords(QWidget):
         return check, fields
 
     def _set_automatic_range(self, coordinate, enabled):
-        if not enabled and self.preview_record is not None and len(self.axes.lines[0].get_xdata()):
+        if not enabled and bool(self.axes.lines):
             if coordinate == "x":
                 self.x_limits[self.axis_combo.currentData()] = sorted(self.axes.get_xlim())
             else:
@@ -364,42 +385,52 @@ class CaptureRecords(QWidget):
     def _draw_preview(self):
         from matplotlib.ticker import MultipleLocator
 
-        record = self.preview_record
         unit = self.axis_combo.currentData()
         wave_number = unit == "ir_wavenumber_cm"
         self.high_left.setEnabled(wave_number)
         self.axes.clear()
-        notice = self.selection_notice
-        if record is None:
-            self.preview_title.setText("帧平均预览（未扣除宇宙射线、未时间归一化）")
-            notice = "暂无可预览的采集光谱。"
-        else:
-            filename = Path(record["actual_file"]).name
-            self.preview_title.setText(f"{filename} 帧平均预览（未扣除宇宙射线、未时间归一化）")
-            axis, intensity = record["wavelength_nm"], record["intensity"]
+        self.count_label.setText(f"已选择 {int(self.follow_latest)+len(self.fixed_ids)}/10 项")
+        if self._picker is not None:self._picker.sync()
+        self.latest.setEnabled(bool(self.fixed_ids or not self.follow_latest))
+        self.preview_title.setText("帧平均预览（未扣除宇宙射线、未时间归一化）")
+        notices = [self.selection_notice] if self.selection_notice else []
+        latest = next(iter(self.index),None) if self.follow_latest else None
+        entries, invalid, outside = [],0,0
+        limits=self.x_limits.get(unit)
+        for key,(_,record) in self._records.items():
+            x,y=record["wavelength_nm"],record["intensity"]
+            good=np.isfinite(x)&np.isfinite(y)
             if wave_number:
+                if np.any(x[good]<=0):
+                    invalid+=1;continue
                 try:
-                    nir = float(record.get("nir_wavelength_nm"))
-                    if not np.isfinite(nir) or not np.all(np.isfinite(axis)):
-                        raise ValueError
-                    axis = sfg_wavelength_to_ir_wavenumber(axis, nir)
-                except (TypeError, ValueError):
-                    notice = "波长标定或 NIR Laser Line 无效，可切换至 SFG 波长预览。"
-                    axis, intensity = [], []
-            self.axes.plot(axis, intensity, color="#2878b9")
-            if len(axis):
-                limits = self.x_limits.get(unit)
-                if not self.auto_x.isChecked():
-                    if limits is None:
-                        limits = list(self.axes.get_xlim())
-                        self.x_limits[unit] = limits
-                    self.axes.set_xlim(limits)
-                    if np.max(axis) < limits[0] or np.min(axis) > limits[1]:
-                        notice = "当前光谱在固定横坐标范围之外。"
-                if not self.auto_y.isChecked():
-                    if self.y_limits is None:
-                        self.y_limits = list(self.axes.get_ylim())
-                    self.axes.set_ylim(self.y_limits)
+                    nir=float(record.get("nir_wavelength_nm"))
+                    if not np.isfinite(nir):raise ValueError
+                    x=sfg_wavelength_to_ir_wavenumber(x[good],nir);y=y[good]
+                    good=np.isfinite(x)&np.isfinite(y)
+                except (TypeError,ValueError,OverflowError):
+                    invalid+=1;continue
+            if not np.any(good):
+                invalid+=1;continue
+            name=self.describe(key)
+            color=_PALETTE[0] if latest==key else self._colors[key]
+            if key==latest:name=("最新 · 已固定｜" if key in self.fixed_ids else "最新｜")+name
+            self.axes.plot(x[good],y[good],color=color,label=name)
+            entries.append((name,color))
+            if limits and not self.auto_x.isChecked() and (x[good].max()<limits[0] or x[good].min()>limits[1]):outside+=1
+        self.legend.set_entries(entries)
+        if entries:
+            if not self.auto_x.isChecked():
+                if limits is None:self.x_limits[unit]=limits=sorted(self.axes.get_xlim())
+                self.axes.set_xlim(limits)
+            if not self.auto_y.isChecked():
+                if self.y_limits is None:self.y_limits=list(self.axes.get_ylim())
+                self.axes.set_ylim(self.y_limits)
+        elif not invalid:
+            notices.append("暂无本模式的有效缓存。" if not self.index else "尚未选择预览光谱。")
+        if invalid:notices.append(f"{invalid} 条光谱在当前坐标无有效数据。"+("可切换至 SFG 波长查看。" if wave_number else ""))
+        if outside:notices.append(f"{outside} 条光谱在固定横坐标范围外。")
+        notice=" ".join(notices)
         self.axes.set_xlabel(r"IR wavenumber (cm$^{-1}$)" if wave_number else "SFG wavelength (nm)")
         self.axes.set_ylabel("Mean intensity (counts)")
         self.axes.set_axisbelow(True)
@@ -414,8 +445,8 @@ class CaptureRecords(QWidget):
             (self.y_fields, self.auto_y, self.axes.get_ylim()),
         ):
             for field, value in zip(fields, limits):
-                field.setEnabled(not check.isChecked() and record is not None)
-                field.setText(f"{value:.8g}" if record is not None else "")
+                field.setEnabled(not check.isChecked() and bool(entries))
+                field.setText(f"{value:.8g}" if entries else "")
         self.preview_notice.setText(notice)
         self.preview_notice.setVisible(bool(notice))
         self.canvas.draw_idle()

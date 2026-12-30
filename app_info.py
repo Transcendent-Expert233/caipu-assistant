@@ -3,7 +3,7 @@
 """采谱小助手的正式应用信息。"""
 
 APP_NAME = "采谱小助手"
-APP_VERSION = "v1.1.44"
+APP_VERSION = "v1.2.11"
 APP_AUTHOR = "EXPERT233"
 
 APP_TITLE = f"{APP_NAME}{APP_VERSION}"

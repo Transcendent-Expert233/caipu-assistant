@@ -64,11 +64,14 @@ class ProjectWorkspace(QWidget):
         self.data = data
         self.run_data_job = run_data_job
         self.data_job_busy = data_job_busy or (lambda: False)
+        self.data.structure_busy = lambda: self.hardware_busy or self.data_job_busy()
+        self.structural_depth = 0
+        self.data.machine_notice=lambda msg: self.window().statusBar().showMessage(msg)
         self.device_provider = device_provider
         self.catalog = catalog
         self.home_hardware = None
         self.numbered = None
-        self.waveplate = None
+        self.waveplate = self.ell14 = self.stage_tab = None
         self.acquisition_tabs = None
         self.analysis_config = ProjectAnalysisConfig(data)
         self.pages = {}
@@ -217,6 +220,12 @@ class ProjectWorkspace(QWidget):
             theme.apply_page(page, include_groups=True)
             self.pages[key] = page
             view = page
+            if key in {"acquisition","plotting"}:
+                view=QWidget()
+                column=QVBoxLayout(view)
+                column.setContentsMargins(0,0,0,0);column.setSpacing(3)
+                column.addWidget(heading(SECTIONS[key]))
+                column.addWidget(page,1)
             if key == "logs":
                 view = configure_page_scroll_area(QScrollArea())
                 view.setWidget(page)
@@ -257,7 +266,7 @@ class ProjectWorkspace(QWidget):
         if key == "data":
             page.restore_view(self.last_view.get("data_view", "browse"))
         elif key == "acquisition":
-            page.setCurrentIndex(1 if self.last_view.get("waveplate") else 0)
+            page.setCurrentIndex(3 if self.last_view.get("esp301") else 2 if self.last_view.get("ell14") else 1 if self.last_view.get("waveplate") else 0)
         elif key == "plotting":
             if self.last_view.get("plot_tabs"):
                 page.restore_view(self.last_view["plot_tabs"])
@@ -283,6 +292,7 @@ class ProjectWorkspace(QWidget):
             from .data_workspace import ProjectDataWorkspace
             from .catalog_navigation import dispatch_catalog_action
             page = ProjectDataWorkspace(self.data, self.run_data_job, auto_reload=False)
+            page.structure_scope = self
             page.install_catalog(self.data.catalog, lambda action, rows: dispatch_catalog_action(self, action, rows))
             if self.last_view.get("data_splitter"):
                 page.explorer.splitter.setSizes(self.last_view["data_splitter"])
@@ -293,18 +303,18 @@ class ProjectWorkspace(QWidget):
             from gui.tab_spectrum_analysis import SpectrumAnalysisTab
             return SpectrumAnalysisTab(config_manager=self.analysis_config, project_data=self.data,
                                        open_data=lambda: self.navigate("data"),
-                                       external_busy=lambda: self.hardware_busy or self.data_job_busy())
+                                       external_busy=lambda: self.data_job_busy() or self.structural_depth)
         if key == "ellipse":
             from gui.tab_elliptical_polarization import EllipticalPolarizationTab
             return EllipticalPolarizationTab(config_manager=self.analysis_config, project_data=self.data,
-                                            project_busy=lambda: self.hardware_busy or self.data_job_busy())
+                                            project_busy=lambda: self.data_job_busy() or self.structural_depth)
         if key == "fitting":
             from gui.tab_nonlinear_fit import NonlinearFitTab
             return NonlinearFitTab(config_manager=self.analysis_config, project_data=self.data,
-                                            project_busy=lambda: self.hardware_busy or self.data_job_busy())
+                                            project_busy=lambda: self.data_job_busy() or self.structural_depth)
         if key == "plotting":
             from .plot_workspace import ProjectPlotTabs
-            return ProjectPlotTabs(self.data, lambda: self.hardware_busy or self.data_job_busy())
+            return ProjectPlotTabs(self.data, lambda: self.data_job_busy() or self.structural_depth)
         if key == "help":
             page = ProgramInfoTab(project_mode=True)
             return page
@@ -396,7 +406,7 @@ class ProjectWorkspace(QWidget):
         from application.project_service import ProjectService
         root = self.data.context.root
         def work(progress):
-            with ProjectService._open_locked(root) as current:
+            with ProjectService.open_active(root) as current:
                 return current.check_files(progress)
         def done(issues):
             self.data.open_issues = tuple(issues)
@@ -452,14 +462,23 @@ class ProjectWorkspace(QWidget):
         waveplate_config = ProjectAcquisitionConfig(self.data, self.catalog, form="waveplate_form")
         waveplate = WaveplateAcquisitionTab(waveplate_config, runtime.lightfield, runtime.kinesis,
                                           project=binding, project_tags=tags)
-        numbered.device_status_source = waveplate.device_status_source = home
+        from gui.tab_elliptec_acquisition import ElliptecAcquisitionTab
+        ell_config = ProjectAcquisitionConfig(self.data,self.catalog,form="ell14_form")
+        self.ell14 = ElliptecAcquisitionTab(ell_config,runtime.lightfield,runtime.elliptec,project=binding,project_tags=tags)
+        from gui.tab_esp301_acquisition import Esp301Tab
+        stage_config=ProjectAcquisitionConfig(self.data,self.catalog,form="esp301_form")
+        self.stage_tab=Esp301Tab(stage_config,runtime.lightfield,project=binding,project_tags=tags)
+        self.stage_tab.device_status_source = numbered.device_status_source = waveplate.device_status_source = self.ell14.device_status_source = home
         numbered_config.form_defaults.clear()
         waveplate_config.form_defaults.clear()
+        ell_config.form_defaults = {k:v for k,v in ell_config.form_defaults.items() if k.startswith("waveplate_")}
         pages = QTabWidget(self.stack)
         pages.setDocumentMode(True)
         pages.addTab(numbered, "普通采谱")
         pages.addTab(waveplate, "PRM1Z8 电动波片架联动采谱")
-        pages.setCurrentIndex(1 if self.last_view.get("waveplate") else 0)
+        pages.addTab(self.ell14, "ELL14K 电动波片架联动采谱")
+        pages.addTab(self.stage_tab,"ESP301 电动位移台联动采谱")
+        pages.setCurrentIndex(3 if self.last_view.get("esp301") else 2 if self.last_view.get("ell14") else 1 if self.last_view.get("waveplate") else 0)
         self.home_hardware, self.numbered, self.waveplate = home, numbered, waveplate
         self.acquisition_tabs = pages
         pages.currentChanged.connect(lambda _: pages.currentWidget().project_records.refresh_preview())
@@ -468,10 +487,14 @@ class ProjectWorkspace(QWidget):
         home.grating_changed.connect(waveplate.set_grating_from_home)
         home.ir_center_changed.connect(numbered.set_ir_center_from_home)
         home.ir_center_changed.connect(waveplate.set_ir_center_from_home)
-        numbered.set_external_busy_provider(lambda: self._other_hardware_busy(waveplate))
-        waveplate.set_external_busy_provider(lambda: self._other_hardware_busy(numbered))
+        home.grating_changed.connect(self.ell14.set_grating_from_home)
+        home.ir_center_changed.connect(self.ell14.set_ir_center_from_home)
+        home.grating_changed.connect(self.stage_tab.set_grating_from_home)
+        home.ir_center_changed.connect(self.stage_tab.set_ir_center_from_home)
+        for current in (numbered,waveplate,self.ell14,self.stage_tab):
+            current.set_external_busy_provider(lambda own=current:any(self._other_hardware_busy(other) for other in (numbered,waveplate,self.ell14,self.stage_tab) if other is not own))
         home.project_setup_changed.connect(self._refresh_device_tabs)
-        for tab in (numbered, waveplate):
+        for tab in (numbered, waveplate, self.ell14,self.stage_tab):
             tab.hardware_settings_requested.connect(self._show_hardware)
             tab.acquisition_state_changed.connect(home._refresh_project_setup)
         self._refresh_device_tabs()
@@ -481,12 +504,12 @@ class ProjectWorkspace(QWidget):
 
     @property
     def acquiring(self):
-        return any(tab is not None and tab.is_acquiring for tab in (self.numbered, self.waveplate))
+        return any(tab is not None and tab.is_acquiring for tab in (self.numbered, self.waveplate, self.ell14,self.stage_tab))
 
     def _other_hardware_busy(self, other):
         home = self.home_hardware
-        return (other.is_acquiring or has_running_analysis_tasks() or self.data_job_busy()
-                or any((home.lightfield_connect_thread, home.kinesis_connect_thread)))
+        return (other.is_acquiring or any(getattr(other,k,None) is not None for k in ("acquisition_thread","scan_thread","linked_stop_thread","stop_thread","kinesis_action_thread")) or self.structural_depth or self.data_job_busy()
+                or home.is_connecting or bool(home.ell_panel and home.ell_panel.job))
 
     @property
     def hardware_busy(self):
@@ -498,12 +521,21 @@ class ProjectWorkspace(QWidget):
         return self.acquiring or any((
             home.lightfield_connect_thread, home.kinesis_connect_thread, numbered.acquisition_thread,
             numbered.stop_thread, waveplate.scan_thread, waveplate.linked_stop_thread,
-            waveplate.kinesis_action_thread,
+            waveplate.kinesis_action_thread, home.ell_panel.job if home.ell_panel else None,
+            home.stage_panel.job if home.stage_panel else None,self.stage_tab.acquisition_thread,self.stage_tab.manual_job,self.stage_tab.stop_thread,
+            self.ell14.scan_thread,self.ell14.linked_stop_thread,self.ell14.kinesis_action_thread,
         )) or home.project_setup.runtime.busy
 
     def hardware_feedback(self):
         home, numbered, waveplate = self.home_hardware, self.numbered, self.waveplate
-        if numbered.stop_thread or waveplate.linked_stop_thread:
+        if self.stage_tab and self.stage_tab.is_acquiring:
+            return "ESP301 位移台任务",self.stage_tab.progress_bar.value(),self.stage_tab.progress_bar.maximum(),self.stage_tab.task_phase
+        if home.stage_panel and home.stage_panel.job:return "ESP301 设备操作",0,0,home.stage_panel.detail.text()
+        if self.ell14 and (self.ell14.is_acquiring or self.ell14.scan_thread):
+            return "ELL14K 联动或手动操作",self.ell14.progress_bar.value(),self.ell14.progress_bar.maximum(),self.ell14.scan_phase_label.text()
+        if home.ell_panel and home.ell_panel.job:
+            return "ELL14K 设备操作",0,0,home.ell_panel.detail.text()
+        if numbered.stop_thread or waveplate.linked_stop_thread or self.ell14 and self.ell14.linked_stop_thread:
             return "停止采集", 0, 0, "等待设备停止"
         if waveplate.scan_thread or waveplate.is_acquiring:
             bar = waveplate.progress_bar
@@ -520,11 +552,11 @@ class ProjectWorkspace(QWidget):
 
     def _refresh_device_tabs(self, *_):
         self.analysis_config.defaults.update(self.data.settings())
-        for tab in (self.numbered, self.waveplate):
-            tab._refresh_connection_status()
+        for tab in (self.numbered, self.waveplate, self.ell14,self.stage_tab):
+            if tab is not None:tab._refresh_connection_status()
 
     def stop_hardware_view_updates(self):
-        for tab in (self.numbered, self.waveplate):
+        for tab in (self.numbered, self.waveplate, self.ell14,self.stage_tab):
             if tab is not None:
                 tab.connection_timer.stop()
 
@@ -578,6 +610,12 @@ class ProjectWorkspace(QWidget):
         available = max(0, counts["spectra"] - self.data.unavailable_raw_count())
         for key, value in self.overview_metrics.items():
             value.setText(str(available if key == "spectra" else counts[key]))
+        if "spectra" in self.overview_metrics:
+            from collections import Counter
+            from processing.controller_identity import LABELS
+            src=self.data.catalog.controller_models()
+            by=Counter(src.get(row[0],"unknown") for row in self.data.catalog.sql.execute("SELECT spectrum_id FROM spectra WHERE status=\'available\'"))
+            self.overview_metrics["spectra"].setToolTip("可用原始光谱 · "+"；".join(f"{LABELS[k]}：{n}" for k,n in sorted(by.items())))
         flags = [f"{issue.relative_path}（{issue.code}）" for issue in self.data.open_issues]
         page = SECTIONS.get(self.last_section, "项目总览")
         pending = f"上次工作位置  {page}"
@@ -600,7 +638,7 @@ class ProjectWorkspace(QWidget):
     def persist(self):
         if self.home_hardware is not None:
             self.data.save_draft("acquisition", "hardware_form", self.home_hardware.project_form_values())
-            for name, tab in (("numbered_form", self.numbered), ("waveplate_form", self.waveplate)):
+            for name, tab in (("numbered_form", self.numbered), ("waveplate_form", self.waveplate),("ell14_form", self.ell14),("esp301_form", self.stage_tab)):
                 values = tab._form_values()
                 values.pop("default_data_root", None)
                 self.data.save_draft("acquisition", name, values)
@@ -612,6 +650,8 @@ class ProjectWorkspace(QWidget):
             view["data_view"] = self.pages["data"].view_key()
             view["data_splitter"] = self.pages["data"].explorer.splitter.sizes()
         if self.acquisition_tabs is not None:
+            view["esp301"]=self.acquisition_tabs.currentWidget() is self.stage_tab
+            view["ell14"] = self.acquisition_tabs.currentWidget() is self.ell14
             view["waveplate"] = self.acquisition_tabs.currentWidget() is self.waveplate
         if "plotting" in self.pages:
             view["plot_plan"] = self.pages["plotting"].plan

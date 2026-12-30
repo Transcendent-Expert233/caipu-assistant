@@ -30,7 +30,7 @@ PLOTTABLE = frozenset(PLOT_KINDS)
 OPEN = PLOTTABLE | {"plot", "step", "branch", "task"}
 ANNOTATED = {"spectrum", "processing", "peak", "step", "task", "branch", "experiment", "acquisition"}
 META = {"available": "完整", "conflicts": "存在冲突", "incomplete": "部分缺失"}
-COLUMNS = {
+COLUMNS = {"controller_text":"联动设备",
     "title": "名称", "kind_text": "类别", "experiment": "实验类型", "time": "时间", "acquired": "采集时间", "generated": "生成时间",
     "state": "状态", "metadata": "元数据", "stage_text": "阶段 / 类型",
     "context": "任务 / 分支", "entries": "条目", "source": "来源位置",
@@ -38,11 +38,19 @@ COLUMNS = {
 
 
 def explorer_snapshot(data):
+    # One WAL snapshot for all component maps; a capture may commit between SELECTs.
+    sql=data._repository.connection
+    if sql.in_transaction: return _snapshot_rows(data)
+    with data._repository.transaction(write=False):
+        return _snapshot_rows(data)
+
+def _snapshot_rows(data):
+    spectra={row["spectrum_id"]: row for row in data.spectra.rows()}
     return (
-        {row["spectrum_id"]: row for row in data.spectra.rows()},
+        spectra,
         {row["workbook_id"]: row for row in data.spectra.workbooks()},
         {row["spectrum_id"] for row in data.spectra.recycle_rows()},
-        data.catalog.browse_rows(),
+        [r for r in data.catalog.browse_rows() if r["kind"]!="spectrum" or r["id"] in spectra],
     )
 
 
@@ -258,6 +266,14 @@ class DataExplorer(QWidget):
         self.status.setMinimumContentsLength(7)
         self.status.view().setMinimumWidth(160)
         filters.addWidget(self.status)
+        from processing.controller_identity import LABELS
+        self.controller_filter=QComboBox()
+        self.controller_filter.setAccessibleName("联动设备")
+        self.controller_filter.addItem("全部联动设备",None)
+        for key in ("none","PRM1Z8","ELL14K","ESP301","unknown","mixed"):
+            self.controller_filter.addItem(LABELS[key],key)
+        self.controller_filter.currentIndexChanged.connect(self.filter_rows)
+        filters.addWidget(self.controller_filter)
         self.stage_filter = QComboBox()
         self.stage_filter.setAccessibleName("处理阶段")
         filters.addWidget(self.stage_filter)
@@ -634,6 +650,7 @@ class DataExplorer(QWidget):
         self.search_timer.stop()
         self.status.setCurrentIndex(0)
         self.stage_filter.setCurrentIndex(0)
+        self.controller_filter.setCurrentIndex(0)
         self.category_tabs.setCurrentIndex(0)
         parent = node.parent()
         while parent is not None:
@@ -738,6 +755,7 @@ class DataExplorer(QWidget):
         stage = self.stage_filter.currentData() if not self.stage_filter.isHidden() else None
         category_filter = self.category_tabs.tabData(self.category_tabs.currentIndex()) if self.category_tabs.count() else None
         def matches(row):
+            if self.controller_filter.currentData() and row.get("controller_model","unknown")!=self.controller_filter.currentData():return False
             if category_filter is not None and category_key(row) != category_filter and category_filter not in self._analysis_facets(row):
                 return False
             if self.quick_filter is not None and not self.quick_filter(row):
@@ -765,7 +783,7 @@ class DataExplorer(QWidget):
         else:
             order_rows(rows, self.sort.currentData() or "title")
         columns = {
-            ("spectrum",): ("title", "experiment", "acquired", "state", "metadata"),
+            ("spectrum",): ("title", "experiment", "controller_text","acquired", "state", "metadata"),
             ("workbook",): ("title", "stage_text", "entries", "source", "generated"),
         }.get(kinds)
         if columns is None:
@@ -773,6 +791,8 @@ class DataExplorer(QWidget):
                 columns = ("title", "stage_text", "experiment", "context", "state", "generated")
             else:
                 columns = ("title", "stage_text", "experiment", "state", "time") if self.selection_mode else ("title", "kind_text", "experiment", "state", "time")
+        if "controller_text" not in columns:
+            columns = (*columns,"controller_text")
         if kinds and "spectrum" not in kinds:
             columns = tuple("generated" if field == "time" else field for field in columns)
         current = self.tree.currentItem()

@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QWidget
 
 from gui.widgets import theme
+from hardware.lightfield_service import pending_release_details
 
 
 class DeviceStatusBadge(QWidget):
@@ -52,6 +53,9 @@ class DeviceStatusBadge(QWidget):
     def refresh_from_controller(self, controller, source=None):
         """Mirror transient setup feedback while reading the controller for action state."""
         try:
+            if pending_release_details(controller):
+                self.set_status("error", "释放失败")
+                return False
             connected = bool(controller is not None and controller.is_connected)
         except Exception:
             self.set_status("error")

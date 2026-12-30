@@ -41,7 +41,7 @@ class ProgramInfoTab(QWidget):
             "打开项目后，从左侧导航进入项目总览、光谱处理或专业分析。"
             if project_mode else
             "采谱小助手用于 LightField 自动化光谱采集、Kinesis 电动波片架控制，"
-            "以及实验光谱数据处理与分析。"
+            "ELL14K 和 ESP301 联动采谱，以及离线光谱处理、分析与绘图。"
         )
         subtitle.setWordWrap(True)
         scroll = QScrollArea(self)
@@ -65,12 +65,12 @@ class ProgramInfoTab(QWidget):
 
         modules = (
             ("项目管理", "新建、打开或复制项目。导入外部项目，或更新同一项目的保存版本。可导出项目文件夹或 ZIP。"),
-            ("硬件与设备", "连接 LightField，管理 Experiment、光栅和光谱中心。连接 Kinesis PRM1Z8，执行回零和手动转角。"),
-            ("光谱采集", "执行普通采谱，或按角度联动 PRM1Z8 采谱。采集参数、实验编号、偏振和角度随光谱保存。"),
+            ("硬件与设备", "连接 LightField，管理 Experiment、光栅和光谱中心。按需展开并连接 Kinesis PRM1Z8、ELL14K 或 ESP301。移动与采集操作在各自的采谱页。"),
+            ("光谱采集", "普通采谱：按设定参数直接采谱。PRM1Z8 联动：按设定角度联动采谱。ELL14K 联动：按设定角度联动采谱。ESP301 联动：支持定点及位移扫描采谱。各模式均支持 STOP 和多谱预览（各保留最近 40 条，最多同时选择 10 条）。"),
             ("光谱处理", "导入 SPE 并核验宇宙射线尖点，进行时间归一化与帧平均。可配对扣除背景、平滑与 OD 缩放、按参考样品归一化，以及在指定区间寻峰。"),
-            ("椭圆偏振分析", "用峰高或半峰面积拟合偏振椭圆。使用 QWP ±45° 数据判断旋性。"),
+            ("椭圆偏振分析", "按实验来源和峰区间选择峰高或半峰面积，分别拟合偏振椭圆。使用 QWP ±45° 数据判断旋性。"),
             ("非线性极化率与峰拟合", "计算或导入有效 χ²。对多个通道进行 Lorentzian 或 Voigt 多振子拟合，查看曲线、参数和残差。"),
-            ("数据浏览、绘图与日志", "浏览原始谱、处理结果和分析结果，使用项目检索追溯数据关系。自由组合曲线并保存绘图方案，也可在项目日志查阅操作记录。"),
+            ("数据浏览、绘图与日志", "浏览原始谱、处理结果和分析结果，使用项目检索追溯数据关系。在直角、极坐标或独立位移扫描页组织曲线并保存方案。在极坐标和位移扫描页，可从项目寻峰结果或寻峰 Excel 导入，选中扫描曲线后编辑、追加或合并。极坐标也可添加其他绘图数据。位移扫描使用实测或目标位置绘图；可设置绘图零点并切换 mm/μm，不改变原记录。项目日志可查阅操作记录。"),
         )
         for name, text in modules:
             caption = QLabel(name)
@@ -80,7 +80,7 @@ class ProgramInfoTab(QWidget):
             text_column.addWidget(caption)
             text_column.addWidget(body)
 
-        usage_note = QLabel("光谱处理和分析可离线运行。采谱前请确认设备连接、当前 Experiment 和 LightField 设置。")
+        usage_note = QLabel("项目浏览、光谱处理、分析及绘图不需要连接硬件。采谱前请确认设备连接、当前 Experiment 和 LightField 设置。")
         usage_note.setWordWrap(True)
         theme.mark(usage_note, "caipuText", "secondary")
 
@@ -129,23 +129,10 @@ class ProgramInfoTab(QWidget):
         scroll.setWidget(scroll_content)
         outer.addWidget(scroll, 1)
 
-        # 第一页保留安全退出入口，与硬件连接设置页调用同一套资源释放流程。
-        # 安全退出按钮固定在页面底部；与其他主页面共用统一页脚。
 
     def open_user_manual(self):
-        manual_path = resource_path("manual", "user_manual.pdf")
-        if not manual_path.exists():
-            QMessageBox.warning(
-                self,
-                "说明书不存在",
-                f"说明书文件不存在：{manual_path}",
-            )
-            return
-        opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(manual_path)))
-        if not opened:
-            QMessageBox.warning(
-                self,
-                "打开说明书失败",
-                "尝试打开说明书 PDF 失败。请检查系统是否安装了默认 PDF 阅读器。",
-            )
+        from gui.widgets.user_manual import open_manual
+        ok, title, message = open_manual()
+        if not ok:
+            QMessageBox.warning(self, title, message)
 

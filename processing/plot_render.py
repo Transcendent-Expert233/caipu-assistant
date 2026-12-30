@@ -94,6 +94,115 @@ class _PolarLogRings(ticker.LogLocator):
         return values[(values > low) & (values < high)]
 
 
+def _display_vector(values):
+    """Masked values are gaps, not hidden numeric samples to include in limits."""
+    return np.ma.asarray(values, dtype=float).filled(np.nan)
+
+
+def _pair_data(item, xlog, ylog):
+    x, y = _display_vector(item["x"]), _display_vector(item["y"])
+    valid = np.isfinite(x) & np.isfinite(y)
+    if xlog:
+        valid &= x > 0
+    if ylog:
+        valid &= y > 0
+    return x, y, valid
+
+
+def _bar_width(x):
+    ux = np.unique(x[np.isfinite(x)])
+    return .35 * np.min(np.diff(ux)) if ux.size > 1 else .36
+
+
+def _extent(parts, log, *, floor_zero=False):
+    """Finite data extrema with a small non-singular margin in display space."""
+    ranges = [(float(np.min(a)), float(np.max(a))) for a in parts if np.size(a)]
+    if not ranges:
+        return (1., 10.) if log else (0., 1.)
+    lo = min(v[0] for v in ranges)
+    hi = max(v[1] for v in ranges)
+    if log:
+        a, b = np.log10([lo, hi])
+        pad = .05 * (b-a) if b > a else .1
+        with np.errstate(over="ignore", under="ignore"):
+            lim = 10. ** np.clip([a-pad, b+pad], -323.3, 308.2547)
+        return min(lo, max(np.nextafter(0., 1.), lim[0])), max(hi, min(np.finfo(float).max, lim[1]))
+    pad = (hi*.05 - lo*.05) if hi > lo else (abs(lo)*.05 or .05)
+    with np.errstate(over="ignore"):
+        a, b = np.clip([lo-pad, hi+pad], -np.finfo(float).max, np.finfo(float).max)
+    return (max(0., a) if floor_zero and lo >= 0 else a), b
+
+
+def auto_bounds(settings, series):
+    """Limits from displayed data only; never slice exported arrays or mutate a spec.
+
+    Clip each continuous line at both horizontal view edges in axis-transformed
+    coordinates. Adjacent valid pairs only: no interpolating scatter or gaps.
+    """
+    options = settings["axes"]
+    polar = settings["kind"] == "polar"
+    xlog = options["x"]["scale"] == "log"
+    axes_data = []
+    xparts = []
+    for item in series:
+        if not item["visible"]:
+            continue
+        side = item["side"]
+        ylog = options[side]["scale"] == "log"
+        x, y, valid = _pair_data(item, xlog, ylog)
+        mode = "points" if settings["kind"] == "scatter" else item["mode"]
+        width = _bar_width(x) if mode == "bars" and not polar else 0.
+        if mode == "arrow" and not polar and x.size > 1:
+            x, y, valid = x[[0,-1]], y[[0,-1]], valid[[0,-1]]
+            if not valid.all():
+                valid[:] = False
+        xv = x[valid]
+        xparts.append(xv)
+        if width and xv.size:
+            edges = np.r_[xv-width/2, xv+width/2]
+            xparts.append(edges[edges > 0] if xlog else edges)
+        axes_data.append((side, mode, width, x, y, valid))
+    xlim = options["x"].get("limits")
+    xa, xb = sorted(xlim or _extent(xparts, xlog))
+    parts = {"left": [], "right": []}
+    for side, mode, width, x, y, valid in axes_data:
+        ylog = options[side]["scale"] == "log"
+        if polar or options[side].get("auto_scope") == "full":
+            parts[side].append(y[valid])
+            continue
+        inside = valid & (x >= xa-width/2) & (x <= xb+width/2)
+        if np.any(inside):
+            parts[side].append(y[inside])
+            if width and not ylog:
+                parts[side].append([0.])
+        if mode not in {"line", "both", "arrow"} or x.size < 2:
+            continue
+        adj = valid[:-1] & valid[1:]
+        for edge in (xa, xb):
+            hit = adj & (((x[:-1] < edge) & (x[1:] > edge)) |
+                         ((x[:-1] > edge) & (x[1:] < edge)))
+            if not np.any(hit):
+                continue
+            x0, x1, y0, y1 = x[:-1][hit], x[1:][hit], y[:-1][hit], y[1:][hit]
+            if xlog:
+                x0, x1, edge = np.log10(x0), np.log10(x1), np.log10(edge)
+            if ylog:
+                y0, y1 = np.log10(y0), np.log10(y1)
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                t = (edge-x0)/(x1-x0)
+                cut = (1-t)*y0 + t*y1
+                if ylog:
+                    cut = 10.**cut
+            parts[side].append(cut[np.isfinite(cut)])
+    bounds = {"x": (xa, xb)}
+    empty = []
+    for side, data in parts.items():
+        bounds[side] = _extent(data, options[side]["scale"] == "log", floor_zero=polar)
+        if not any(np.size(chunk) for chunk in data):
+            empty.append(side)
+    return bounds, empty
+
+
 def _configure_axis(axis, options, fallback_label, settings, *, kind="cartesian", coord="x", unit="", fallback_name=None):
     label = options.get("label") or fallback_label
     override_unit = options.get("unit", "").strip()
@@ -113,6 +222,8 @@ def _configure_axis(axis, options, fallback_label, settings, *, kind="cartesian"
             axis.set_theta_direction(-1)
     else:
         if scale == "log":
+            if options.get("limits") is not None:
+                getattr(axis, f"set_{coord}lim")(*options["limits"])
             getattr(axis, f"set_{coord}scale")(scale, nonpositive="mask")
         setter = getattr(axis, f"set_{coord}lim")
         inverting = getattr(axis, f"invert_{coord}axis")
@@ -242,7 +353,7 @@ def _draw_annotations(spec, axes, polar, unit):
 # A generated standalone script starts in a fresh process and must agree.
 _PLOT_RC = {
     **{key: matplotlib.rcParamsDefault[key] for key in
-       ("font.sans-serif", "mathtext.rm", "mathtext.it", "mathtext.bf")},
+       ("font.family", "font.sans-serif", "mathtext.rm", "mathtext.it", "mathtext.bf")},
     "mathtext.fontset": "stix",
     "axes.unicode_minus": False,
 }
@@ -340,8 +451,8 @@ def _render_figure(spec, series, figure=None, *, display_dpi=None):
     handles, names = [], []
     for item in visible:
         target = axes[item["side"]]
-        x = np.asarray(item["x"], dtype=float)
-        y = np.asarray(item["y"], dtype=float)
+        x = _display_vector(item["x"])
+        y = _display_vector(item["y"])
         unit = item["x_field"]["unit"]
         if is_polar and unit == "deg":
             x = np.deg2rad(x)
@@ -361,7 +472,7 @@ def _render_figure(spec, series, figure=None, *, display_dpi=None):
             line = Line2D([], [], color=item["color"], linewidth=item["width"])
         elif mode == "bars" and not is_polar:
             valid_x = np.sort(np.unique(x[np.isfinite(x)]))
-            width = 0.35 * float(np.min(np.diff(valid_x))) if len(valid_x) > 1 else 0.36
+            width = _bar_width(x)
             line = target.bar(x, y, width=width, label=item["label"], color=item["color"])
             if len(valid_x) <= 12:
                 target.set_xticks(valid_x)
@@ -378,9 +489,17 @@ def _render_figure(spec, series, figure=None, *, display_dpi=None):
     xlabel, xname = _axis_label(visible, "x"), _axis_label(visible, "x", with_unit=False)
     if len(angle_units) > 1:
         xlabel, xname = "Angle (°)", "Angle"
-    _configure_axis(axis, settings["axes"]["x"], xlabel, settings,
+    bounds, empty = auto_bounds(settings, series)
+    fig._caipu_empty_auto_axes = tuple(k for k in empty if settings["axes"][k].get("limits") is None
+                                       and (k == "left" or right is not axis))
+    def effective(key):
+        opt = settings["axes"][key]
+        if opt.get("limits") is not None or (is_polar and key == "x"):
+            return opt
+        return {**opt, "limits": bounds[key]}
+    _configure_axis(axis, effective("x"), xlabel, settings,
                     kind=kind, unit=polar_unit, fallback_name=xname)
-    left_options = settings["axes"]["left"]
+    left_options = effective("left")
     normalized = is_polar and settings.get("polar_normalization", "none") != "none"
     if normalized:
         # A stored dimensional source label/unit is unsafe for a normalized
@@ -394,7 +513,7 @@ def _render_figure(spec, series, figure=None, *, display_dpi=None):
         axis.yaxis.labelpad = 12
         axis.yaxis.set_label_coords(-.23, .5)
     if right is not axis:
-        _configure_axis(right, settings["axes"]["right"], _axis_label(visible, "right"), settings, coord="y",
+        _configure_axis(right, effective("right"), _axis_label(visible, "right"), settings, coord="y",
                         fallback_name=_axis_label(visible, "right", with_unit=False))
     _draw_annotations(spec, axes, is_polar, polar_unit)
     font = _selected_font(settings.get("font"))
@@ -402,12 +521,24 @@ def _render_figure(spec, series, figure=None, *, display_dpi=None):
     for target in {axis, right}:
         for tick in target.get_xticklabels() + target.get_yticklabels():
             tick.set_fontfamily(font)
-    if settings.get("grid", True):
-        axis.grid(True, which="major", alpha=.38)
+    if is_polar:
+        for coordinate, key in ((axis.yaxis,"polar_rings"),(axis.xaxis,"polar_spokes")):
+            enabled = bool(settings.get(key,settings.get("grid",True)))
+            for level,visible,opacity in (("major",enabled,.38),
+                    ("minor",enabled and settings.get("minor_ticks",False) and settings.get("minor_grid",False),.19)):
+                if visible:
+                    coordinate.grid(True,which=level,alpha=opacity)
+                else:
+                    coordinate.grid(False,which=level)
+        if not settings.get("polar_radial_values",True):
+            axis.tick_params(axis="y", which="both", labelleft=False, labelright=False)
     else:
-        axis.grid(False, which="major")
-    if settings.get("minor_ticks", False) and settings.get("minor_grid", False):
-        axis.grid(True, which="minor", alpha=.19)
+        if settings.get("grid", True):
+            axis.grid(True, which="major", alpha=.38)
+        else:
+            axis.grid(False, which="major")
+        if settings.get("minor_ticks", False) and settings.get("minor_grid", False):
+            axis.grid(True, which="minor", alpha=.19)
     if handles and settings.get("legend_visible", True) and settings.get("legend", "best") != "none":
         # Put the combined legend above both y-axes.
         legend_options = {"loc": settings["legend"]}

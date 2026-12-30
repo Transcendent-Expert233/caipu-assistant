@@ -128,7 +128,10 @@ class ProjectLifecycle:
 
     def _remember(self, entry):
         if self.catalog is not None:
-            self.catalog.remember(entry)
+            try:
+                self.catalog.remember(entry)
+            except (OSError,ValueError,ProjectError) as exc:
+                self.catalog.machine.warning=f"项目操作已完成，但最近项目未保存：{exc}"
 
     @staticmethod
     def _recover_source(root):
@@ -185,6 +188,8 @@ class ProjectLifecycle:
             entry, revision, _ = self._prepare(staged, archive=archive, progress=progress)
             with ProjectService._open_locked(staged) as data:
                 data.mark_synced(revision)
+            from infrastructure.project.preview_cache import trim_previews
+            trim_previews(staged)
             if self.catalog is None:
                 return self._publish(staged, target, entry)
             with self.catalog._lock():
@@ -279,6 +284,8 @@ class ProjectLifecycle:
                 with ProjectService._open_locked(stage) as data:
                     data.checkpoint(progress=progress)
                     entry = _entry(data)
+            from infrastructure.project.preview_cache import trim_previews
+            trim_previews(stage)
             result = self._publish(stage, target, entry)
         self._remember(result)
         return result

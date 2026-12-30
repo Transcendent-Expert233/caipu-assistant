@@ -1,11 +1,12 @@
 """Project plot workspace with pinned data, layer editing and independent exports."""
 
 from copy import deepcopy
+from weakref import WeakKeyDictionary
 from pathlib import Path
 
 from gui.widgets.plot_canvas import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PySide6.QtCore import QEvent, QSize, QUrl, Qt
+from PySide6.QtCore import QEvent, QSize, QUrl, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QColor, QIcon, QPainter, QPen, QPixmap, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QProgressBar, QSizePolicy, QSplitter, QScrollArea, QDialog, QColorDialog, QLineEdit, QDoubleSpinBox, QFormLayout,
@@ -25,7 +26,7 @@ from gui.widgets.file_dialogs import get_existing_directory, get_open_file_names
 from gui.widgets.matplotlib_toolbar import SvgPreferredNavigationToolbar
 from gui.widgets.message_boxes import ask_yes_no
 from infrastructure.project.files import ProjectError
-from processing.plot_render import IMAGE_FORMATS, render_figure
+from processing.plot_render import IMAGE_FORMATS, auto_bounds, render_figure
 from .catalog_workspace import PLOT_KINDS, pick_named, select_catalog_sources
 from .data_workspace import button, set_row, table
 from .plot_dialogs import LayerDialog, PlotSettingsDialog, select_series
@@ -36,7 +37,7 @@ from .plot_plan_caption import PlotPlanCaption
 
 def _load_groups(root, references, progress=None):
     groups, failures = [], []
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as data:
+    with ProjectService.open_active(root) as data:
         for index, ref in enumerate(references, 1):
             name = ref.get("title") or Path(ref.get("path", "")).name
             if progress:
@@ -77,7 +78,7 @@ def _preview_scan_books(root, paths, progress):
 
 def _register_scan_books(root, approvals, progress):
     records, seen, errors = [], set(), []
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as data:
+    with ProjectService.open_active(root) as data:
         for i, (path, approval) in enumerate(approvals):
             def tick():
                 progress(i, len(approvals), f"载入寻峰 Excel：{Path(path).name}")
@@ -100,14 +101,14 @@ def _register_scan_books(root, approvals, progress):
 
 
 def _read_plan(root, identifier, progress=None):
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as data:
+    with ProjectService.open_active(root) as data:
         name, spec = data.plots.plans.load(identifier)
         datasets, errors = data.plots.resolve(spec)
         return name, spec, datasets, errors
 
 
 def _save_plan(root, identifier, name, spec, progress=None):
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as data:
+    with ProjectService.open_active(root) as data:
         cache = {}
         for layer in spec["layers"]:
             reference = layer["source"]
@@ -120,7 +121,7 @@ def _save_plan(root, identifier, name, spec, progress=None):
 
 
 def _export(root, spec, datasets, kind, mode, parent, image_format, plan, data_scope, progress=None):
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as data:
+    with ProjectService.open_active(root) as data:
         if progress:
             progress(0, 1, "写入绘图文件…")
         return export_plot(data, spec, datasets, kind, mode, parent, image_format=image_format, plan_id=plan, data_scope=data_scope)
@@ -152,14 +153,62 @@ class PlotAlternativeActions(QWidget):
         super().resizeEvent(event)
 
 
+class _RangeToolbar(SvgPreferredNavigationToolbar):
+    """Only a horizontal navigation gesture follows automatic Y; never change a saved plan."""
+    def __init__(self, canvas, workspace, **kwargs):
+        self.workspace = workspace
+        super().__init__(canvas, workspace, **kwargs)
+
+    def press_zoom(self, event):
+        super().press_zoom(event)
+        self._gesture_view = self.workspace._view()
+
+    def press_pan(self, event):
+        super().press_pan(event)
+        self._gesture_view = self.workspace._view()
+
+    def push_current(self):
+        before = getattr(self, "_gesture_view", ())
+        self._gesture_view = ()
+        ws = self.workspace
+        if before and ws.kind != "polar" and len(before) == len(ws.figure.axes):
+            after = ws._view()
+            if before[0][0] != after[0][0] and all(a[1] == b[1] for a,b in zip(before, after)):
+                settings = deepcopy(ws.spec["settings"])
+                settings["axes"]["x"]["limits"] = sorted(after[0][0])
+                bounds, empty = auto_bounds(settings, ws._range_series)
+                for ax, side in zip(ws.figure.axes, ("left","right")):
+                    opt = settings["axes"][side]
+                    if opt["limits"] is None and side not in empty and not _dense_range(opt, bounds[side], settings):
+                        ax.set_ylim(bounds[side][::-1] if opt["reverse"] else bounds[side])
+                ws.canvas.draw_idle()
+        super().push_current()
+
+
+def _dense_range(opt, bounds, settings):
+    steps = (opt.get("major"), opt.get("minor") if settings["minor_ticks"] else None)
+    return opt.get("scale") == "linear" and any(d and abs(bounds[1]-bounds[0])/d > 750 for d in steps)
+
+
+def editor_for_spec(spec):
+    kind = normalize_plot_spec(deepcopy(spec))["settings"]["kind"]
+    return "position" if kind == "cartesian" and spec.get("workspace") == "position" else kind
+
+
 class ProjectPlotWorkspace(BatchPlotControls, QWidget):
+    def _new_spec(self):
+        spec=default_spec(kind=self.kind)
+        if self.workspace_kind=="position":spec["workspace"]="position"
+        return spec
+
     def __init__(self, data, other_busy, kind="cartesian"):
         super().__init__()
         self.data = data
         self.root_path = data.context.root
         self.other_busy = other_busy
-        self.kind = kind
-        self.spec = default_spec(kind=kind)
+        self.workspace_kind = kind
+        self.kind = kind = "cartesian" if kind=="position" else kind
+        self.spec = self._new_spec()
         self.datasets = []
         self.plan = None
         self.name = ""
@@ -173,7 +222,7 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         self.status.setWordWrap(True)
         self.name_label = PlotPlanCaption()
         outer = QVBoxLayout(self)
-        self.page_heading = heading("自由绘图")
+        self.page_heading = heading({"cartesian":"直角坐标绘图","polar":"极坐标绘图","position":"位移扫描绘图"}[self.workspace_kind])
         outer.addWidget(self.page_heading)
 
         self.commands = QWidget()
@@ -214,21 +263,16 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         column.addWidget(heading("图层管理"))
         # Keep rows in view before the longer import/edit controls in both editors.
         self._layers_position = column.count()
-        if kind == "polar":
-            column.addWidget(button("导入角度扫描数据", self.import_scan, primary=True))
-            self.scan_excel_button = button("导入寻峰 Excel 扫描数据", self.import_scan_excel)
-            self.scan_excel_button.setAccessibleName("导入寻峰 Excel 扫描数据")
-            self.scan_excel_button.setToolTip("导入寻峰 Excel 扫描数据")
-            column.addWidget(self.scan_excel_button)
-            column.addWidget(button("编辑所选角度表", self.edit_scan))
-            column.addWidget(button("添加数据到现有扫描曲线",self.append_scan))
-            column.addWidget(button("合并角度扫描曲线",self.merge_scans))
-        self.add_button = button("添加项目数据", self.choose_sources, primary=True)
-        decorate(self.add_button, "add_layer")
-        self.external_button = button("添加外部 Excel 数据", self.add_excel, primary=True)
-        self.external_button.setAccessibleName("添加外部 Excel 数据")
-        self.external_button.setToolTip("添加外部 Excel 数据")
-        column.addWidget(PlotAlternativeActions(self.add_button, self.external_button))
+        if self.workspace_kind in {"polar", "position"}:
+            self._build_scan_actions(column)
+        else:
+            self.add_button = button("添加项目数据", self.choose_sources, primary=True)
+            self.external_button = button("添加外部 Excel 数据", self.add_excel, primary=True)
+            self.external_button.setAccessibleName("添加外部 Excel 数据")
+            self.external_button.setToolTip("添加外部 Excel 数据")
+            column.addWidget(PlotAlternativeActions(self.add_button, self.external_button))
+        if self.workspace_kind != "position":
+            decorate(self.add_button, "add_layer")
         from gui.widgets.ui_layouts import wrap_action_row
         self.layers = table(["显示", "样式", "图层名称", "坐标字段", "轴"])
         self.layers.setWordWrap(False)
@@ -346,7 +390,7 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         self.canvas.mpl_connect("key_press_event", self.annotation_key)
         self.canvas.setMinimumSize(390, 275)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        self.toolbar = SvgPreferredNavigationToolbar(self.canvas, self, coordinates=True)
+        self.toolbar = _RangeToolbar(self.canvas, self, coordinates=True)
         self.toolbar.setIconSize(QSize(24, 24))
         self.toolbar.setMinimumHeight(44)
         action = self.toolbar._actions["edit_parameters"]
@@ -369,6 +413,15 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             shortcut.activated.connect(action)
         right.addLayout(chart_tools)
+        ranges = QHBoxLayout()
+        self.fit_buttons = {}
+        for mode, label in ((("r", "自动适应径向范围"),) if self.kind == "polar" else
+                            (("y", "自动适应纵坐标"), ("all", "自动适应全部坐标"))):
+            action = button(label, lambda checked=False, k=mode: self.fit_ranges(k))
+            self.fit_buttons[mode] = action
+            ranges.addWidget(action)
+        ranges.addStretch(1)
+        right.addLayout(ranges)
         right.addWidget(self.canvas, 1)
         self.splitter.addWidget(preview)
         self.splitter.setStretchFactor(0, 1)
@@ -434,6 +487,91 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         outer.addWidget(self.progress)
         self.refresh()
 
+    def _build_scan_actions(self, column):
+        from gui.widgets import theme
+        from gui.widgets.ui_layouts import ActionFlowLayout
+        position = self.workspace_kind == "position"
+        coordinate = "位移" if position else "角度"
+        self.scan_groups = {}
+
+        def actions(title, controls):
+            panel = QWidget()
+            theme.mark(panel, "caipuAccent", "teal")
+            vbox = QVBoxLayout(panel)
+            vbox.setContentsMargins(0, 0, 0, 0)
+            vbox.setSpacing(4)
+            header = heading(title, "section")
+            vbox.addWidget(header)
+            flow = ActionFlowLayout(spacing=6)
+            for control in controls:
+                flow.addWidget(control)
+            vbox.addLayout(flow)
+            column.addWidget(panel)
+            self.scan_groups[title] = (header, tuple(controls))
+
+        self.scan_import_button = button("导入项目寻峰结果",
+            self.import_position_scan if position else self.import_scan, primary=True)
+        self.scan_excel_button = button("导入寻峰 Excel",
+            (lambda: self.import_scan_excel(on_records=self._apply_position_scan)) if position else self.import_scan_excel,
+            primary=True)
+        actions("导入" + coordinate + "扫描数据", (self.scan_import_button, self.scan_excel_button))
+        if position:
+            self.add_button, self.external_button = self.scan_import_button, self.scan_excel_button
+        else:
+            self.add_button = button("添加项目数据", self.choose_sources, auxiliary=True)
+            self.external_button = button("添加外部 Excel 数据", self.add_excel, auxiliary=True)
+            actions("添加其他绘图数据", (self.add_button, self.external_button))
+        self.scan_edit_buttons = [
+            button("编辑所选" + coordinate + "扫描", self.edit_scan, auxiliary=True),
+            button("向所选扫描曲线添加数据", self.append_scan, auxiliary=True),
+            button("合并所选扫描曲线", self.merge_scans, auxiliary=True),
+        ]
+        actions("扫描曲线编辑", self.scan_edit_buttons)
+        # Some locks originate on another page. Re-check only while this
+        # workspace is visible; action handlers still recheck synchronously.
+        self.scan_action_timer = QTimer(self)
+        self.scan_action_timer.setInterval(400)
+        self.scan_action_timer.timeout.connect(self._refresh_scan_actions)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if hasattr(self, "scan_action_timer"):
+            self._refresh_scan_actions()
+            self.scan_action_timer.start()
+
+    def hideEvent(self, event):
+        if hasattr(self, "scan_action_timer"):
+            self.scan_action_timer.stop()
+        super().hideEvent(event)
+
+    def _valid_scan_selection(self, rows):
+        expected = "position" if self.workspace_kind == "position" else "angle"
+        for i in rows:
+            if i >= len(self.datasets) or self.datasets[i] is None:
+                return False
+            scan = self.spec["layers"][i]["source"].get("scan")
+            if not scan or scan.get("kind", "angle") != expected:
+                return False
+        return bool(rows)
+
+    def _refresh_scan_actions(self):
+        if not hasattr(self, "scan_edit_buttons"):
+            return
+        if hasattr(self, "left_panel"):
+            # Font fallback/DPI can change widths after the first polish.
+            minimum = max(b.minimumSizeHint().width() for _, controls in self.scan_groups.values() for b in controls)
+            panel = self.left_panel
+            margins = panel.widget().layout().contentsMargins()
+            panel.setMinimumWidth(minimum + margins.left() + margins.right()
+                + panel.verticalScrollBar().sizeHint().width() + 2*panel.frameWidth())
+        idle = not (self.other_busy() or has_running_analysis_tasks())
+        rows = self.selected_rows()
+        valid = idle and self._valid_scan_selection(rows)
+        for control in {self.scan_import_button, self.scan_excel_button, self.add_button, self.external_button}:
+            control.setEnabled(idle)
+        for control, allowed in zip(self.scan_edit_buttons, (len(rows)==1, len(rows)==1, len(rows)>=2)):
+            control.setEnabled(valid and allowed)
+
     def _update_export_scope(self):
         total = len(self.spec["layers"])
         visible = sum(bool(layer["visible"]) for layer in self.spec["layers"])
@@ -464,7 +602,7 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         self._compact = compact
         self._controls_column.removeWidget(self.layers)
         self._controls_column.insertWidget(0 if compact else self._layers_position, self.layers, 1)
-        self.page_heading.setVisible(not compact)
+        self.page_heading.setVisible(True)
         self.canvas.setMinimumSize(QSize(240, 128) if compact else QSize(390, 275))
         self.export_toggle.setChecked(False)
         self.export_toggle.setText("导出设置…")
@@ -487,9 +625,8 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         if getattr(self, "_compact_panel_buttons", None) == compact:
             return
         self._compact_panel_buttons = compact
-        self.external_button.setText("添加外部 Excel" if compact else "添加外部 Excel 数据")
-        if self.kind == "polar":
-            self.scan_excel_button.setText("导入寻峰 Excel" if compact else "导入寻峰 Excel 扫描数据")
+        if self.workspace_kind=="cartesian":
+            self.external_button.setText("添加外部 Excel" if compact else "添加外部 Excel 数据")
 
     def _adapt_layer_columns(self, width):
         # The full table stays available by widening the splitter. Narrow panes
@@ -524,6 +661,7 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         return sorted({item.row() for item in self.layers.selectedIndexes()})
 
     def _update_layer_actions(self):
+        self._refresh_scan_actions()
         rows = self.selected_rows()
         row = rows[0] if rows else None
         self.view_data.setEnabled(len(rows) == 1 and self.datasets[row] is not None)
@@ -585,6 +723,11 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
             return True
         rendered = False
         try:
+            if self.workspace_kind=="position":
+                candidate["workspace"]="position"
+                if any(l["source"].get("scan",{}).get("kind")!="position" or
+                       l["x_key"]!="position" or l["y_key"]!="value" for l in candidate["layers"]):
+                    raise ProjectError("位移扫描仅可绘制可追溯的寻峰结果与控制器位置。")
             if candidate["settings"]["kind"] != self.kind:
                 raise ProjectError("请选择适用于当前坐标类型的绘图设置。")
             if not self._guard_fields(candidate, data):
@@ -816,7 +959,9 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
                             f"文件：{metadata.get('path') or '项目结果'}"])
         if source.get("scan"):
             scan = source["scan"]
-            details.append(f"角度扫描共 {len(scan['sources'])} 个峰记录，机械角及原来源保存在绘图方案中。")
+            if scan.get("kind")=="position":
+                c=scan["settings"];details.append(f"位移扫描共 {len(scan['sources'])} 点；{'实际' if c['basis']=='actual' else '目标'}位置，"+(f"绘图零点 {c['zero_mm']:g} mm" if c['zero_mode']=='relative' else "控制器坐标"))
+            else:details.append(f"角度扫描共 {len(scan['sources'])} 个峰记录，机械角及原来源保存在绘图方案中。")
         if source["kind"] == "spectrum" and source.get("series") == "mean":
             details.append("未处理帧平均谱：直接对原始帧取平均，未经宇宙射线去除及时间归一化，仅用于自由绘图。")
         text = QLabel(f"{data.name}\n来源：{source.get('id') or source.get('path')} · {source.get('series')}\n"
@@ -833,7 +978,7 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
             column_names = [data.fields[x].label, "源数据 Y", f"显示 Y（归一化因子 {factor:g}）" if factor else f"显示 Y（偏移 {y_offset:g} {data.fields[y].unit}）"]
         scan = source.get("scan")
         if scan:
-            column_names = ["来源文件", "自动角度（°）", "使用机械角（°）"] + column_names
+            column_names = (["来源","控制器实际（mm）","控制器目标（mm）"] if scan.get("kind")=="position" else ["来源文件", "自动角度（°）", "使用机械角（°）"]) + column_names
         values = table(column_names)
         layout.addWidget(values, 1)
         footer = QHBoxLayout()
@@ -851,9 +996,12 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
                 if scan:
                     point = start + index
                     info = scan.get("metadata", [{}]*total)[point]
-                    automatic = scan["automatic"][point]
-                    columns = (info.get("name") or f"记录 {point+1}", automatic if automatic is not None else "缺失",
-                               scan["mechanical"][point], *columns)
+                    if scan.get("kind")=="position":
+                        columns=(scan["sources"][point].get("processing") or scan["sources"][point].get("workbook"),info.get("position_actual_mm"),info.get("position_target_mm"),*columns)
+                    else:
+                        automatic = scan["automatic"][point]
+                        columns = (info.get("name") or f"记录 {point+1}", automatic if automatic is not None else "缺失",
+                                   scan["mechanical"][point], *columns)
                 set_row(values, index, columns)
             caption.setText(f"{start+1}–{end} / {total} 点")
         footer.addWidget(button("上一页", lambda: populate(-1)))
@@ -988,15 +1136,93 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
             self.status.setText(str(exc))
         self.canvas.draw_idle()
 
+    def _view(self):
+        return tuple((tuple(ax.get_xlim()), tuple(ax.get_ylim())) for ax in self.figure.axes)
+
+    @staticmethod
+    def _range_signature(spec, datasets):
+        # A fresh figure is rendered even for color/title changes. Transfer the
+        # temporary view only when its scientific coordinate system is unchanged.
+        s = spec["settings"]
+        axis = tuple((k, v.get("limits"), v.get("reverse"), v.get("scale"), v.get("auto_scope"))
+                     for k, v in sorted(s["axes"].items()))
+        layer = tuple((id(ds), *[l.get(k) for k in ("x_key","y_key","side","visible","mode","y_offset")])
+                      for ds,l in zip(datasets,spec["layers"]))
+        return axis, layer, s.get("kind"), s.get("polar_normalization"), s.get("theta_zero")
+
+    def fit_ranges(self, mode):
+        if not self._idle():
+            return
+        candidate = deepcopy(self.spec)
+        axes = candidate["settings"]["axes"]
+        if mode == "y" and self.figure.axes and getattr(self, "_formal_view", ()):
+            current = self._view()[0][0]
+            if current != self._formal_view[0][0]:
+                axes["x"]["limits"] = list(sorted(map(float, current)))
+                axes["x"]["reverse"] = bool(current[0] > current[1])
+        targets = ("left",) if self.kind == "polar" else (("x",) if mode=="all" else ()) + (
+            ("left","right") if len(self.figure.axes)>1 else ("left",))
+        for side in targets:
+            axes[side]["limits"] = None
+            if side != "x":
+                axes[side].pop("auto_scope", None)
+        bounds, _ = auto_bounds(candidate["settings"], getattr(self, "_range_series", ()))
+        dense = [k for k in targets if _dense_range(axes[k], bounds[k], candidate["settings"])]
+        if dense:
+            if not ask_yes_no(self, "自动适应坐标", "当前刻度间距会产生过多刻度。将受影响的刻度间距恢复为自动并继续？"):
+                return
+            for k in dense:
+                for key in ("major", "minor"):
+                    step = axes[k].get(key)
+                    if step and abs(bounds[k][1]-bounds[k][0])/step > 750:
+                        axes[k][key] = None
+        # A wholly automatic plan may still have a zoomed toolbar view.
+        # For that case reset browsing, without generating an empty undo record.
+        self._force_formal_view = True
+        try:
+            if candidate == self.spec:
+                self.redraw()
+            else:
+                self.commit_candidate(candidate)
+        finally:
+            self._force_formal_view = False
+
     def _render_candidate(self, spec, datasets, series):
+        signature = self._range_signature(spec, datasets)
+        previous = self._view()
+        stack = self.toolbar._nav_stack
+        preserve = (signature == getattr(self, "_render_signature", None)
+                    and not getattr(self, "_force_formal_view", False))
+        history = [[entry.get(ax) for ax in self.figure.axes] for entry in stack._elements] if preserve else []
+        pos = stack._pos
         render_figure(spec, series, self.figure, display_dpi=100 * self.canvas.device_pixel_ratio)
+        self._range_series = series
+        self._render_signature = signature
+        self._formal_view = self._view()
+        self.toolbar.update()
+        if preserve and len(previous) == len(self.figure.axes):
+            for ax, (x, y) in zip(self.figure.axes, previous):
+                if x != tuple(ax.get_xlim()):
+                    ax.set_xlim(x)
+                if y != tuple(ax.get_ylim()):
+                    ax.set_ylim(y)
+            for row in history:
+                if len(row) == len(self.figure.axes) and all(item is not None for item in row):
+                    stack.push(WeakKeyDictionary(zip(self.figure.axes, row)))
+            if stack._elements:
+                stack._pos = min(pos, len(stack._elements)-1)
+                self.toolbar.set_history_buttons()
+        if not stack._elements:
+            self.toolbar.push_current()
         self.figure.set_size_inches(max(2, self.canvas.width()) / 100,
                                     max(2, self.canvas.height()) / 100, forward=False)
         nm_only = any(data and data.source["kind"] == "spectrum" and "ir" not in data.fields
                       for layer, data in zip(spec["layers"], datasets)
                       if layer["visible"])
         info = (f"{sum(layer['visible'] for layer in series)} 个可见图层" if series
-                else "从项目或 Excel 添加数据，然后选择 X/Y 字段。")
+                else {"position":"从项目寻峰结果或寻峰 Excel 导入位移扫描数据。",
+                             "polar":"可导入角度扫描，也可添加其他极坐标绘图数据。"
+                            }.get(self.workspace_kind,"从项目或 Excel 添加数据，然后选择 X/Y 字段。"))
         if self.kind == "polar" and spec["settings"]["axes"]["left"]["scale"] == "log":
             from processing.plot_render import log_radius_mask
             omitted = sum(int((~log_radius_mask(s["x"], s["y"])).sum()) for s in series if s["visible"])
@@ -1004,6 +1230,8 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
                 info += f"。对数径向轴略过 {omitted} 个非正半径或非有限坐标点，原始数据未修改。"
         elif self.kind == "polar" and any(item["visible"] and (item["y"] < 0).any() for item in series):
             info += "。含负径向值，按当前径向坐标范围显示；请核对物理含义。"
+        if series and getattr(self.figure, "_caipu_empty_auto_axes", ()):
+            info += "。当前窗口有坐标轴没有有效数据，已显示安全范围。"
         self.status.setText(info + ("。缺少 NIR 的原始谱仅提供波长坐标。" if nm_only else ""))
         self.canvas.draw_idle()
 
@@ -1025,13 +1253,28 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         self.refresh(selection=selected)
         self._last_state = self._snapshot()
 
+    def _validate_snapshot_scans(self, state):
+        from application.angle_scan import scan_dataset
+        try:
+            traced_workbooks={}
+            for layer in state[0]["layers"]:
+                source=layer["source"]
+                if source.get("scan"):
+                    scan_dataset(self.data,source)
+                elif source.get("kind") in {"workbook","external"} and self.data is not None:
+                    self.data.plots.check_workbook_point_source(source,traced_workbooks)
+        except (ValueError, OSError, KeyError, IndexError, ProjectError) as exc:
+            QMessageBox.warning(self,"扫描来源无法核对",str(exc))
+            return False
+        return True
+
     def undo(self):
-        if self._undo and self._idle():
+        if self._undo and self._idle() and self._validate_snapshot_scans(self._undo[-1]):
             self._redo.append(self._snapshot())
             self._restore_state(self._undo.pop())
 
     def redo(self):
-        if self._redo and self._idle():
+        if self._redo and self._idle() and self._validate_snapshot_scans(self._redo[-1]):
             self._undo.append(self._snapshot())
             self._restore_state(self._redo.pop())
 
@@ -1148,6 +1391,14 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
             self._reset_import_guard()
         if not rows or not self._allow_rows(rows):
             return
+        if self.workspace_kind=="position":
+            peak=[r for r in rows if r["kind"]=="peak" or (r["kind"]=="workbook" and r.get("stage")=="peak")]
+            if len(peak)!=len(rows):
+                self.status.setText("位移扫描只接受具有可信位置的寻峰结果。");return
+            from .analysis_binding import _processing_inputs
+            ids={("workbook:" if r["kind"]=="workbook" else "")+r["id"]:None for r in peak}
+            self._read_plot_data(_processing_inputs,"peak",ids,on_result=self._apply_position_scan)
+            return
         if self._route_scan_rows(rows):
             return
         try:
@@ -1157,6 +1408,20 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
             return
         if refs:
             self._read_plot_data(_load_groups, refs, on_result=self._add_loaded)
+
+    def import_position_scan(self):
+        if not self._idle():return
+        self._reset_import_guard()
+        from .analysis_binding import AnalysisBinding
+        binding=AnalysisBinding(self,self.data,("ellipse",),self.other_busy)
+        binding.actions=[self];binding.select_sources("peak",self._apply_position_scan)
+
+    def _apply_position_scan(self,records):
+        if not records:return
+        from .position_scan_dialog import PositionScanDialog
+        cfg=next((l['source']['scan']['settings'] for l in self.spec['layers'] if l['source'].get('scan')), {})
+        dlg=PositionScanDialog(self,self.data,records,previous={'settings':cfg})
+        if dlg.exec():self._commit_scan_datasets(dlg.datasets)
 
     def import_scan(self):
         if not self._idle():
@@ -1207,9 +1472,8 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
 
     def _scan_indices(self,single):
         rows=sorted(self.selected_rows())
-        if not rows and self.current_index() is not None:rows=[self.current_index()]
         if not self._idle():return []
-        if not rows or (single and len(rows)!=1) or (not single and len(rows)<2) or any(not self.spec["layers"][i]["source"].get("scan") for i in rows):
+        if not self._valid_scan_selection(rows) or (single and len(rows)!=1) or (not single and len(rows)<2):
             self.status.setText("请先选择一个扫描图层。" if single else "请选择至少两个扫描图层，不能包含普通曲线。");return []
         return rows
 
@@ -1221,7 +1485,7 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         rows=self._scan_indices(True)
         if not rows:return
         source=self.spec["layers"][rows[0]]["source"]["series"]
-        choice,ok=QInputDialog.getItem(self,"添加数据到现有扫描曲线","新峰点来源",["已有项目寻峰结果","导入寻峰 Excel"],0,False)
+        choice,ok=QInputDialog.getItem(self,"向所选扫描曲线添加数据","新峰点来源",["已有项目寻峰结果","导入寻峰 Excel"],0,False)
         if not ok:return
         def consume(records):
             idx=next((i for i,l in enumerate(self.spec["layers"]) if l["source"]["series"]==source),None)
@@ -1239,6 +1503,34 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         import json
         from .angle_scan_dialog import AngleScanDialog
         scans=[self.spec["layers"][i]["source"]["scan"] for i in indices]
+        kinds={s.get("kind","angle") for s in scans}
+        if len(kinds)>1:
+            self.status.setText("角度和位移扫描不能合成一条曲线。");return
+        if kinds=={"position"}:
+            from .position_scan_dialog import PositionScanDialog
+            from application.position_scan import dataset
+            from processing.position_identity import geometry
+            try:
+                if len(scans)>1 and any(s['metric']!=scans[0]['metric'] or s['value_basis']!=scans[0]['value_basis']
+                                        or s['intensity_basis']!=scans[0]['intensity_basis'] for s in scans[1:]):
+                    raise ProjectError("绘图量、物理基准或强度基准不同，不能将这些图层合并成同一条位移曲线。")
+                records=[];seen=set()
+                for s in scans:
+                    old=self.data.analysis.resolve_sources(s["sources"],"peak")
+                    dataset(self.data,{"scan":s},old)
+                    for r in old:
+                        key=json.dumps(r.metadata["analysis_source"],sort_keys=True)
+                        if key not in seen:seen.add(key);records.append(r)
+                for r in new:
+                    if not geometry(r.metadata):raise ProjectError("追加记录不具备可信位移来源。")
+                    key=json.dumps(r.metadata["analysis_source"],sort_keys=True)
+                    if key not in seen:seen.add(key);records.append(r)
+                if new and len(seen)==len(scans[0]["sources"]):self.status.setText("没有新增位置记录。");return
+                draft=deepcopy(scans[0]);draft["settings"]["merge"]=len(indices)>1 or draft["settings"]["merge"]
+                dlg=PositionScanDialog(self,self.data,records,previous=draft)
+                if dlg.exec():self._commit_scan_datasets(dlg.datasets,replacing=indices[0],remove=indices[1:])
+            except (ValueError,ProjectError) as exc:QMessageBox.warning(self,"位移扫描",str(exc))
+            return
         options=[(s["metric"],s["settings"]) for s in scans]
         base=0
         if any(x!=options[0] for x in options):
@@ -1267,6 +1559,8 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
             before=len(records)
             for r in new:add(r,r.mechanical_angle_deg if r.mechanical_angle_deg is not None else "","")
             if new and before==len(records):self.status.setText("所选记录已在曲线中；没有添加重复点。");return
+            from processing.controller_identity import guard_curve
+            guard_curve(records)
             draft.update(mechanical=angles,custom_groups=names,group_map=mapping)
             dlg=AngleScanDialog(self,self.data,records,previous=draft)
             if dlg.exec()==QDialog.DialogCode.Accepted:
@@ -1320,13 +1614,35 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
                             and a.get("coordinate_mode","data") != "axes_fraction"]
                 coords = (["left"] if units_changed else []) + (["x"] if direction_changed else [])
                 manual = [axes[key] for key in coords if any(axes[key].get(k) is not None for k in ("limits","major","minor"))]
+                if self.workspace_kind=="position" and not units_changed:
+                    # Preserve explicitly authored annotations and labels. Only
+                    # the numeric horizontal range/ticks are reset below.
+                    impacted=[];manual=[]
                 if impacted or manual:
-                    if not ask_yes_no(self,"扫描坐标变化","新绘图量或角度基准会影响已有标注和刻度。隐藏数据坐标标注并恢复受影响轴的自动范围/刻度？"):
+                    if not ask_yes_no(self,"扫描坐标变化","新绘图量或扫描坐标基准会影响已有标注和刻度。隐藏数据坐标标注并恢复受影响轴的自动范围/刻度？"):
                         return False
                     for item in impacted:
                         item["visible"] = False
                     for axis in manual:
                         axis.update(limits=None,major=None,minor=None)
+        if self.workspace_kind=="position":
+            # All traces share a physical x-axis. Apply an explicitly selected
+            # display basis/unit/zero atomically, without merging distinct series.
+            from application.position_scan import dataset as position_dataset
+            settings=scans[0].source["scan"]["settings"]
+            keys=("unit","basis","zero_mode","zero_mm")
+            try:
+                for i,(layer,old) in enumerate(zip(candidate["layers"],pending,strict=True)):
+                    source=deepcopy(layer["source"]);cfg=source["scan"]["settings"]
+                    if any(cfg[k]!=settings[k] for k in keys):
+                        cfg.update({k:settings[k] for k in keys})
+                        pending[i]=position_dataset(self.data,source)
+                        layer["source"]=deepcopy(pending[i].source)
+            except (KeyError,ValueError,ProjectError) as exc:
+                self.status.setText(f"其他图层缺少同一横坐标基准，未作更改：{exc}");return False
+            old_cfg=next((x.source["scan"]["settings"] for x in self.datasets if x),{})
+            if old_cfg and any(old_cfg.get(k)!=settings[k] for k in keys):
+                candidate["settings"]["axes"]["x"].update(limits=None,major=None,minor=None)
         return self.commit_candidate(candidate,pending,selection=[focus])
 
     def add_excel(self):
@@ -1463,7 +1779,7 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         if not self._idle():
             return
         def use():
-            self.spec, self.datasets = default_spec(kind=self.kind), []
+            self.spec, self.datasets = self._new_spec(), []
             self.plan, self.name, self.dirty = None, "", False
             self._reset_history()
             self.refresh()
@@ -1476,7 +1792,7 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
         for row in plans.list():
             try:
                 _, spec = plans.load(row["id"])
-                if normalize_plot_spec(spec)["settings"]["kind"] == self.kind:
+                if editor_for_spec(spec) == self.workspace_kind:
                     rows.append(row)
             except (KeyError, ValueError, ProjectError):
                 self.status.setText(f"绘图方案「{row['name']}」格式不完整，无法打开。")
@@ -1498,6 +1814,8 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
             if errors:
                 self.status.setText("；".join(errors[:5]))
                 return
+            if editor_for_spec(spec)!=self.workspace_kind:
+                self.status.setText("该绘图方案不属于当前工作区。");return
             loaded = name, normalize_plot_spec(spec), datasets
 
         def finish():
@@ -1620,14 +1938,14 @@ class ProjectPlotWorkspace(BatchPlotControls, QWidget):
 
 
 class ProjectPlotTabs(QTabWidget):
-    """Two independent editors sharing only the project service."""
+    """Independent editors sharing only the project service."""
 
     def __init__(self, data, other_busy):
         super().__init__()
         self.data = data
         self.editors = {}
         self._close_approved = False
-        for kind, title in (("cartesian", "二维直角坐标绘图"), ("polar", "极坐标绘图")):
+        for kind, title in (("cartesian", "直角坐标绘图"), ("polar", "极坐标绘图"), ("position", "位移扫描绘图")):
             page = ProjectPlotWorkspace(data, other_busy, kind)
             self.editors[kind] = page
             self.addTab(page, title)
@@ -1662,11 +1980,11 @@ class ProjectPlotTabs(QTabWidget):
                     pass
                 QTimer.singleShot(80, self, restore_next)
             else:
-                self.setCurrentIndex(max(0, min(1, int(state.get("active", 0)))))
+                self.setCurrentIndex(max(0, min(self.count()-1, int(state.get("active", 0)))))
         restore_next()
 
     def target(self, spec):
-        return self.editors[normalize_plot_spec(deepcopy(spec))["settings"]["kind"]]
+        return self.editors[editor_for_spec(spec)]
 
     def add_project_rows(self, rows, **kwargs):
         # The project browser's generic plotting command targets ordinary two-dimensional data.

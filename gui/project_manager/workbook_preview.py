@@ -11,7 +11,7 @@ from .workbook_plot_choices import PlotChoice, identity, usable, valid
 from processing.excel_fields import describe_context,local_context
 
 def read(root,key,sheet,offset,progress=None):
-    with ProjectService._open_locked(root,recover_files=False,refresh_spectra=False) as service:
+    with ProjectService.open_active(root) as service:
         path,kind,options=service.spectra.workbook_selection(key)
         if sheet is None:return profile(path)
         return page(path,sheet,offset)
@@ -32,16 +32,16 @@ def plot_rows(service, key, sheet=None):
 
 
 def read_plot_rows(root, key, sheet=None, progress=None):
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as service:
+    with ProjectService.open_active(root) as service:
         return plot_rows(service, key, sheet)
 
 
 def recognize(root,key,commit,progress=None):
-    with ProjectService._open_locked(root,recover_files=False,refresh_spectra=False) as service:return service.spectra.reidentify(key,commit=commit)
+    with ProjectService.open_active(root) as service:return service.spectra.reidentify(key,commit=commit)
 
 class WorkbookPreview(QDialog):
     def __init__(self,parent,data,row):
-        super().__init__(parent);self.root=data.context.root;self.key=row["id"];self._info_title=row["title"]+" · "+str(row.get("experiment") or "未归属");self.offset=0;self.token=0;self.requested=None
+        super().__init__(parent);self.data=data;self.root=data.context.root;self.key=row["id"];self._info_title=row["title"]+" · "+str(row.get("experiment") or "未归属");self.offset=0;self.token=0;self.requested=None
         self.setWindowTitle("工作簿只读预览 · "+row["title"]);self.resize(840,570)
         layout=QVBoxLayout(self);self.caption=QLabel(row["title"]+" · "+str(row.get("experiment") or "未归属"));self.caption.setWordWrap(True);layout.addWidget(self.caption)
         self.sheet=QComboBox();layout.addWidget(self.sheet);self.grid=table([]);layout.addWidget(self.grid,1);self.status=QLabel("读取工作簿结构…");self.status.setWordWrap(True);layout.addWidget(self.status)
@@ -131,6 +131,8 @@ class WorkbookPreview(QDialog):
             if s in hint:self.status.setText(self.status.text()+" "+hint[s])
         self.previous.setEnabled(self.offset>0);self.following.setEnabled(more)
     def recognize(self):
+        if getattr(self.data,"structure_busy",lambda:False)():
+            self.status.setText("采谱期间不能重新登记工作簿。");return
         def choice(info):
             if ask_yes_no(self,"确认就地更新类别",info["label"]+"："+("；".join(info["evidence"]) or "无专业结果格式证据。")+"\\n保留原文件、归属、ID 和已有引用。"):
                 self.work(recognize,(True,),self.info)

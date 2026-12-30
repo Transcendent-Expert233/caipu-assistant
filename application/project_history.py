@@ -66,6 +66,8 @@ def _source(data, graph, identifier, scope=""):
             state = "missing"
         from application.catalog_recycle import hidden
         note="已移入项目回收站（文件仍保留）" if hidden(data.catalog,identifier) else ""
+        from processing.controller_identity import LABELS
+        note = "；".join(filter(None,(note, "联动设备："+LABELS.get(data.catalog.controller_models().get(identifier),"来源未知"))))
         graph.add(HistoryNode(key, row["title"], row["kind"], state,
                               "\n".join(filter(None, (local_time(row["created_at"]), asset, identifier,note))), scope,
                               {"object_id": identifier}))
@@ -79,7 +81,9 @@ def _batches(data, ids, scope, graph, role="primary"):
         details, statuses = [], []
         for identifier in stable:
             row = data.spectra.records.spectrum(identifier)
-            details.append(row["display_filename"])
+            from processing.controller_identity import LABELS
+            desc = LABELS.get(data.catalog.controller_models().get(identifier),"来源未知")
+            details.append(row["display_filename"] + " · " + desc)
             state = row["status"]
             if state == "available" and not _asset_is_file(data, row["relative_path"]):
                 state = "missing"
@@ -370,7 +374,7 @@ def professional_graph(data, kinds, versions, overview=False):
 def load_graph(root,family,scope,current,overview,progress=None,*,workspace=None):
     from application.project_service import ProjectService
 
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as data:
+    with ProjectService.open_active(root) as data:
         if family == ("processing",):
             tasks = tuple(row["processing_task_id"] for row in data.processing.tasks()) if scope is None else scope
             return processing_graph(data, tasks, current, overview)

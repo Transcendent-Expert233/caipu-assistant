@@ -13,6 +13,12 @@ import threading
 from typing import Any, Callable
 
 
+def pending_release_details(controller):
+    """Pure Python state; older adapters that do not expose it have no recorded release failure."""
+    value = getattr(controller, "pending_release_message", "")
+    return value if isinstance(value, str) else ""
+
+
 class _Task:
     def __init__(self, function: Callable[..., Any], args: tuple, kwargs: dict):
         self.function = function
@@ -52,6 +58,10 @@ class LightFieldService:
     @property
     def is_acquiring(self):
         return bool(self._controller.is_acquiring)
+
+    @property
+    def pending_release_message(self):
+        return pending_release_details(self._controller)
 
     @property
     def raw_controller(self):
@@ -120,6 +130,9 @@ class LightFieldService:
     def disconnect(self):
         return self.call_sync(self._controller.disconnect)
 
+    def retire_exited_session(self, record):
+        return self.call_sync(self._controller.retire_exited_session, record)
+
     def get_saved_experiments(self):
         return self.call_sync(self._controller.get_saved_experiments)
 
@@ -154,6 +167,18 @@ class LightFieldService:
             ir_wavenumber_cm,
             nir_wavelength_nm,
         )
+
+    def begin_output_session(self,task):
+        return self.call_sync(self._controller.begin_output_session,task)
+
+    def remember_output_stage(self,task,stage,created_parent):
+        return self.call_sync(self._controller.remember_output_stage,task,stage,created_parent)
+
+    def check_output_idle(self):
+        return self.call_sync(self._controller.check_output_idle)
+
+    def finish_output_session(self,task):
+        return self.call_sync(self._controller.finish_output_session,task)
 
     def acquire_numbered_spectrum(self, request, log_callback=None):
         return self.call_sync(

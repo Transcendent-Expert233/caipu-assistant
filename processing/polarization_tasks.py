@@ -78,6 +78,8 @@ def fit_selected_peak_data(
     for group_index, (key, data) in enumerate(groups.items(), start=1):
         if progress:
             progress(group_index - 1, total, f"正在按{metric_name}拟合 {data[0].peak_label}")
+        from processing.controller_identity import guard_curve
+        guard_curve(data)
         mechanical = []
         analyzer = []
         values = []
@@ -146,6 +148,12 @@ def calculate_handedness(
 ):
     if progress:
         progress(0, 1, f"正在比较 QWP ±45° {analysis_metric_short_label(analysis_metric)}")
+    from processing.controller_identity import guard_curve
+    by_peak = {}
+    for datum in [*plus,*minus]:
+        by_peak.setdefault(datum.peak_key,[]).append(datum)
+    for group in by_peak.values():
+        guard_curve(group)
     results = compare_qwp_handedness(
         plus,
         minus,
@@ -468,11 +476,13 @@ def draw_overlay_ellipse(figure, results, ellipse_colors=None, axis_colors=None)
     figure.subplots_adjust(left=0.16, right=0.96, top=0.86, bottom=0.32)
 
 
-def _handedness_rows(results):
+def _handedness_rows(results, inputs=()):
     rows = []
     for result in results:
+        from processing.controller_identity import summary_fields
+        selected=[r for r in inputs if r.get("peak_label")==result.peak_label]
         row = {
-            "peak_label": result.peak_label,
+            **summary_fields(selected), "peak_label": result.peak_label,
             "analysis_metric": result.analysis_metric,
             "plus_45_count": result.plus_count,
             "minus_45_count": result.minus_count,
@@ -505,13 +515,16 @@ def export_polarization_excel(
     fit_curve_rows = []
     ellipse_rows = []
     overlay_rows = []
+    from processing.controller_identity import MODEL,SERIAL,grouped_label,model
     for result in fit_results:
+        inputs=[v for v in fit_input_rows if v.get("range_name")==result.peak_key[0] and v.get("ir_lower")==result.peak_key[1] and v.get("ir_upper")==result.peak_key[2]]
+        provenance={MODEL:grouped_label(model(v) for v in inputs),SERIAL:" / ".join(sorted({str(v[SERIAL]) for v in inputs if v.get(SERIAL)}))}
         dense_angle_360 = np.linspace(0.0, 360.0, 721)
         dense_fit_360 = evaluate_fitted_intensity(result, dense_angle_360)
         factor = intensity_normalization_factor(result, dense_fit_360)
         fit_rows.append(
             {
-                "peak_label": result.peak_label,
+                **provenance, "peak_label": result.peak_label,
                 "analysis_metric": result.analysis_metric,
                 "point_count": result.point_count,
                 "source_count": result.source_count,
@@ -538,7 +551,7 @@ def export_polarization_excel(
         for angle, intensity in zip(dense_angle_360, dense_fit_360):
             polar_rows.append(
                 {
-                    "peak_label": result.peak_label,
+                    **provenance, "peak_label": result.peak_label,
                     "equivalent_analyzer_angle_deg": angle,
                     "analysis_metric": result.analysis_metric,
                     "fitted_value": intensity,
@@ -552,7 +565,7 @@ def export_polarization_excel(
         for angle, intensity in zip(dense_angle_full, dense_fit_full):
             fit_curve_rows.append(
                 {
-                    "peak_label": result.peak_label,
+                    **provenance, "peak_label": result.peak_label,
                     "equivalent_analyzer_angle_deg": angle,
                     "analysis_metric": result.analysis_metric,
                     "fitted_value": intensity,
@@ -565,7 +578,7 @@ def export_polarization_excel(
         x, y = normalized_ellipse_xy(result)
         for index, (x_value, y_value) in enumerate(zip(x, y)):
             ellipse_rows.append(
-                {"peak_label": result.peak_label, "point_index": index, "s_x": x_value, "p_y": y_value}
+                {**provenance, "peak_label": result.peak_label, "point_index": index, "s_x": x_value, "p_y": y_value}
             )
         if tuple(result.peak_key) in overlay_peak_keys:
             measured_angles = np.asarray(result.analyzer_angles_deg, dtype=float)
@@ -573,7 +586,7 @@ def export_polarization_excel(
             for angle, intensity in zip(measured_angles, measured):
                 overlay_rows.append(
                     {
-                        "peak_label": result.peak_label,
+                        **provenance, "peak_label": result.peak_label,
                         "data_type": "measured",
                         "equivalent_analyzer_angle_deg": angle,
                         "analysis_metric": result.analysis_metric,
@@ -587,7 +600,7 @@ def export_polarization_excel(
             for angle, intensity in zip(dense_angle_full, dense_fit_full):
                 overlay_rows.append(
                     {
-                        "peak_label": result.peak_label,
+                        **provenance, "peak_label": result.peak_label,
                         "data_type": "fitted",
                         "equivalent_analyzer_angle_deg": angle,
                         "analysis_metric": result.analysis_metric,
@@ -610,7 +623,7 @@ def export_polarization_excel(
         pd.DataFrame(fit_curve_rows).to_excel(writer, sheet_name="FitCurveData", index=False)
         pd.DataFrame(ellipse_rows).to_excel(writer, sheet_name="EllipsePlotData", index=False)
         pd.DataFrame(overlay_rows).to_excel(writer, sheet_name="OverlayPlotData", index=False)
-        pd.DataFrame(_handedness_rows(handedness_results)).to_excel(
+        pd.DataFrame(_handedness_rows(handedness_results,qwp_rows)).to_excel(
             writer, sheet_name="HandednessResults", index=False
         )
         pd.DataFrame(qwp_rows).to_excel(writer, sheet_name="QWPSelectedData", index=False)
@@ -770,7 +783,7 @@ def export_polarization_package(
             image_dir / "handedness_comparison.png", handedness_results, figure_size=image_size
         )
         if not export_excel and images_enabled():
-            handedness_frame = pd.DataFrame(_handedness_rows(handedness_results))
+            handedness_frame = pd.DataFrame(_handedness_rows(handedness_results,qwp_rows))
             handedness_frame["app_version"] = APP_VERSION
             handedness_frame.to_excel(output / "handedness_results.xlsx", index=False)
             from processing.excel_guide import explain

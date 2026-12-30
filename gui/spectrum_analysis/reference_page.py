@@ -78,27 +78,26 @@ from gui.widgets.message_boxes import ask_yes_no
 from gui.widgets.no_wheel_spinbox import NoWheelComboBox, NoWheelDoubleSpinBox
 from utils.output_paths import unique_timestamped_output_dir
 from processing.axis_conversion import display_range_to_ir_range, spectrum_display_axis
-from processing.excel_io import export_records_to_excel, load_records_from_excel
+from processing.excel_io import export_records_to_excel, load_spectrum_workbooks
 from processing.plot_export import export_record_plots
 from processing.plot_style import configure_matplotlib_chinese
 from processing.spectrum_math import divide_by_reference
 
 
-def _load_reference_excels(paths, progress=None):
-    loaded = []
-    errors = []
-    total = len(paths)
-    for index, value in enumerate(paths, start=1):
-        path = Path(value)
-        if progress:
-            progress(index - 1, total, f"正在后台读取 {path.name}（{index}/{total}）")
-        try:
-            loaded.extend(load_records_from_excel(path))
-        except Exception as exc:
-            errors.append(f"{path.name}: {type(exc).__name__}: {exc}")
-    if progress:
-        progress(total, total, "Excel 读取完成")
-    return loaded, errors
+
+def _same_reference_source(sample, reference, project_uuid):
+    """Match the pinned source, not a filename or the raw parent of two versions."""
+    if sample is reference:
+        return True
+    a, b = sample.metadata, reference.metadata
+    if not project_uuid or a.get("project_uuid") != project_uuid or b.get("project_uuid") != project_uuid:
+        return False
+    va, vb = a.get("project_result_id"), b.get("project_result_id")
+    if va or vb:
+        return bool(va and va == vb)
+    raw = a.get("project_spectrum_id")
+    return bool(raw and raw == b.get("project_spectrum_id") and a.get("project_source_sha256")
+                and a["project_source_sha256"] == b.get("project_source_sha256"))
 
 
 def _reference_normalize_task(samples, reference, threshold, progress=None):
@@ -275,7 +274,7 @@ class ReferencePage(QWidget):
 
         self.reference_combo = NoWheelComboBox()
         self.reference_combo.setToolTip("选择一张作为除数的参考样品谱。参考谱可以来自当前列表中的任意一张。")
-        add_labeled_widget_row(source_layout, "参考样品谱：", self.reference_combo, expand_widget=True)
+        self.reference_row = add_labeled_widget_row(source_layout, "参考样品谱：", self.reference_combo, expand_widget=True)
         layout.addWidget(source_group)
 
         setting_group = QGroupBox("B. 参考样品归一化设置与实时预览")
@@ -615,7 +614,7 @@ class ReferencePage(QWidget):
 
         start_analysis_task(
             self,
-            _load_reference_excels,
+            load_spectrum_workbooks,
             list(paths),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "Excel 读取失败", message),
@@ -679,13 +678,31 @@ class ReferencePage(QWidget):
         if reference is None:
             QMessageBox.warning(self, "未选择参考谱", "请选择一张参考样品谱。")
             return
-        if any(sample is reference for sample in samples):
+        binding = getattr(self.session, "project_processing", None)
+        project_uuid = binding.data.context.project_uuid if binding is not None else None
+        if any(_same_reference_source(s, reference, project_uuid) for s in samples):
             if not ask_yes_no(
                 self,
                 "参考谱同时被选为被除数",
                 "参考样品谱也位于被除数选择中，将产生一张接近 1 的结果。是否继续？",
             ):
                 return
+        from .common_widgets import processing_stage
+        def stage(record):
+            value = processing_stage(record)
+            return "time_normalized" if value == "cosmic_time_normalized" else value
+        ref_stage = stage(reference)
+        from processing.scan_basis import infer
+        ref_basis = infer(reference.metadata)
+        if ref_stage == "reference_normalized" or (ref_basis and ref_basis[0] == "ratio"):
+            QMessageBox.warning(self, "参考谱不适用", "这条谱已做过参考归一化，请选择归一化前的参考样品谱。")
+            return
+        stages = {stage(s) for s in samples}
+        bases = [infer(s.metadata) for s in samples]
+        mixed_basis = any(b and ref_basis and b[0] != ref_basis[0] for b in bases)
+        if (mixed_basis or (ref_stage and stages - {"", ref_stage})) and not ask_yes_no(self, "确认参考谱处理阶段",
+                "样品和参考谱的处理阶段不一致，请核对物理量、强度单位及处理方式。确认仍使用这条参考谱？"):
+            return
         if not confirm_processing_input_compatibility(self, list(samples) + [reference], "参考样品归一化"):
             return
         threshold = self._current_threshold()

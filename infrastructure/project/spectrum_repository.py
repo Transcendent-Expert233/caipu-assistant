@@ -7,7 +7,7 @@ from .files import ProjectError, canonical_json
 from .repository import utc_now
 
 SPECTRUM_QUERY = """
-    SELECT s.*, t.experiment_type_id, e.name AS experiment_name, e.number AS experiment_number,
+    SELECT s.*, t.mode AS acquisition_mode, t.experiment_type_id, e.name AS experiment_name, e.number AS experiment_number,
            t.status AS task_status, a.relative_path, a.sha256, a.file_size, a.modified_ns,
            a.availability_status AS raw_status,
            side.relative_path AS sidecar_path, side.availability_status AS sidecar_status,
@@ -20,6 +20,35 @@ SPECTRUM_QUERY = """
     LEFT JOIN data_assets side ON side.asset_id=s.sidecar_asset_id
     LEFT JOIN spectrum_import_details d ON d.spectrum_id=s.spectrum_id
 """
+
+
+def registered_preview_rows(sql, identifiers):
+    """Authoritative modes for available, successfully registered capture IDs.
+
+    The attempt is authoritative even while a multi-point task is running or
+    later stops. An older acquisition task with no attempt records can only
+    qualify if it actually completed and registered an acquired raw spectrum.
+    Imports, unfinished attempts and logically unavailable spectra do not qualify.
+    """
+    ids=tuple(dict.fromkeys(identifiers))
+    rows=[]
+    for start in range(0,len(ids),400):
+        batch=ids[start:start+400]
+        slots=",".join("?" for _ in batch)
+        rows.extend(dict(row) for row in sql.execute(
+            f"""SELECT s.spectrum_id,t.mode,d.file_size,d.relative_path AS spectrum_path
+                FROM spectra s JOIN acquisition_tasks t ON t.acquisition_task_id=s.acquisition_task_id
+                JOIN data_assets d ON d.asset_id=s.raw_asset_id
+                WHERE s.status='available' AND d.availability_status='available'
+                  AND s.source_type='acquired' AND d.source_type='acquired'
+                  AND t.mode IN ('numbered','waveplate','waveplate_ell14','esp301')
+                  AND s.spectrum_id IN ({slots})
+                  AND (EXISTS(SELECT 1 FROM acquisition_attempts a
+                              WHERE a.spectrum_id=s.spectrum_id AND a.task_id=t.acquisition_task_id
+                                AND a.status='completed')
+                       OR (t.status='completed' AND NOT EXISTS(SELECT 1 FROM acquisition_attempts a
+                              WHERE a.task_id=t.acquisition_task_id)))""",batch))
+    return rows
 
 
 def entity(sql, kind):
@@ -148,7 +177,7 @@ class SpectrumRepository:
         )
         return task_id
 
-    def start_attempt(self, task_id, attempt_id, round_number, angle_deg, base_name, stage):
+    def start_attempt(self, task_id, attempt_id, round_number, angle_deg, base_name, stage, *, position=None):
         with self.database.transaction() as sql:
             sql.execute(
                 """INSERT INTO acquisition_attempts
@@ -156,6 +185,11 @@ class SpectrumRepository:
                    VALUES (?,?,?,?,?,?,'running',?)""",
                 (attempt_id, task_id, round_number, angle_deg, base_name, stage, utc_now()),
             )
+            if position is not None:
+                import json
+                from processing.position_identity import FIELDS
+                sql.execute("CREATE TABLE IF NOT EXISTS esp301_attempt_positions(attempt_id TEXT PRIMARY KEY REFERENCES acquisition_attempts(attempt_id) ON DELETE CASCADE, metadata_json TEXT NOT NULL)")
+                sql.execute("INSERT INTO esp301_attempt_positions VALUES(?,?)",(attempt_id,json.dumps({k:position[k] for k in FIELDS if k in position},allow_nan=False)))
 
     @staticmethod
     def finish_attempt_in(sql, attempt_id, status, detail, spectrum_id=None):
@@ -172,7 +206,7 @@ class SpectrumRepository:
             self.finish_attempt_in(sql, attempt_id, status, detail)
 
     def attempts(self, *, mode=None, limit=100):
-        return [dict(row) for row in self.sql.execute(
+        rows= [dict(row) for row in self.sql.execute(
             """SELECT a.*, s.display_filename, a_data.relative_path AS spectrum_path
                FROM acquisition_attempts a JOIN acquisition_tasks t ON t.acquisition_task_id=a.task_id
                LEFT JOIN spectra s ON s.spectrum_id=a.spectrum_id
@@ -182,18 +216,16 @@ class SpectrumRepository:
             (mode, mode, limit),
         )]
 
-    def preview_candidates(self, mode):
-        rows = self.sql.execute(
-            """SELECT a.spectrum_id, a.target_angle_deg, d.file_size, d.relative_path AS spectrum_path
-               FROM acquisition_attempts a JOIN acquisition_tasks t ON t.acquisition_task_id=a.task_id
-               JOIN spectra s ON s.spectrum_id=a.spectrum_id
-               JOIN data_assets d ON d.asset_id=s.raw_asset_id
-               WHERE t.mode=? AND a.status='completed' AND d.availability_status='available'
-               ORDER BY a.started_at DESC, a.attempt_id DESC""",
-            (mode,),
-        )
-        for row in rows:
-            yield dict(row)
+        if mode=="esp301" and self.sql.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='esp301_attempt_positions'").fetchone():
+            import json
+            for r in rows:
+                p=self.sql.execute("SELECT metadata_json FROM esp301_attempt_positions WHERE attempt_id=?",(r["attempt_id"],)).fetchone()
+                if p:r.update(json.loads(p[0]))
+        return rows
+
+    def preview_candidates(self, mode, identifiers):
+        """Only verify active, completed registrations of existing cache IDs."""
+        return [row for row in registered_preview_rows(self.sql,identifiers) if row["mode"]==mode]
 
     def task(self, task_id):
         row = self.sql.execute("SELECT * FROM acquisition_tasks WHERE acquisition_task_id=?",
@@ -225,7 +257,7 @@ class SpectrumRepository:
             )
             cursor = sql.execute(
                 """UPDATE acquisition_tasks SET status='aborted',finished_at=?,error_summary=?
-                   WHERE status='running' AND mode IN ('numbered','waveplate')""",
+                   WHERE status='running' AND mode IN ('numbered','waveplate','waveplate_ell14','esp301')""",
                 (utc_now(), "上次会话结束时采集尚未完成"),
             )
             if cursor.rowcount:

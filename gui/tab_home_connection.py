@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
 
+from sqlite3 import Error as SQLiteError
+from hardware.lightfield_service import pending_release_details
+
+from infrastructure.project.files import ProjectError
 from app_info import APP_NAME, APP_VERSION
 from utils.app_paths import resource_path
 
@@ -71,6 +75,8 @@ class HomeConnectionTab(QWidget):
 
         self.config_manager = config_manager
         self.project_setup = project_setup
+        self.stage_panel = None
+        self.ell_panel = None
         self.lightfield_controller = lightfield_controller
         self.kinesis_controller = kinesis_controller
         self._acquisition_state_provider = None
@@ -276,7 +282,7 @@ class HomeConnectionTab(QWidget):
         title = QLabel(SECTIONS["hardware"])
         theme.heading(title)
         description = QLabel(
-            "配置 LightField、管理实验与光谱仪参数，并设置 Kinesis 设备连接。"
+            "配置 LightField、实验与光谱仪参数，并按需管理 PRM1Z8、ELL14K 和 ESP301 连接。"
         )
         description.setWordWrap(True)
         outer_layout.addWidget(title)
@@ -548,11 +554,6 @@ class HomeConnectionTab(QWidget):
         kin_path_layout.addWidget(self.kinesis_path_edit, 1)
         kin_path_layout.addWidget(self.kinesis_browse_button)
         kin_layout.addLayout(kin_path_layout)
-        add_left_aligned_action_row(
-            kin_layout, [self.kinesis_connect_button],
-            spacing=8, top_margin=0,
-        )
-
         kin_serial_layout = QHBoxLayout()
         kin_serial_layout.addWidget(QLabel("电动波片架序列号："))
         kin_serial_layout.addWidget(self.kinesis_serial_edit)
@@ -568,13 +569,31 @@ class HomeConnectionTab(QWidget):
         kin_serial_layout.addWidget(kin_serial_note)
         kin_serial_layout.addStretch()
         kin_layout.addLayout(kin_serial_layout)
+        add_left_aligned_action_row(
+            kin_layout, [self.kinesis_connect_button],
+            spacing=8, top_margin=0,
+        )
 
         kin_layout.addWidget(self.kinesis_status)
         kin_layout.addWidget(
             self.kinesis_connect_progress
         )
 
-        layout.addWidget(kin_group)
+        from gui.widgets.device_section import DeviceSection
+        self.device_sections = {}
+        def add_device(key, panel):
+            section = DeviceSection(panel)
+            self.device_sections[key] = section
+            layout.addWidget(section)
+        add_device("kinesis", kin_group)
+        if self.project_setup is not None and getattr(self.project_setup.runtime,"elliptec",None) is not None:
+            from gui.elliptec_panel import ElliptecPanel
+            self.ell_panel = ElliptecPanel(self)
+            add_device("elliptec", self.ell_panel)
+        if self.project_setup is not None and getattr(self.project_setup.runtime,"esp301",None) is not None:
+            from gui.esp301_panel import Esp301Panel
+            self.stage_panel=Esp301Panel(self)
+            add_device("esp301", self.stage_panel)
         if self.project_setup is not None:
             note = QLabel("采谱小助手管理 LightField 的部分设置。采集前请在 LightField 窗口检查横坐标格式和其他实验参数。")
             note.setWordWrap(True)
@@ -585,11 +604,20 @@ class HomeConnectionTab(QWidget):
             self.confirm_setup_button = QPushButton("确认硬件设置")
             style_primary_action_button(self.confirm_setup_button)
             self.confirm_setup_button.clicked.connect(self.confirm_project_setup)
-            disconnect_lf = QPushButton("断开 LightField")
+            disconnect_lf = self.lightfield_disconnect_button = QPushButton("断开 LightField")
             disconnect_lf.clicked.connect(lambda: self._disconnect_project_device("lightfield"))
-            disconnect_kin = QPushButton("断开 Kinesis")
+            disconnect_kin = self.kinesis_disconnect_button = QPushButton("断开 Kinesis")
             disconnect_kin.clicked.connect(lambda: self._disconnect_project_device("kinesis"))
-            add_left_aligned_action_row(layout, [self.confirm_setup_button, disconnect_lf, disconnect_kin])
+            actions = [self.confirm_setup_button, disconnect_lf, disconnect_kin]
+            if self.ell_panel is not None:
+                actions.append(self.ell_panel.buttons["disconnect"])
+            if self.stage_panel:actions.append(self.stage_panel.buttons["disconnect"])
+            for control in actions[1:]:
+                theme.style_button(control, "auxiliary")
+            height = max(theme.metric("control_height"), *(btn.fontMetrics().height()+10 for btn in actions[1:]))
+            for control in actions[1:]:
+                control.setFixedHeight(height)
+            add_left_aligned_action_row(layout, actions)
             locate = QPushButton("定位下一项硬件设置")
             decorate(locate, "locate_action")
             theme.mark(locate, "caipuLocate")
@@ -778,25 +806,9 @@ class HomeConnectionTab(QWidget):
     # ================================================================
 
     def open_user_manual(self):
-        manual_path = resource_path("manual", "user_manual.pdf")
-
-        if not manual_path.exists():
-            self.log_panel.append(
-                f"说明书文件不存在：{manual_path}"
-            )
-            return
-
-        opened = QDesktopServices.openUrl(
-            QUrl.fromLocalFile(str(manual_path))
-        )
-
-        if opened:
-            self.log_panel.append("已打开说明书 PDF。")
-        else:
-            self.log_panel.append(
-                "尝试打开说明书 PDF 失败。"
-                "请检查系统是否安装了默认 PDF 阅读器。"
-            )
+        from gui.widgets.user_manual import open_manual
+        ok, title, message = open_manual()
+        self.log_panel.append(message)
 
     # ================================================================
     # 浏览路径
@@ -876,6 +888,7 @@ class HomeConnectionTab(QWidget):
         setup = self.project_setup
         target = self.confirm_setup_button
         for needed, control in (
+            (pending_release_details(setup.runtime.lightfield), self.lightfield_disconnect_button),
             (not setup.runtime.lightfield.is_connected, self.lightfield_connect_button),
             (not setup.list_refreshed, self.refresh_experiment_button),
             (not setup.experiment or setup.experiment_pending, self.load_experiment_button),
@@ -889,8 +902,23 @@ class HomeConnectionTab(QWidget):
         scroll.ensureWidgetVisible(target, 0, 32)
         target.setFocus(Qt.FocusReason.OtherFocusReason)
 
+    def _show_pending_lightfield_release(self):
+        message = pending_release_details(self.lightfield_controller)
+        if message:
+            self.lightfield_status.set_status("error", "释放失败")
+            self.lightfield_feedback.setText(message)
+            self.lightfield_feedback.show()
+            self._showing_release_issue = True
+        elif getattr(self, "_showing_release_issue", False):
+            self.lightfield_feedback.clear()
+            self.lightfield_feedback.hide()
+            self._showing_release_issue = False
+        return message
+
     def _sync_shared_device_state(self, *, release_failed=None):
-        if release_failed != "lightfield":
+        if self._show_pending_lightfield_release():
+            connected = False
+        elif release_failed != "lightfield":
             connected = self._show_device_connection(self.lightfield_status, self.lightfield_controller)
         else:
             connected = device_status(lambda: self.lightfield_controller.is_connected)
@@ -904,8 +932,16 @@ class HomeConnectionTab(QWidget):
         self.kinesis_serial_edit.setEnabled(not kinesis)
         self._refresh_project_setup()
 
-    def show_incomplete_release(self, runtime):
+    def show_incomplete_release(self, runtime, outcomes=None):
+        if self.ell_panel is not None:
+            self.ell_panel.sync()
+        if self.stage_panel:self.stage_panel.sync()
         for name, badge in (("lightfield", self.lightfield_status), ("kinesis", self.kinesis_status)):
+            if outcomes is not None and name in outcomes and outcomes[name][0]:
+                badge.set_status("disconnected")
+                continue
+            if name == "lightfield" and self._show_pending_lightfield_release():
+                continue
             active = device_status(lambda: runtime._device_active(name))
             if active is True:
                 badge.set_status("error", "释放未完成")
@@ -949,10 +985,21 @@ class HomeConnectionTab(QWidget):
                 waveplate_status = setup.capture_blocker("waveplate")
                 if waveplate_status:
                     text += "\n" + waveplate_status
+        if self.ell_panel:
+            self.ell_panel.sync()
+            if self.ell_panel.service.is_connected and (msg:=setup.capture_blocker("waveplate_ell14")) and msg not in text:
+                text += "\n" + msg
+        if self.stage_panel:
+            self.stage_panel.sync()
+        idle = not self._acquisition_is_active() and not self.is_connecting and not setup.runtime.busy
+        for device, btn in (("lightfield", self.lightfield_disconnect_button), ("kinesis", self.kinesis_disconnect_button)):
+            active = device_status(lambda: setup.runtime._device_active(device))
+            pending = pending_release_details(self.lightfield_controller) if device == "lightfield" else False
+            btn.setEnabled(bool(idle and (active is not False or pending)))
         self.project_setup_status.setText(text)
         state = "attention" if needs_confirmation or "\n" in text else "ready"
         self.project_setup_summary.setText(
-            text + "\n确认位置在 Kinesis 设置下方。" if needs_confirmation else text
+            text + "\n请在设备设置区下方确认。" if needs_confirmation else text
         )
         theme.set_status(self.project_setup_summary, state)
         theme.set_status(self.project_setup_status, state)
@@ -990,6 +1037,9 @@ class HomeConnectionTab(QWidget):
         scope = "联动采谱" if setup.runtime.kinesis.is_connected else "普通采谱"
         devices = (f"\nKinesis 序列号：{setup.runtime.kinesis.serial_number}"
                    if setup.runtime.kinesis.is_connected else "")
+        if self.ell_panel and self.ell_panel.service.is_connected:
+            scope = "联动采谱"
+            devices += f"\nELL14K 实测序列号：{self.ell_panel.service.serial_number}"
         if not ask_yes_no(
             self, "确认硬件设置",
             f"确认用于{scope}的设置。\nLightField Experiment：{setup.experiment}"
@@ -1018,12 +1068,27 @@ class HomeConnectionTab(QWidget):
             self.config_manager.log_device(action, summary, ok=ok)
 
     def _disconnect_project_device(self, name):
-        if self._acquisition_is_active() or self.is_connecting:
+        runtime = self.project_setup.runtime
+        if self._acquisition_is_active() or self.is_connecting or runtime.busy:
             QMessageBox.warning(self, "设备正在使用", "请等待当前连接、运动或采集完成。")
             return
-        ok, message = self.project_setup.runtime.disconnect_device(name)
+        try:
+            self.config_manager.data.release_boundary()
+            ok, message = runtime.disconnect_device(name)
+        except ProjectError as exc:
+            # The shared gate refused admission; no controller method ran. Keep setup intact.
+            self.log_panel.append(f"{name} 未开始断开：{exc}")
+            QMessageBox.warning(self, "设备正在使用", str(exc))
+            return
+        except Exception as exc:
+            # A worker/transport failure has an uncertain outcome. Retain the actual message.
+            ok, message = False, f"{name} 断开请求未成功：{type(exc).__name__}: {exc}"
+        from application.project_devices import release_journal
+        saved, diagnostic = release_journal("硬件页主动断开", {name: (ok, message)}, runtime.release_info(),
+                                            "正常释放" if ok else "断开未完成；保留实际连接状态", "采集与项目归档检查已通过")
+        if not saved:
+            self.log_panel.append("设备释放诊断未能写入本地日志。")
         self.log_panel.append(message)
-        self._project_device_log("disconnect", f"{name} 断开连接" if ok else f"{name} 断开失败", ok)
         if name == "lightfield":
             self._experiment_feedback = self._grating_feedback = self._center_feedback = None
             self.remember_project_selections()
@@ -1033,14 +1098,36 @@ class HomeConnectionTab(QWidget):
         else:
             self.project_setup.clear_waveplate_confirmation()
         self._sync_shared_device_state(release_failed=None if ok else name)
+        # 设备释放与项目日志是两件事。日志介质不可写不能回滚 Dispose 或使徽章保持已连接。
+        summary = f"{name} 断开连接" if ok else f"{name} 断开失败：{message}"
+        try:
+            self._project_device_log("disconnect", summary, ok)
+        except (OSError, SQLiteError, ValueError, ProjectError) as exc:
+            detail = f"设备断开结果：{message}\n项目设备日志未能写入：{type(exc).__name__}: {exc}"
+            self.log_panel.append(detail)
+            QMessageBox.warning(self, "项目日志写入失败" if ok else "设备释放未完成", detail)
+            return
         if not ok:
-            QMessageBox.warning(self, "设备释放未完成", message)
+            if name == "lightfield" and runtime.release_info().get("error") and (
+                    runtime.release_info().get("state") == "exited_unconfirmed" or
+                    runtime.release_info().get("stage") == "Shutdown/IPC" or "\n" in runtime.release_info()["error"]):
+                box = QMessageBox(QMessageBox.Icon.Warning, "设备释放未完成", message, parent=self)
+                box.setDetailedText(diagnostic)
+                box.exec()
+            else:
+                QMessageBox.warning(self, "设备释放未完成", message)
 
     def check_lightfield_path(self):
         if self._acquisition_is_active():
             message = "当前采谱或波片联动任务仍在进行，不能重新连接 LightField。请先停止采集并等待任务结束。"
             self.log_panel.append(message)
             QMessageBox.warning(self, "采谱进行中", message)
+            return
+        # An unfinished release cannot be repaired by changing paths or opening a second instance.
+        pending = self._show_pending_lightfield_release()
+        if pending:
+            self._set_lightfield_action_controls(False)
+            self.log_panel.append(pending)
             return
         path = self.lightfield_path_edit.text().strip()
 
@@ -1134,12 +1221,11 @@ class HomeConnectionTab(QWidget):
         self.lightfield_connect_progress.hide()
 
         self._last_lightfield_connect_ok = bool(ok)
-        self._project_device_log("connect", "LightField 连接成功" if ok else "LightField 连接失败", ok)
         if ok:
             self._show_device_connection(self.lightfield_status, self.lightfield_controller, expected=True)
             self.log_panel.append(message)
         else:
-            failure = self._connect_failure_text(message)
+            failure = "释放失败" if self._show_pending_lightfield_release() else self._connect_failure_text(message)
             self.lightfield_status.set_status("error", failure)
             action = ("请点击「浏览」重新选择 LightField 安装目录。"
                       if failure == "路径异常" else "请查看下方设备日志，核查 LightField 状态后重试。")
@@ -1147,8 +1233,16 @@ class HomeConnectionTab(QWidget):
             self.lightfield_feedback.show()
             self.log_panel.append(message)
 
-        # 连接任务完整结束后再恢复连接控件，确保同一设备始终只有一个连接任务。
+        # A project journal failure cannot invalidate a successful SDK connection, nor mask a failed one.
+        summary = "LightField 连接成功" if ok else f"LightField 连接失败：{message}"
+        try:
+            self._project_device_log("connect", summary, ok)
+        except (OSError, SQLiteError, ValueError, ProjectError) as exc:
+            detail = f"设备连接结果：{message}\n项目设备日志未能写入：{type(exc).__name__}: {exc}"
+            self.log_panel.append(detail)
+            QMessageBox.warning(self, "项目日志写入失败", detail)
 
+        # 连接任务完整结束后再恢复连接控件，确保同一设备始终只有一个连接任务。
 
     def _on_lightfield_connect_thread_finished(self):
         finished_thread = self.sender()
@@ -1644,7 +1738,8 @@ class HomeConnectionTab(QWidget):
     def is_connecting(self):
         """任一设备连接线程仍在运行时返回 True。"""
         return bool(
-            (self.lightfield_connect_thread is not None and self.lightfield_connect_thread.isRunning())
+            (self.ell_panel is not None and self.ell_panel.job is not None) or (self.stage_panel is not None and self.stage_panel.job is not None)
+            or (self.lightfield_connect_thread is not None and self.lightfield_connect_thread.isRunning())
             or (self.kinesis_connect_thread is not None and self.kinesis_connect_thread.isRunning())
         )
 

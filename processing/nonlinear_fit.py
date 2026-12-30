@@ -657,6 +657,7 @@ def export_chi2_workbook(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     used: set[str] = {"summary", "说明"}
+    from processing.workbook_controllers import controller_cells, literal_columns
     summary_rows = []
     total = len(records)
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
@@ -675,6 +676,7 @@ def export_chi2_workbook(
                 {
                     "sheet_name": sheet,
                     "channel": record.channel,
+                    **controller_cells(metadata),
                     "display_name": record.display_name,
                     "source_file": str(record.source_path),
                     "source_processing_stage": metadata.get("source_processing_stage", ""),
@@ -695,6 +697,7 @@ def export_chi2_workbook(
             )
             _emit(progress, index, total + 1, f"已写入 {record.channel}")
         pd.DataFrame(summary_rows).to_excel(writer, sheet_name="Summary", index=False)
+        literal_columns(writer.sheets["Summary"])
         _emit(progress, total + 1, total + 1, "样品 χ² Excel 导出完成")
     from processing.excel_guide import explain
     explain(output_path,"有效二阶极化率模方","chi2")
@@ -760,6 +763,20 @@ def load_chi2_workbook(
                                 f"{path.name} 中保存的 χ² 单位为“{stored_unit}”。"
                                 f"当前拟合单位为 {EFFECTIVE_CHI2_UNIT}，请先确认并换算原数据后再读取。"
                             )
+                    from processing.workbook_controllers import controller_cells, COLUMNS
+                    cell_meta = {k: row[k] for k in COLUMNS if k in row and not pd.isna(row[k])}
+                    if cell_meta:
+                        # An explicit blank/unknown model with a known JSON model
+                        # is contradictory, not evidence of a different device.
+                        other = controller_cells(cell_meta)
+                        old = controller_cells(metadata)
+                        if old[ "waveplate_controller_model"] != "unknown" and any(
+                            cell_meta.get(k) not in (None, "") and other[k] != old[k]
+                            for k in COLUMNS[:3] if old[k]
+                        ):
+                            metadata.update(controller_cells({}))
+                        else:
+                            metadata.update(controller_cells({**metadata, **cell_meta}))
                     metadata["chi2_unit"] = EFFECTIVE_CHI2_UNIT
                     nir = float(
                         metadata.get("nir_wavelength_nm")
@@ -1522,7 +1539,11 @@ def export_fit_package(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     excel_path = output_dir / "fitting_results.xlsx" if export_excel else None
+    from processing.workbook_controllers import controller_cells, literal_columns
     record_lookup = {record.channel: record for record in records}
+    source_lookup = {channel: controller_cells(record.metadata or {}) for channel, record in record_lookup.items()}
+    used = {"summary", "oscillatorparameters", "polarizationparameters", "说明"}
+    sheet_names = {channel: _safe_sheet_name(f"Fit_{channel}", used) for channel in result.channels}
     total = len(result.channels) + 2
 
     chi2_unit = EFFECTIVE_CHI2_UNIT
@@ -1542,6 +1563,8 @@ def export_fit_package(
         summary_rows.append(
             {
                 "channel": channel,
+                "sheet_name": sheet_names[channel],
+                **source_lookup[channel],
                 **unit_metadata,
                 "R2": metric.get("r2"),
                 "RMSE": metric.get("rmse"),
@@ -1621,7 +1644,7 @@ def export_fit_package(
             pd.DataFrame(summary_rows).to_excel(writer, sheet_name="Summary", index=False)
             pd.DataFrame(oscillator_rows).to_excel(writer, sheet_name="OscillatorParameters", index=False)
             pd.DataFrame(parameter_rows).to_excel(writer, sheet_name="PolarizationParameters", index=False)
-            used = {"summary", "oscillatorparameters", "polarizationparameters"}
+            literal_columns(writer.sheets["Summary"])
             for idx, channel in enumerate(result.channels, start=1):
                 curve = result.curves[channel]
                 record = record_lookup[channel]
@@ -1634,15 +1657,17 @@ def export_fit_package(
                 else:
                     display_x = wavenumber_out
                     display_x_label = f"IR Wavenumber ({spectral_unit})"
-                sheet = _safe_sheet_name(f"Fit_{channel}", used)
+                sheet = sheet_names[channel]
                 frame_data = {
                     f"IR Wavenumber ({spectral_unit})": wavenumber_out,
                     display_x_label: display_x,
                     f"Observed Chi2 ({chi2_unit})": np.asarray(curve["observed"], dtype=float),
                     f"Fitted Chi2 ({chi2_unit})": np.asarray(curve["fitted"], dtype=float),
                     f"Residual ({chi2_unit})": np.asarray(curve["residual"], dtype=float),
+                    **source_lookup[channel],
                 }
                 pd.DataFrame(frame_data).to_excel(writer, sheet_name=sheet, index=False)
+                literal_columns(writer.sheets[sheet])
                 _emit(progress, idx, total, f"已写入 {channel} 拟合曲线")
 
     if export_excel:
@@ -1726,6 +1751,7 @@ def export_fit_package(
                     "global_rmse": result.global_rmse,
                     "model_equation": MODEL_EQUATION_TEXT,
                     "units": unit_metadata,
+                    "channel_controllers": {channel: source_lookup[channel] for channel in result.channels},
                     "config": serializable_config,
                 },
                 ensure_ascii=False,

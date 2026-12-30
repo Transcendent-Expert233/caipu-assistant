@@ -133,7 +133,7 @@ def _calculate(stage, group, params):
 
 def execute_project_run(root, branch, stage, live, parameters, overrides, input_stage, retry_of=None,
                         positions=None, progress=None):
-    with ProjectService._open_locked(root, recover_files=False) as data:
+    with ProjectService.open_active(root) as data:
         processing = data.processing
         if retry_of:
             original, groups = processing.retry_groups(retry_of, positions)
@@ -244,7 +244,7 @@ def workbook_input_records(path):
 
 
 def import_workbook_branch(root, branch, path, selected=None, progress=None):
-    with ProjectService._open_locked(root, recover_files=False) as data:
+    with ProjectService.open_active(root) as data:
         item = next((row for row in data.spectra.workbooks()
                      if root / row["relative_path"] == Path(path) and row["import_kind"] == "spectra"), None)
         if item is None:

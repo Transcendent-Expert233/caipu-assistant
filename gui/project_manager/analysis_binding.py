@@ -32,12 +32,12 @@ STATUS = {"completed": "已完成", "partial": "部分完成", "nonconverged": "
 
 
 def _service_call(root, method, args, kwargs, progress=None):
-    with ProjectService._open_locked(root, recover_files=False) as data:
+    with ProjectService.open_active(root) as data:
         return getattr(data.analysis, method)(*args, **kwargs, progress=progress)
 
 
 def _graph_detail(root, version, section, progress=None):
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as data:
+    with ProjectService.open_active(root) as data:
         if section == "parameters":
             result = data.analysis.snapshot(version)
         elif section == "sources":
@@ -71,7 +71,7 @@ def _graph_detail(root, version, section, progress=None):
 
 
 def _processing_inputs(root, kind, selections, progress=None):
-    with ProjectService._open_locked(root, recover_files=False) as data:
+    with ProjectService.open_active(root) as data:
         records = []
         for index, (version, rows) in enumerate(selections.items()):
             if progress:
@@ -90,7 +90,7 @@ def _processing_inputs(root, kind, selections, progress=None):
 
 
 def _read_history(root, version, progress=None):
-    with ProjectService._open_locked(root, recover_files=False) as data:
+    with ProjectService.open_active(root) as data:
         service = data.analysis
         row = service.result(version)
         return (dict(row), service.snapshot(version), service.load(version), service.inputs(version))
@@ -567,6 +567,12 @@ class AnalysisBinding:
         return self.run("import_inputs", list(paths), kind, approvals=approvals, **options)
 
     def load_sources(self, kind, selections, callback, *busy):
+        import copy
+        selections=copy.deepcopy(selections)
+        ids=[v for v in selections if not v.startswith("workbook:")]
+        if any(self.data._repository.connection.execute(
+            "SELECT 1 FROM result_versions v JOIN spectra s USING(spectrum_id) JOIN acquisition_tasks a USING(acquisition_task_id) WHERE v.result_version_id=? AND a.status='running'",(v,)).fetchone() for v in ids):
+            QMessageBox.information(self.page,"当前部分数据","所选来源包含仍在采集的扫描。目前只使用已归档且选定的数据，后续角度不会自动追加。")
         if hasattr(self.page, "_read_plot_data"):
             return self.page._read_plot_data(_processing_inputs, kind, selections, on_result=callback)
         start_analysis_task(self.page, _processing_inputs, self.root, kind, selections,

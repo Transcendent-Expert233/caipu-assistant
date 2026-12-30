@@ -123,6 +123,7 @@ class RecyclePage(QWidget):
             ))))
 
     def restore(self):
+        if self.owner._structure_blocked(): return
         ids = [self.rows[i]["spectrum_id"] for i in self.picked()]
         if not ids:
             return
@@ -168,6 +169,7 @@ class RecyclePage(QWidget):
         restore_batch(ids)
 
     def send_to_windows(self):
+        if self.owner._structure_blocked(): return
         picked = self.picked()
         if any(self.rows[i].get("logical") for i in picked):
             QMessageBox.information(self,"不能物理删除","非 SPE 对象只支持项目逻辑回收及恢复。");return

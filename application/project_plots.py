@@ -3,13 +3,14 @@
 from utils.windows_paths import disk, resolved, external
 from dataclasses import dataclass, replace
 import re
+import json
 from pathlib import Path
 from copy import deepcopy
 
 import numpy as np
 
 from application.project_catalog import NamedProjectSettings
-from infrastructure.project.files import ProjectError, sha256_file
+from infrastructure.project.files import ProjectError, sha256_file, require_file
 from processing.axis_conversion import ir_wavenumber_to_sfg_wavelength
 from processing.nonlinear_fit import EFFECTIVE_CHI2_UNIT, chi_model
 from processing.plot_excel import read_plot_sheets
@@ -59,6 +60,9 @@ class Dataset:
     # Leave user names and GUI-facing dataset names completely unchanged.
     plot_name: str | None = None
     intensity_scale: str | None = None
+    # Row-aligned device identity, held separately from the portable plot
+    # locator. Re-resolved from the unchanged registered workbook on reopen.
+    point_sources: tuple = ()
 
     @property
     def figure_name(self):
@@ -172,23 +176,50 @@ class ProjectPlots:
         return {"kind": "workbook", "id": identifier, "series": reference["series"]}
 
     def _excel(self, reference, path):
-        from processing.excel_series import grouped
-        from processing.workbook_profile import profile,metadata_sheet
+        from processing.excel_series import grouped, decode, PREFIX
+        from processing.workbook_controllers import COLUMNS, controller_cells
+        from processing.workbook_point_sources import aggregate, groups, plot_point_traces
+        from processing.controller_identity import MODEL, SERIAL
+        from processing.workbook_profile import profile,metadata_sheet,numeric
         from processing.excel_fields import describe_context
         report=profile(path)
-        semantic=grouped(reference,path,report)
-        if semantic is not None:return semantic
-        result = []
-        legacy=reference.get("series")
-        desired=reference.get("preview_sheet") or legacy
+        selected=reference.get("series")
+        locator=decode(selected)
+        legacy=selected if not locator else None
+        desired=reference.get("preview_sheet") or (locator[0] if locator else legacy)
+        traces=plot_point_traces(path,report,desired)
+        if desired in traces:
+            result, handled, origins = [], set(), {}
+        else:
+            result, handled, origins = grouped(reference,path,report,exclude=traces)
+        if not traces and (selected and result or report["kind"] != "plot" and not legacy):
+            if not result:
+                raise ValueError("此结果表仅有摘要、没有可绘制的成对科学数据。")
+            return result
         trusted_free=report["facets"]==["freeplot"]
         def exclude(sheet):
-            return not desired and (metadata_sheet(sheet) or trusted_free and not sheet.startswith("图层_"))
-        sheets, generated_names = read_plot_sheets(path, with_generated_names=True,
-                                                    only_sheet=desired,exclude=exclude)
+            return sheet in handled or sheet in traces or not desired and (metadata_sheet(sheet) or trusted_free and not sheet.startswith("图层_"))
+        try:
+            sheets, generated_names = read_plot_sheets(path, with_generated_names=True,
+                                                        only_sheet=desired,exclude=exclude)
+        except ValueError as exc:
+            if not (result or traces) or str(exc) != "未找到包含至少两列有效数值的工作表。":
+                raise
+            sheets,generated_names={},{}
+        for sheet,trace in traces.items():
+            usable={}
+            for i,h in enumerate(trace.headers):
+                if not isinstance(h,str) or not h or h.strip().casefold() in COLUMNS:
+                    continue
+                if h in usable:
+                    raise ProjectError(f"「{sheet}」存在重复绘图字段，无法安全关联逐点来源。")
+                usable[h]=np.asarray([float(r[i]) if i<len(r) and numeric(r[i]) else np.nan for r in trace.rows])
+            sheets[sheet],generated_names[sheet]=usable,{}
         for sheet, vectors in sheets.items():
             fields = {}
             for name, array in vectors.items():
+                if sheet in traces and name.strip().casefold() in COLUMNS:
+                    continue
                 origin = generated_names[sheet].get(name)
                 header = origin[0] if origin else name
                 field = self._excel_field(header, header.casefold())
@@ -204,8 +235,34 @@ class ProjectPlots:
                     figure_name = f"Column {index}" if synthetic else f"{field.label} (Column {index})"
                     field = replace(field, label=name, plot_label=figure_name)
                 fields[name] = (field, array)
-            result.append(_vector_dataset({**{k:v for k,v in reference.items() if k!="preview_sheet"}, "series": sheet}, f"{path.stem} · {sheet}", fields,
-                                          tuple(list(fields)[:2])))
+            base={k:v for k,v in reference.items() if k!="preview_sheet"}
+            curve_name=f"{path.stem} · {sheet}"
+            origin=origins.get(sheet, controller_cells({}))
+            preferred=tuple(list(fields)[:2])
+            trace = traces.get(sheet)
+            if not trace:
+                if trusted_free and origin[MODEL] == "mixed" and f"角度来源_{sheet[3:]}" in report["sheets"]:
+                    raise ProjectError(f"「{sheet}」的扫描声明为多来源，却没有可核对的逐点身份；请分别导出曲线。")
+                result.append(_vector_dataset({**base, **origin, "series": sheet}, curve_name, fields, preferred))
+                continue
+            if any(len(a)!=trace.numeric_count for _,a in fields.values()):
+                raise ProjectError(f"「{sheet}」的绘图数值行数与设备来源不一致。")
+            selections=groups(trace, legacy=bool(legacy))
+            for indices in selections:
+                points=tuple(trace.points[i] for i in indices)
+                device=aggregate(points)
+                tag=PREFIX+json.dumps([sheet,[[MODEL,device[MODEL]],[SERIAL,device[SERIAL]]]],ensure_ascii=False,separators=(",",":"))
+                loc=tag if len(selections)>1 or locator else sheet
+                if locator and selected!=loc:
+                    continue
+                suffix = " · ".join(filter(None, (device[MODEL], device[SERIAL]))) if len(selections)>1 else ""
+                columns={name:(field,array[list(indices)]) for name,(field,array) in fields.items()}
+                d=_vector_dataset({**base, **device, "series":loc},
+                                  curve_name+(" · "+suffix if suffix else ""), columns, preferred)
+                if d:
+                    result.append(replace(d,point_sources=points))
+        if not result:
+            raise ProjectError("所引用的工作簿设备系列已无法核对。")
         return result
 
     @staticmethod
@@ -243,7 +300,8 @@ class ProjectPlots:
         else:
             original = SpeReader().read(item.path)
             ir, wavelength, frames = None, original.wavelength_nm, original.frames
-        reference = {**reference, "sha256": row["sha256"]}
+        from processing.controller_identity import fields
+        reference = {**reference, **fields(item.metadata), "sha256": row["sha256"]}
         result = []
         averaged = reference.get("series") == "mean"
         series_values = [("mean", np.nanmean(frames, axis=0))] if averaged else enumerate(frames, 1)
@@ -257,6 +315,8 @@ class ProjectPlots:
 
     def _processed(self, reference, row):
         record, extra = self.data.processing.load_result(reference["id"])
+        from processing.controller_identity import fields
+        reference = {**reference, **fields(record.metadata)}
         title = f"{row['branch']} · {row['title']}" if row["branch"] else row["title"]
         normalized = record.metadata.get("processing_stage") == "reference_normalized"
         timed = record.metadata.get("processing_stage") in {"time_normalized", "cosmic_time_normalized"}
@@ -296,19 +356,30 @@ class ProjectPlots:
         payload = self.data.analysis.load(reference["id"])
         kind = reference["kind"]
         sets = []
+        from processing.controller_identity import fields,summary_fields,MODEL
+        # Standalone analysis adapters may have a result payload but no project catalog.
+        catalog=getattr(self.data,"catalog",None)
+        provenance = {MODEL:catalog.controller_models().get(reference["id"],"unknown") if catalog is not None else "unknown"}
+
+        if provenance[MODEL]=="ESP301":provenance={MODEL:"none","linked_device_model":"ESP301"}
 
         def add(series, name, columns, preferred, plot_name=None):
-            dataset = _vector_dataset({**reference, "series": str(series)}, name, columns, preferred, plot_name=plot_name)
+            dataset = _vector_dataset({**reference, **provenance, "series": str(series)}, name, columns, preferred, plot_name=plot_name)
             if dataset:
                 sets.append(dataset)
 
         if kind == "chi2":
             for index, record in enumerate(payload["records"]):
+                provenance=fields(getattr(record,"metadata",{}) or {})
                 add(index, record.channel, {"ir": (IR, record.ir_wavenumber_cm),
                       "wavelength": (WAVELENGTH, record.wavelength_nm),
                       "chi2": (CHI2, record.chi2)}, ("ir", "chi2"))
         elif kind == "ellipse":
             for index, fit in enumerate(payload["results"]):
+                inputs=[r for r in payload.get("records",[]) if r.peak_key==fit.peak_key]
+                from processing.controller_identity import guard_curve
+                guard_curve(inputs)
+                provenance=summary_fields(inputs)
                 field = AREA if fit.analysis_metric == "half_peak_area" else PEAK_INTENSITY
                 add(f"scan:{index}", fit.peak_label, {
                     "angle": (ANGLES, fit.analyzer_angles_deg), "mechanical": (MECHANICAL, fit.mechanical_angles_deg),
@@ -350,6 +421,10 @@ class ProjectPlots:
 
         elif kind == "qwp":
             for index, result in enumerate(payload["results"]):
+                inputs=[r for r in [*payload.get("plus",[]),*payload.get("minus",[])] if r.peak_key==result.peak_key]
+                from processing.controller_identity import guard_curve
+                guard_curve(inputs)
+                provenance=summary_fields(inputs)
                 field = AREA if result.analysis_metric == "half_peak_area" else PEAK_INTENSITY
                 add(index, result.peak_label + " · QWP", {
                     "angle": (Field("QWP 角度", "deg", "angle", "QWP Angle"), [-45., 45.]),
@@ -359,6 +434,7 @@ class ProjectPlots:
             fit = payload["result"]
             for record in payload["records"]:
                 channel = record.channel
+                provenance = fields(getattr(record, "metadata", {}) or {})
                 curve = fit.curves.get(channel)
                 if not curve:
                     continue
@@ -411,7 +487,40 @@ class ProjectPlots:
                 invalid.append(f"{layer['label']}：{exc}")
         return result, invalid
 
+    def check_workbook_point_source(self, reference, cache):
+        """Before committing/replaying a locator, guard traced sheets again."""
+        if reference.get("kind") not in {"workbook","external"} or reference.get("scan"):
+            return
+        from processing.excel_series import decode
+        from processing.workbook_point_sources import LAYER, groups, plot_point_traces, aggregate
+        from processing.workbook_profile import profile
+        from processing.controller_identity import MODEL, SERIAL
+        selected=reference.get("series")
+        locator=decode(selected)
+        title=locator[0] if locator else selected
+        if not isinstance(title,str) or not LAYER.fullmatch(title):
+            return
+        token=(reference["kind"],reference.get("id"),reference.get("path"),reference.get("sha256"))
+        if token not in cache:
+            if reference["kind"]=="workbook":
+                path,_=self.data.spectra.workbook_path(reference["id"])
+            else:
+                path=require_file(external(reference["path"]))
+                if sha256_file(path)!=reference.get("sha256"):
+                    raise ProjectError("外部 Excel 已改变，请重新选择文件。")
+            cache[token]=(path, profile(path), {})
+        path,report,traces=cache[token]
+        if title not in traces:
+            traces[title]=plot_point_traces(path,report,title).get(title)
+        trace=traces[title]
+        if trace:
+            selections=groups(trace,legacy=not locator)
+            if locator and not any([[MODEL,g[MODEL]],[SERIAL,g[SERIAL]]] == locator[1]
+                                  for s in selections if (g:=aggregate([trace.points[i] for i in s]))):
+                raise ProjectError("所引用的工作簿设备系列已无法核对。")
+
     def save(self, name, spec, identifier=None):
+        traced_workbooks={}
         for layer in spec["layers"]:
             source = layer["source"]
             if source["kind"] == "external":
@@ -421,10 +530,11 @@ class ProjectPlots:
                 scan_dataset(self.data, source)
             if self.data.catalog.object(source["id"])["kind"] != source["kind"]:
                 raise ProjectError("绘图来源无法匹配到项目中的对象。")
+            self.check_workbook_point_source(source,traced_workbooks)
         return self.plans.save(name, spec, identifier)
 
     def save_template(self, name, spec, identifier=None):
-        appearance_keys = ("font", "font_size", "grid", "minor_grid", "tick_direction", "spine_width",
+        appearance_keys = ("polar_rings", "polar_spokes", "polar_radial_values", "font", "font_size", "grid", "minor_grid", "tick_direction", "spine_width",
                            "tick_length", "tick_width", "top_right", "legend_frame", "builtin_style", "legend", "legend_columns", "legend_size", "legend_visible")
         layer_keys = ("line", "color", "marker", "marker_size", "width")
         appearance = {"visual_only": True,
@@ -436,7 +546,11 @@ class ProjectPlots:
         _, template = self.templates.load(identifier)
         if template.get("visual_only"):
             result = deepcopy(spec)
-            result["settings"].update(template["settings"])
+            values = dict(template["settings"])
+            if result["settings"].get("kind")=="polar":
+                # Old visual templates used Cartesian grid=False. Preserve the user's polar controls.
+                values.pop("grid",None)
+            result["settings"].update(values)
         else:
             # Historical user templates retain their established full-setting semantics.
             result = {"schema": 1, "settings": template["settings"], "layers": deepcopy(spec["layers"])}
@@ -467,6 +581,8 @@ def offset_allowed(settings, layer):
 def paint_series(spec, datasets):
     """Resolve fixed field selections and validate axes without changing source arrays."""
     from dataclasses import asdict
+    from processing.workbook_controllers import COLUMNS
+    identity_keys = (*COLUMNS,"waveplate_serial_numbers")
     result = []
     axes = {key: set() for key in ("x", "left", "right")}
     settings = spec["settings"]
@@ -483,6 +599,12 @@ def paint_series(spec, datasets):
             raise ProjectError(f"图层「{layer['label']}」的坐标字段已不可用。")
         x = dataset.values[x_key]
         y = dataset.values[y_key]
+        # CSV has no separate mask: expose missing points as NaN consistently
+        # to rendering, normalization and portable exports, never edit the source.
+        if np.ma.isMaskedArray(x):
+            x = x.astype(float).filled(np.nan)
+        if np.ma.isMaskedArray(y):
+            y = y.astype(float).filled(np.nan)
         if len(x) != len(y):
             raise ProjectError(f"图层「{layer['label']}」的 X 和 Y 长度不同。")
         xf, yf = dataset.fields[x_key], dataset.fields[y_key]
@@ -491,7 +613,7 @@ def paint_series(spec, datasets):
             raise ProjectError("垂直偏移必须为有限数值。")
         if offset and not offset_allowed(settings, layer):
             raise ProjectError(f"图层「{layer['label']}」的偏移仅适用于直角坐标线性 Y 轴曲线，请先重置偏移。")
-        displayed = np.asarray(y, dtype=float) + offset if offset else y
+        displayed = np.asanyarray(y, dtype=float) + offset if offset else y
         if layer["visible"]:
             if polar and (xf.dimension != "angle" or xf.unit not in {"deg", "rad"} or layer["side"] != "left" or layer["mode"] in {"bars", "arrow"}):
                 raise ProjectError("极坐标需要角度作为 X，并且只使用左侧径向轴。")
@@ -500,7 +622,10 @@ def paint_series(spec, datasets):
             axes[layer["side"]].add((yf.dimension, yf.unit))
         result.append({**{key: layer[key] for key in (*STYLES, "label")},
                        "x": x, "y": displayed, "source_y": y, "y_offset": offset, "x_field": asdict(xf), "y_field": asdict(yf),
-                       "source": dict(layer["source"])})
+                       "source": {**{key: value for key, value in layer["source"].items() if key not in identity_keys},
+                                  **{key: dataset.source[key] for key in identity_keys if key in dataset.source},
+                                  **({"scan": dataset.source["scan"]} if "scan" in dataset.source else {})},
+                       **({"point_sources": dataset.point_sources} if dataset.point_sources else {})})
     normalization = settings.get("polar_normalization", "none")
     if normalization not in {"none", "global", "individual"}:
         raise ProjectError("无法识别极坐标归一化方式。")

@@ -37,6 +37,7 @@ class RegisteredSpe:
     display_name: str
     metadata: dict
     conflicts: tuple[dict, ...]
+    project_experiment: object = None
 
 
 def load_spe_record(
@@ -128,6 +129,7 @@ def load_spe_record(
             raw_frames=frames,
             metadata=metadata,
             conflicts=conflicts,
+            project_experiment=registered.project_experiment if registered else None,
         )
     except Exception as exc:
         # 错误记录仍保留在导入表中，批量任务可以跳过它继续处理。

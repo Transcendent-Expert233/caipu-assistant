@@ -35,6 +35,11 @@ class ProjectContext:
     session_id: str
 
 
+from threading import RLock
+_ACTIVE_LOCK = RLock()
+# One window owns the OS project lease. Worker handles reference that exact identity.
+_ACTIVE_PROJECTS = {}
+
 class DataService:
     def __init__(self, context, repository):
         self.context = context
@@ -131,6 +136,24 @@ class DataService:
         with self._repository.transaction() as sql:
             log(sql, action, summary, category="hardware", level="INFO" if ok else "WARNING")
 
+    def release_boundary(self):
+        """Read-only admission check on the GUI-owned project connection."""
+        from application.project_activity import _running, _structural, _lock
+        from infrastructure.project.spectrum_files import pending_publications, WORK_DIR
+        with _ACTIVE_LOCK, _lock:
+            root = self.context.root
+            if _ACTIVE_PROJECTS.get(root, (None, 0))[1] or _structural.get(root):
+                raise ProjectError("项目工作线程或结构写入尚未结束。")
+            db = self._repository.connection
+            if db.in_transaction or _running(self) or pending_publications(root):
+                raise ProjectError("采集任务、归档或项目写入尚未结束。")
+            from infrastructure.project.files import managed_path
+            from utils.windows_paths import exists_checked
+            if (db.execute("SELECT 1 FROM spectrum_file_receipts LIMIT 1").fetchone() or
+                    db.execute("SELECT 1 FROM pending_asset_writes LIMIT 1").fetchone() or
+                    exists_checked(managed_path(root, WORK_DIR))):
+                raise ProjectError("采集文件事务尚待收尾，请先核查项目。")
+
     def record_operation_error(self, action, summary, details):
         with self._repository.transaction() as sql:
             log(sql, action, summary, category="error", level="ERROR", details={"diagnostic": details})
@@ -188,6 +211,13 @@ class DataService:
         )
 
     def close(self):
+        with _ACTIVE_LOCK:
+            if self._lease is not None and _ACTIVE_PROJECTS.get(self.context.root,[None,0])[1]:
+                raise ProjectError("待活动项目工作线程关闭连接后再关闭项目。")
+            if self._lease is not None: _ACTIVE_PROJECTS.pop(self.context.root,None)
+            elif getattr(self,"_active_worker",False):
+                _ACTIVE_PROJECTS[self.context.root][1]-=1
+                self._active_worker=False
         try:
             self._repository.close()
         finally:
@@ -206,7 +236,7 @@ class ProjectService:
     @classmethod
     def create(cls, path, *, name=None, description="", template_id="public"):
         if template_id != "public":
-            raise ProjectError("新建项目仅支持公开版模板。")
+            raise ProjectError("新建项目请使用通用模板。")
         root = project_path(path)
         lease = ProjectLease(root)
         lease.__enter__()
@@ -216,7 +246,9 @@ class ProjectService:
         except BaseException:
             lease.__exit__()
             raise
-        data._lease = lease
+        with _ACTIVE_LOCK:
+            data._lease = lease
+            _ACTIVE_PROJECTS[data.context.root]=[data.context.project_uuid,0]
         return data
 
     @classmethod
@@ -272,11 +304,27 @@ class ProjectService:
         except BaseException:
             lease.__exit__()
             raise
-        data._lease = lease
+        with _ACTIVE_LOCK:
+            data._lease = lease
+            _ACTIVE_PROJECTS[data.context.root]=[data.context.project_uuid,0]
         return data
 
     @classmethod
-    def _open_locked(cls, root, *, transferable=False, recover_tasks=False, recover_files=True, refresh_spectra=True):
+    def open_active(cls, root, *, expected_uuid=None):
+        """Worker connection under the window's lease; never recover/upgrade a live project."""
+        root=project_path(root)
+        with _ACTIVE_LOCK:
+            owner=_ACTIVE_PROJECTS.get(root)
+            if not owner or (expected_uuid is not None and owner[0]!=expected_uuid):
+                raise ProjectError("活动项目已关闭或切换，请从当前项目重新选择输入。")
+            handle=cls._open_locked(root, active=True, expected_uuid=owner[0],
+                                    recover_files=False,refresh_spectra=False)
+            handle._active_worker=True
+            owner[1]+=1
+            return handle
+
+    @classmethod
+    def _open_locked(cls, root, *, transferable=False, recover_tasks=False, recover_files=True, refresh_spectra=True, active=False, expected_uuid=None):
         if not stat.S_ISDIR(file_info(root).st_mode):
             raise ProjectError(f"请选择项目文件夹：{root}")
         descriptor = cls._read_descriptor(root)
@@ -292,7 +340,15 @@ class ProjectService:
                 require_file(sidecar)
         repository = DataRepository(database, transferable=transferable)
         try:
-            repository.check_and_upgrade(descriptor["project_uuid"])
+            if active:
+                from infrastructure.project.schema import SCHEMA_VERSION, read_version
+                if (read_version(repository.connection) != SCHEMA_VERSION or
+                    repository.project_info()["project_uuid"] != descriptor["project_uuid"] or
+                    (expected_uuid is not None and expected_uuid != descriptor["project_uuid"]) or
+                    repository.connection.execute("PRAGMA journal_mode").fetchone()[0] != "wal"):
+                    raise ProjectError("活动项目的版本、身份或数据库模式已变化，请关闭后重新打开。")
+            else:
+                repository.check_and_upgrade(descriptor["project_uuid"])
             data = cls._data_service(root, repository)
             if recover_files:
                 recover_spectrum_files(root, repository)

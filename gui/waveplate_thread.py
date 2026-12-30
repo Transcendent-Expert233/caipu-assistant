@@ -43,12 +43,14 @@ class KinesisActionThread(QThread):
         self.kinesis_controller = kinesis_controller
         self.action = str(action)
         self.kwargs = dict(kwargs)
+        self.stop_event = threading.Event()
 
     def run(self):
         try:
             if self.action == "home":
                 ok, message = self.kinesis_controller.home(
-                    timeout_seconds=self.kwargs.get("timeout_seconds", 120.0)
+                    timeout_seconds=self.kwargs.get("timeout_seconds", 120.0),
+                    **({"stop":self.stop_event} if getattr(self.kinesis_controller,"is_elliptec", False) is True else {})
                 )
                 position = None
                 if ok:
@@ -63,6 +65,7 @@ class KinesisActionThread(QThread):
                 ok, message = self.kinesis_controller.move_to(
                     self.kwargs["angle_deg"],
                     timeout_seconds=self.kwargs.get("timeout_seconds", 120.0),
+                    **({"stop":self.stop_event} if getattr(self.kinesis_controller,"is_elliptec", False) is True else {})
                 )
                 position = None
                 if ok:
@@ -105,11 +108,11 @@ class StopLinkedAcquisitionThread(QThread):
                 messages.append(str(message))
                 success = success and bool(ok)
             else:
-                messages.append("Kinesis 当前未连接，无需发送运动 STOP")
+                messages.append("所选波片架未连接，无需发送运动 STOP")
         except Exception as exc:
             success = False
             messages.append(
-                f"停止 Kinesis 时发生异常：{type(exc).__name__}: {exc}"
+                f"停止所选波片架时发生异常：{type(exc).__name__}: {exc}"
             )
 
         try:
@@ -388,6 +391,17 @@ class WaveplateScanThread(QThread):
         return result
 
     def run(self):
+        plan = self.project_plan
+        if plan and plan.gate:
+            try:
+                with plan.gate.authorize(plan.token):
+                    self._run_owned()
+            finally:
+                plan.gate.release(plan.token)
+        else:
+            self._run_owned()
+
+    def _run_owned(self):
         if self.project_plan is None:
             self._run_scan()
             return
@@ -402,6 +416,10 @@ class WaveplateScanThread(QThread):
 
     def _run_scan(self, capture=None):
         angles = [float(value) for value in self.request.get("angles", [])]
+        ell = getattr(self.kinesis_controller, "is_elliptec", False) is True
+        identity = {"waveplate_controller_model":"ELL14K" if ell else "PRM1Z8",
+                    "waveplate_controller_backend":"elliptec" if ell else "kinesis",
+                    "waveplate_controller_source":"acquisition_task"}
         total = len(angles)
         folder = Path(self.request["output_directory"])
         experiment_type = int(self.request["experiment_type_number"])
@@ -414,6 +432,7 @@ class WaveplateScanThread(QThread):
         aborted = False
         final_message = ""
         active_backup_map = {}
+        legacy_output_task = None
 
         if not angles:
             self.result_ready.emit(
@@ -431,6 +450,14 @@ class WaveplateScanThread(QThread):
                 final_message = "用户在 Homing 开始前终止了联动采谱"
                 raise RuntimeError(final_message)
 
+            if capture is not None:
+                capture.begin_output(self.lightfield_controller)
+            else:
+                from uuid import uuid4
+                task=str(uuid4())
+                note=self.lightfield_controller.begin_output_session(task)
+                legacy_output_task=task
+                if note:self._log(note)
             self.phase_changed.emit("正在执行联动采谱前 Homing...")
             self._log("开始联动采谱前 Homing...")
             if self._stop_event.is_set():
@@ -438,7 +465,7 @@ class WaveplateScanThread(QThread):
                 final_message = "用户在 Homing 开始前终止了联动采谱"
                 raise RuntimeError(final_message)
             ok, message = self.kinesis_controller.home(
-                timeout_seconds=self.request.get("home_timeout_seconds", 120.0)
+                timeout_seconds=self.request.get("home_timeout_seconds", 120.0), **({"stop":self._stop_event} if ell else {})
             )
             self._log(message)
             if not ok or self._stop_event.is_set():
@@ -450,7 +477,8 @@ class WaveplateScanThread(QThread):
                 home_position = self.kinesis_controller.get_position()
                 self.position_changed.emit(float(home_position))
             except Exception:
-                pass
+                if ell:
+                    raise
 
             if round_mode == "manual":
                 next_round = int(self.request.get("manual_round_start", 1))
@@ -533,10 +561,12 @@ class WaveplateScanThread(QThread):
                     aborted = True
                     final_message = "用户在波片架移动开始前终止了联动采谱"
                     break
+                if capture is not None:
+                    self.lightfield_controller.check_output_idle()
                 ok, move_message = self.kinesis_controller.move_to(
                     angle_deg,
                     timeout_seconds=self.request.get("move_timeout_seconds", 120.0),
-                    preserve_logical_path=True,
+                    **({"stop":self._stop_event} if ell else {"preserve_logical_path":True}),
                 )
                 self._log(move_message)
                 if not ok or self._stop_event.is_set():
@@ -558,10 +588,13 @@ class WaveplateScanThread(QThread):
 
                 actual_angle_source = "device_readback"
                 try:
-                    actual_angle = float(self.kinesis_controller.get_position())
+                    raw_angle = (self.kinesis_controller.read_at(angle_deg) if ell else self.kinesis_controller.get_position())
+                    actual_angle = float(raw_angle) % 360 if ell else float(raw_angle)
                     self.position_changed.emit(actual_angle)
                 except Exception as exc:
-                    actual_angle = None
+                    if ell:
+                        raise
+                    raw_angle = actual_angle = None
                     actual_angle_source = "unavailable"
                     self._log(
                         f"警告：目标角度 {angle_deg:.3f}° 已通过运动到位检查，"
@@ -609,6 +642,7 @@ class WaveplateScanThread(QThread):
                         "target_logical_angle_deg": float(angle_deg),
                         "target_physical_angle_deg": float(angle_deg) % 360.0,
                         "actual_angle_deg": actual_angle,
+                        **identity, "actual_raw_angle_deg": raw_angle,
                         "actual_angle_source": actual_angle_source,
                         "actual_physical_angle_deg": actual_angle,
                         "settling_time_seconds": settle_seconds,
@@ -648,6 +682,9 @@ class WaveplateScanThread(QThread):
                 records.append(
                     {
                         "angle_deg": angle_deg,
+                        **identity, "waveplate_serial_number":str(self.kinesis_controller.serial_number),
+                        "actual_raw_angle_deg":raw_angle, "actual_physical_angle_deg":actual_angle,
+                        "target_logical_angle_deg":float(angle_deg), "target_physical_angle_deg":angle_deg % 360,
                         "actual_angle_deg": actual_angle,
                         "round_number": next_round,
                         "base_name": base_name,
@@ -708,7 +745,7 @@ class WaveplateScanThread(QThread):
                 )
                 self._log(final_message)
 
-        summary = {
+        summary = {**identity,
             "timestamp": utc_local_timestamp(),
             "status": status,
             "message": final_message,
@@ -722,6 +759,15 @@ class WaveplateScanThread(QThread):
             "records": records,
         }
 
+        if capture is not None:
+            capture.finish(summary)
+        elif legacy_output_task is not None:
+            try:
+                notice=self.lightfield_controller.finish_output_session(legacy_output_task)
+            except Exception as exc:
+                notice="手动保存设置尚未恢复，请核对并重试断开："+str(exc)
+            summary["message"]+="；"+notice
+            self._log(notice)
         try:
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             summary_path = unique_output_file(
@@ -737,7 +783,5 @@ class WaveplateScanThread(QThread):
                 f"保存联动任务汇总失败：{type(exc).__name__}: {exc}"
             )
 
-        if capture is not None:
-            capture.finish(summary)
-        self.phase_changed.emit(final_message)
+        self.phase_changed.emit(summary["message"])
         self.result_ready.emit(summary)

@@ -92,9 +92,16 @@ class ProjectWindow(QMainWindow):
         self.task_timer.start(150)
         try:
             self.catalog.initialize()
+            startup_notice=getattr(getattr(self.catalog,"machine",None),"warning","")
             self.refresh_manager()
+            if startup_notice: self.statusBar().showMessage(startup_notice)
+            self._show_machine_warning()
         except (OSError, ValueError, ProjectError) as exc:
             self.statusBar().showMessage(f"无法读取本机项目列表：{exc}")
+
+    def _show_machine_warning(self):
+        warning=getattr(getattr(self.catalog,"machine",None),"warning","")
+        if warning: self.statusBar().showMessage(warning)
 
     @staticmethod
     def _scroll_page(page):
@@ -266,6 +273,8 @@ class ProjectWindow(QMainWindow):
             data.close()
             raise
         self.workspace = workspace
+        if self.device_runtime is not None and getattr(self.device_runtime, "pending_project_message", ""):
+            self.device_runtime.remember_release_boundary(data)
         workspace.return_requested.connect(self._close_workspace)
         workspace.save_requested.connect(self._save)
         self.shell.addWidget(workspace)
@@ -273,7 +282,7 @@ class ProjectWindow(QMainWindow):
         try:
             self.catalog.remember(ProjectEntry(data.context.root, data.context.name, data.context.project_uuid))
         except (OSError, ValueError, ProjectError) as exc:
-            self._error("更新最近项目", exc)
+            self.statusBar().showMessage(f"项目已打开，但最近项目未保存：{exc}")
         known = self.device_runtime.last_experiment if self.device_runtime and self.device_runtime.lightfield.is_connected else None
         expected = data.settings().get("default_lightfield_experiment")
         if known and expected and known != expected:
@@ -285,15 +294,80 @@ class ProjectWindow(QMainWindow):
         if self.device_runtime is None:
             from application.project_devices import DeviceRuntime
             self.device_runtime = DeviceRuntime(self.catalog.machine.load())
+        self._show_machine_warning()
         return self.device_runtime
 
     def _hardware_busy(self):
         return bool(self.workspace and self.workspace.hardware_busy)
 
+    def _release_boundary(self):
+        blocker = self._exit_blocker()
+        if blocker:
+            raise ProjectError(blocker)
+        if self.workspace is not None:
+            if self.workspace.structural_depth:
+                raise ProjectError("项目结构仍在写入。")
+            self.workspace.data.release_boundary()
+
+    def _exit_only_ready(self, record):
+        try:
+            self._release_boundary()
+            return self.device_runtime is not None and self.device_runtime.exit_only_available(record)
+        except Exception:
+            return False
+
+    def _release_warning(self, error):
+        from application.project_devices import release_journal
+        runtime, workspace = self.device_runtime, self.workspace
+        record, outcomes = error.record, error.outcomes
+        safe = error.only_lightfield_failed and self._exit_only_ready(record)
+        boundary = "空闲；归档及项目写入已核查" if safe else "未满足或未证实退出条件"
+        saved, details = release_journal("右上角安全退出", outcomes, record, "未确认释放；保持程序打开", boundary)
+        if workspace is not None:
+            if workspace.home_hardware is not None:
+                workspace.home_hardware.show_incomplete_release(runtime, outcomes)
+            try:
+                workspace.data.record_operation_error("设备释放", str(error), details)
+            except Exception as exc:
+                safe = False
+                details += f"\n项目日志写入失败：{exc}"
+        box = QMessageBox(self)
+        box.setWindowTitle("设备释放未完成")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(str(error))
+        box.setDetailedText(details)
+        leave = None
+        if safe and saved:
+            box.setInformativeText("本次宿主已退出，但这不是硬件释放成功的回执。仅关闭采谱小助手；再次测量前请人工核查实验设备。")
+            leave = box.addButton("确认退出采谱小助手", QMessageBox.ButtonRole.DestructiveRole)
+            theme.style_button(leave, "danger")
+        back = box.addButton("返回程序", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(back)
+        box.setEscapeButton(back)
+        box.exec()
+        if leave is not None and box.clickedButton() is leave:
+            if workspace is not self.workspace or runtime is not self.device_runtime or not self._exit_only_ready(record):
+                self._error("退出程序", "任务、设备或项目状态已改变，已取消退出。")
+                return
+            ok, detail = release_journal("右上角安全退出", outcomes, record, "人工确认仅退出程序；设备释放仍未确认", boundary)
+            if not ok:
+                self._error("保存设备诊断", "未能保存人工处置结果，不退出程序。", detail)
+                return
+            self._exit_only_token = (runtime, workspace, record)
+            self._queue_final_close()
+
     def _release_for_exit(self):
+        self._release_boundary()
         self._exit_state = "releasing"
 
         def released(_messages):
+            from application.project_devices import release_journal
+            # The list only contains devices actually involved in this release.
+            outcomes = {key: (True, str(msg)) for key, label in (("lightfield","LightField"),("kinesis","Kinesis"),("elliptec","ELL14K"),("esp301","ESP301"))
+                        for msg in (_messages if isinstance(_messages, (list, tuple)) else ()) if str(msg).startswith(label + "：")}
+            if outcomes:
+                release_journal("右上角安全退出", outcomes, self.device_runtime.release_info(), "正常释放", "释放前通过任务与归档检查")
             try:
                 if self.workspace is not None:
                     self.workspace.hardware_released()
@@ -324,7 +398,7 @@ class ProjectWindow(QMainWindow):
 
         def checkpoint(progress):
             # The workspace holds the lease. This worker uses its own connection.
-            with ProjectService._open_locked(root) as data:
+            with ProjectService.open_active(root) as data:
                 if data.open_issues:
                     issue = data.open_issues[0]
                     raise ProjectError(f"项目文件需要核查：{issue.relative_path}（{issue.code}）")
@@ -345,12 +419,16 @@ class ProjectWindow(QMainWindow):
     def _close_workspace(self, *, after=None):
         if self.workspace is None:
             return True
-        if self.job is not None or pending_analysis_tasks() or self._hardware_busy():
-            self.statusBar().showMessage("请等待当前任务或设备操作结束后再关闭项目。", 5000)
+        if (self.job is not None or pending_analysis_tasks() or self._hardware_busy()
+                or getattr(getattr(self.device_runtime,"elliptec",None),"fault","") or getattr(getattr(self.device_runtime,"esp301",None),"uncertain","")):
+            self.statusBar().showMessage("请等待设备任务完成；若运动状态未确认，请先在设备页检查并恢复。", 5000)
             return False
         plotting = self.workspace.pages.get("plotting")
         if plotting is not None and plotting.dirty:
             def resume_close():
+                if getattr(self, "_exit_only_token", None) is not None and after is not None:
+                    after()  # recheck the original project before closing it after an async save
+                    return
                 if self._close_workspace(after=after) and after is not None:
                     after()
             if not plotting.confirm_close(resume_close):
@@ -367,6 +445,10 @@ class ProjectWindow(QMainWindow):
         return self._release_workspace()
 
     def _release_workspace(self):
+        # Going home/switching may be necessary for normal journal recovery.
+        # Remember any outstanding evidence BEFORE surrendering this lease.
+        if self.device_runtime is not None:
+            self.device_runtime.remember_release_boundary(self.workspace.data)
         analysis = self.workspace.pages.get("processing")
         if analysis is not None:
             analysis.project_workflow.cancel_pending_view_updates()
@@ -386,6 +468,7 @@ class ProjectWindow(QMainWindow):
         self.setWindowTitle(APP_TITLE)
         try:
             self.refresh_manager()
+            self._show_machine_warning()
         except (OSError, ValueError, ProjectError) as exc:
             self._error("读取最近项目", exc)
         return True
@@ -545,6 +628,19 @@ class ProjectWindow(QMainWindow):
         self.shell.setCurrentWidget(self.info)
 
     def _start_data_job(self, title, action, finished):
+        if title in {"准备项目谱","准备所选项目光谱","校验 Excel 工作簿"}:
+            if self.job is not None or pending_analysis_tasks():
+                self.statusBar().showMessage("请等待当前项目或分析操作结束。",6000);return
+            from gui.spectrum_analysis.analysis_worker import start_analysis_task
+            packet=[]
+            def complete():
+                if packet:
+                    try: finished(packet[0])
+                    except Exception as exc:self._report_job_error(title,exc,traceback.format_exc())
+            start_analysis_task(self, lambda progress: action(lambda message: progress(0,0,message)),
+                                on_result=packet.append, on_finished=complete,
+                                on_error=lambda message: self._error(title,message),task_title=title)
+            return
         if has_running_analysis_tasks() or self._hardware_busy():
             self.statusBar().showMessage("请先等待光谱分析或设备操作结束。", 6000)
             return
@@ -586,6 +682,10 @@ class ProjectWindow(QMainWindow):
             self.progress.hide()
             return
         caption = f"{title} · {message or '进行中'}"
+        if self._hardware_busy() and (workers := pending_analysis_tasks()):
+            worker=workers[0]
+            count,limit,note=worker.feedback
+            caption += f"   |   离线：{worker.task_label} · {note or '进行中'}" + (f" {count}/{limit}" if limit else "")
         self.task_status.setText(caption)
         self.task_status.setToolTip(caption)
         self.progress.setRange(0, max(0, total))
@@ -614,6 +714,10 @@ class ProjectWindow(QMainWindow):
             self._report_job_error(title, exc, traceback.format_exc())
 
     def _report_job_error(self, title, error, details):
+        from application.project_devices import ReleaseIncomplete
+        if title == "释放设备资源" and isinstance(error, ReleaseIncomplete):
+            self._release_warning(error)
+            return
         if self.workspace is not None:
             if title == "释放设备资源" and self.workspace.home_hardware is not None:
                 self.workspace.home_hardware.show_incomplete_release(self.device_runtime)
@@ -660,6 +764,9 @@ class ProjectWindow(QMainWindow):
             self.close()
 
     def _exit_blocker(self):
+        note = getattr(self.device_runtime, "pending_project_message", "")
+        if isinstance(note, str) and note:
+            return note
         if self.job is not None:
             return f"后台任务：{self.job_title}。请等待任务完成。"
         if workers := pending_analysis_tasks():
@@ -669,6 +776,11 @@ class ProjectWindow(QMainWindow):
                 return "设备连接正在进行。请等待连接完成。"
             title, *_ = self.workspace.hardware_feedback()
             return f"设备任务：{title}。请先按 STOP 停止采集，或等待设备操作结束。"
+        fault = getattr(getattr(self.device_runtime,"elliptec",None),"fault","")
+        stage=getattr(getattr(self.device_runtime,"esp301",None),"uncertain","")
+        if stage:return stage+"；请在硬件页核查后恢复。"
+        if fault:
+            return "ELL14K 状态未确认，请检查供电及连接，在硬件页重试断开或释放探测串口。"
         if self.device_runtime is not None and self.device_runtime.busy:
             return "采谱或波片运动正在进行。请先按 STOP 停止采集，或等待运动结束。"
         return ""
@@ -684,11 +796,12 @@ class ProjectWindow(QMainWindow):
             try:
                 blocker = self._exit_blocker()
             except Exception:
-                blocker, uncertain = "", True
+                blocker = "无法核验当前设备或任务状态，请检查后再试。"
             if blocker:
                 ExitDialog(self, blocked=blocker).exec()
                 return
             if state == "idle":
+                self._exit_only_token = None
                 runtime = self.device_runtime
                 if runtime is None:
                     lightfield, kinesis = False, False
@@ -697,15 +810,32 @@ class ProjectWindow(QMainWindow):
                     kinesis = device_status(lambda: runtime._device_active("kinesis"))
                     if uncertain:
                         lightfield = kinesis = None
-                if ExitDialog(self, lightfield, kinesis).exec() != QDialog.DialogCode.Accepted:
+                esp301=(device_status(lambda: runtime._device_active("esp301")) if runtime and getattr(runtime,"esp301",None) else False)
+                elliptec = (device_status(lambda: runtime._device_active("elliptec")) if runtime and getattr(runtime,"elliptec",None) else False)
+                from hardware.lightfield_service import pending_release_details
+                release_details = pending_release_details(getattr(runtime, "lightfield", None))
+                exit_options = {"lightfield_release_pending": True} if release_details else {}
+                if esp301 is not False:exit_options["esp301"]=esp301
+                if ExitDialog(self, lightfield, kinesis, elliptec=elliptec, **exit_options).exec() != QDialog.DialogCode.Accepted:
                     return
-                if runtime is not None and (lightfield is not False or kinesis is not False):
+                if runtime is not None and (lightfield is not False or kinesis is not False or elliptec is not False or esp301 is not False):
                     self._release_for_exit()
                     return
 
+            token = getattr(self, "_exit_only_token", None) if state == "authorized" else None
+            if token is not None:
+                runtime, workspace, record = token
+                if runtime is not self.device_runtime or workspace is not self.workspace or not self._exit_only_ready(record):
+                    self._exit_only_token = None
+                    self._error("退出程序", "设备或项目状态未能重新确认，已取消退出。")
+                    return
             self._exit_state = "closing"
             if self._close_workspace(after=self._queue_final_close):
                 if self.device_runtime is not None:
+                    if token is not None:
+                        # Only the owning service thread retires local references; never call the dead SDK.
+                        self.device_runtime.lightfield.retire_exited_session(record)
+                        self._exit_only_token = None
                     self.device_runtime.shutdown()
                     self.device_runtime = None
                 event.accept()

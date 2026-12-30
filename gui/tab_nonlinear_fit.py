@@ -75,7 +75,7 @@ from gui.widgets.table_layout import (
 from gui.widgets.no_wheel_spinbox import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox
 from processing.axis_conversion import ir_wavenumber_to_sfg_wavelength
 from processing.excel_io import load_records_from_excel
-from processing.experiment_type import record_experiment_type_number
+from processing.experiment_type import experiment_selection_key, record_experiment_type_number
 from processing.nonlinear_fit import (
     Chi2ChannelRecord,
     FitResult,
@@ -589,7 +589,7 @@ class NonlinearFitTab(QWidget):
         layout = QVBoxLayout(group)
         actions = QHBoxLayout()
         self.add_peak_button = QPushButton("添加振子")
-        style_auxiliary_action_button(self.add_peak_button)
+        style_primary_action_button(self.add_peak_button)
         self.remove_peak_button = QPushButton("删除所选振子")
         self.link_all_centers_check = QCheckBox("所有偏振共享振子峰位")
         self.link_all_gammas_check = QCheckBox("所有偏振共享振子 HWHM")
@@ -1620,11 +1620,11 @@ class NonlinearFitTab(QWidget):
 
     def _set_spectrum_experiment_types(self, type_numbers):
         if self._professional_job_token is not None:return
-        selected_types = {int(value) for value in (type_numbers or set())}
+        selected_types = set(type_numbers or ())
         self._updating_ui = True
         try:
             for row, record in enumerate(self.spectrum_records):
-                checked = record_experiment_type_number(record) in selected_types
+                checked = experiment_selection_key(record) in selected_types
                 item = self.spectrum_table.item(row, 0)
                 if item is not None:
                     item.setCheckState(
@@ -2032,11 +2032,11 @@ class NonlinearFitTab(QWidget):
 
     def _set_fit_experiment_types(self, type_numbers):
         if self._professional_job_token is not None:return
-        selected_types = {int(value) for value in (type_numbers or set())}
+        selected_types = set(type_numbers or ())
         self._updating_ui = True
         try:
             for row, record in enumerate(self.fit_records):
-                checked = record_experiment_type_number(record) in selected_types
+                checked = experiment_selection_key(record) in selected_types
                 item = self.fit_data_table.item(row, 0)
                 if item is not None:
                     item.setCheckState(

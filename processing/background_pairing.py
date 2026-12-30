@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-from processing.experiment_type import record_experiment_type_number
+from processing.experiment_type import record_experiment_type_number, verified_experiment
 
 SEQUENCE_HINT = "支持 3、1-5、(1,13,3)（首项,末项,公差），以及 1-3,(7,16,3),20。单个背景共享，多个按输入顺序对应，留空不扣除。"
 
@@ -171,8 +171,15 @@ def _experiment_conflict(record):
         return True
     if any(getattr(c,"field","") in fields for c in getattr(record,"conflicts",[])):
         return True
+    identity=verified_experiment(record)
+    if identity and metadata.get("sidecar_identity_mismatch"): return True
+    if identity and metadata.get("round_number") not in (None,"") and identity.round_number is not None:
+        try:
+            if float(metadata["round_number"])!=identity.round_number:return True
+        except (ValueError,TypeError,OverflowError):return True
     prefixes = []
-    for value in (record.display_name, Path(record.source_path).stem if Path(record.source_path).suffix.lower() == ".spe" else ""):
+    names = (record.display_name, Path(identity.original).stem) if identity else (record.display_name, Path(record.source_path).stem if Path(record.source_path).suffix.lower() == ".spe" else "")
+    for value in names:
         match = re.match(r"^\s*(\d{1,3})-(\d{1,3})(?:-|$)", str(value))
         if match:
             prefixes.append(tuple(map(int,match.groups())))
@@ -180,7 +187,7 @@ def _experiment_conflict(record):
         return True
     for number, round_number in prefixes:
         for key, expected in (("experiment_type_number",number),("round_number",round_number)):
-            value = metadata.get(key)
+            value = (identity.source_number if key=="experiment_type_number" else identity.round_number) if identity else metadata.get(key)
             if value not in (None, ""):
                 try:
                     if float(value) != expected:
@@ -252,6 +259,11 @@ def _sidecar_identity_warning(record):
 
 
 def _group(record):
+    identity=verified_experiment(record)
+    if identity:
+        # Distinguish independently imported original groups even after target renumbering.
+        origin=(identity.source_number,identity.source_name.casefold(),identity.origin_directory)
+        return identity.key, origin
     number = record_experiment_type_number(record)
     name = str((record.metadata or {}).get("experiment_type_name") or "").strip().casefold()
     return (number, name) if number is not None or name else None
@@ -317,7 +329,7 @@ def suggest_rules(entries):
         if g and g[0] is not None and g[1] and not _experiment_conflict(r):
             known_names.setdefault(g[0], set()).add(g[1])
     for n,r in entries.items():
-        if _experiment_conflict(r):
+        if _experiment_conflict(r) or _sidecar_identity_warning(r):
             notes.append(f"序号 {n}：实验类型或轮次信息冲突，未参与自动建议。")
             continue
         g = _group(r)
@@ -347,6 +359,22 @@ def suggest_rules(entries):
                 trailing = {}
             for n in experiments:
                 compatible = [b for b in candidates if not _parameter_differences(entries[n], entries[b])]
+                from .position_identity import linked_model, position_match
+                if linked_model(entries[n].metadata)=="ESP301":
+                    primary=entries[n].metadata
+                    pos=[b for b in compatible if position_match(primary,entries[b].metadata) and
+                         not any(primary.get(k) and entries[b].metadata.get(k) and str(primary[k]).strip().casefold()!=str(entries[b].metadata[k]).strip().casefold() for k in ("sample","polarization"))]
+                    if group is None or len(pos)!=1:
+                        notes.append(f"实验谱 {n} 的 {kind} 同位置候选未唯一核实，可人工选择或共用背景。")
+                        continue
+                    compatible=pos
+                else:
+                    compatible=[b for b in compatible if linked_model(entries[b].metadata)!="ESP301"]
+                if verified_experiment(entries[n]):
+                    rounds=[_round_number(entries[b]) for b in compatible]
+                    if len(rounds)!=len(set(rounds)):
+                        notes.append(f"实验谱 {n} 的 {kind} 原轮次重复，无法确认独立来源，请手动指定。")
+                        continue
                 exact = [b for b in compatible if _signature(entries[n]) and _signature(entries[n]) == _signature(entries[b])]
                 by_parameters = [b for b in compatible if _same_experiment_parameters(entries[n],entries[b])]
                 if len(exact)==1 and (not by_parameters or exact[0] in by_parameters):
@@ -357,6 +385,9 @@ def suggest_rules(entries):
                     parameter_match = next(b for b in by_parameters if b in exact)
                     selected[n,kind] = (parameter_match,"同名候选与实验参数唯一匹配（待确认）")
                 elif len(exact)>1:
+                    if verified_experiment(entries[n]) and len({_round_number(entries[b]) for b in exact}) != len(exact):
+                        notes.append(f"实验谱 {n} 的 {kind} 候选原轮次重复，请手动指定。")
+                        continue
                     round_match = _nearest_following_round_candidate(n, exact, entries)
                     if round_match is not None:
                         selected[n,kind] = (round_match,"同名候选按后续实验轮次消歧（待确认）")

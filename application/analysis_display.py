@@ -31,6 +31,7 @@ def describe(record, catalog=None, cache=None):
 
 def source_fields(datum):
     ref=reference(datum)
-    return {"workbook":str(datum.workbook_path) if not ref.get("processing") else "",
+    from processing.controller_identity import fields
+    return {**fields(datum.metadata),"workbook":str(datum.workbook_path) if not ref.get("processing") else "",
             "source_category":("区间寻峰结果" if ref.get("processing") else "寻峰工作簿"),
             "source_version":ref.get("processing") or ref.get("workbook") or ""}

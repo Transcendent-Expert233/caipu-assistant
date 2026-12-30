@@ -17,6 +17,10 @@ def require_usable(c,row):
     for path,digest in refs:
         if sha256_file(managed_path(c.data.context.root,path))!=digest:raise ProjectError("实际资产内容已变化，未变更回收状态。")
 def move(c,key,restore=False):
+    from application.project_activity import structure
+    with structure(c.data): return _move(c,key,restore)
+
+def _move(c,key,restore=False):
     with c.database.transaction() as sql:
         row=c.object(key);require_usable(c,row)
         if restore:

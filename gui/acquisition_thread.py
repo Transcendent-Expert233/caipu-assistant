@@ -41,7 +41,15 @@ class NumberedAcquisitionThread(QThread):
 
     def run(self):
         if self.project_plan is not None:
-            self._run_project()
+            plan = self.project_plan
+            if plan.gate:
+                try:
+                    with plan.gate.authorize(plan.token):
+                        self._run_project()
+                finally:
+                    plan.gate.release(plan.token)
+            else:
+                self._run_project()
             return
         output_folder = Path(self.request["output_directory"])
         base_name = str(self.request["base_name"])
@@ -209,6 +217,7 @@ class NumberedAcquisitionThread(QThread):
 
         try:
             with ProjectCaptureRun(self.project_plan, log=self._log, report_record=self.project_record.emit) as capture:
+                capture.begin_output(self.lightfield_controller)
                 result = capture.acquire(self.lightfield_controller, self.request, stop_event=self.project_stop)
                 capture.finish(result)
         except Exception as exc:

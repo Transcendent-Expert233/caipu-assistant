@@ -70,6 +70,14 @@ def configure_matplotlib_chinese() -> str | None:
                 continue
 
     if selected:
+        # A generic 'sans-serif' entry resolves to *one* font in an Agg
+        # Text run, not every font listed under rcParams["font.sans-serif"].
+        # Keep an explicit custom family first; expand only the generic default.
+        families = matplotlib.rcParams["font.family"]
+        if "sans-serif" in families:
+            expanded = [item for family in families for item in
+                        ((selected, "DejaVu Sans") if family == "sans-serif" else (family,))]
+            matplotlib.rcParams["font.family"] = list(dict.fromkeys(expanded))
         existing = list(matplotlib.rcParams.get("font.sans-serif", []))
         matplotlib.rcParams["font.sans-serif"] = [
             selected,

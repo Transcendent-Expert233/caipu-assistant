@@ -74,6 +74,8 @@ def infer_experiment_type_number(
 def record_experiment_type_number(record) -> int | None:
     """返回分析记录对应的实验类型编号。"""
 
+    verified=verified_experiment(record)
+    if verified: return verified.number
     source_path = getattr(record, "source_path", None)
     if not source_path:
         source_path = getattr(record, "source_file", None)
@@ -118,3 +120,31 @@ def record_experiment_identity(record, configured_names=None) -> str:
         break
     parts = ([str(number)] if number is not None else []) + ([name] if name else []) + ([f"第{round_number:02d}轮"] if round_number is not None else [])
     return " · ".join(parts) or "未识别"
+
+# Only instantiated from a joined project database row, never from an Excel/JSON field.
+from dataclasses import dataclass
+@dataclass(frozen=True)
+class ProjectExperiment:
+    project: str
+    experiment: str
+    number: int
+    name: str
+    source_number: object
+    source_name: str
+    original: str
+    origin_directory: str
+    round_number: object
+
+    @property
+    def key(self):
+        return self.project,self.experiment
+
+
+def verified_experiment(record):
+    value=getattr(record,"project_experiment",None)
+    return value if isinstance(value,ProjectExperiment) else None
+
+
+def experiment_selection_key(record):
+    verified=verified_experiment(record)
+    return verified.key if verified else record_experiment_type_number(record)

@@ -37,6 +37,8 @@ def style_layer(layer, key, index):
 def apply_builtin(spec, key):
     result = deepcopy(spec)
     _, appearance, _, _, _ = PRESETS[key]
+    if result["settings"].get("kind")=="polar":
+        appearance = {k:v for k,v in appearance.items() if k!="grid"}
     result["settings"].update(appearance)
     result["settings"]["builtin_style"] = key
     for index, layer in enumerate(result["layers"]):

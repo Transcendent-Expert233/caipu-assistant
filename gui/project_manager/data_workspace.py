@@ -212,12 +212,12 @@ class ProjectDataWorkspace(QWidget):
                 self._notify("正在读取项目数据…")
 
         def work(progress=None):
-            with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as data:
+            with ProjectService.open_active(root) as data:
                 return data.spectra.experiments(), explorer_snapshot(data)
 
         def ready(result):
             nonlocal stale
-            if revision != self._revision():
+            if revision != self._revision() and not getattr(self.data,"structure_busy",lambda:False)():
                 stale = True
                 return
             self.experiment_rows, snapshot = result
@@ -265,10 +265,18 @@ class ProjectDataWorkspace(QWidget):
         self.explorer.message.setText(text)
         self.explorer.message.setVisible(bool(text))
 
+    def _structure_blocked(self):
+        if getattr(self.data,"structure_busy",lambda:False)():
+            self._notify("采谱或项目操作正在进行；可查看与分析已归档数据，暂不能改变项目结构。")
+            return True
+        return False
+
     def _run(self, title, action, finished=None):
+        reading = title in {"准备所选项目光谱","校验 Excel 工作簿"}
+        if not reading and self._structure_blocked(): return
         root = self.data.context.root
         def work(progress):
-            with ProjectService._open_locked(root) as current:
+            with ProjectService.open_active(root) as current:
                 result = action(current.spectra, progress)
                 return result, current.open_issues
         def done(result):
@@ -280,6 +288,10 @@ class ProjectDataWorkspace(QWidget):
         self.run_job(title, work, done)
 
     def _refresh(self):
+        if getattr(self.data,"structure_busy",lambda:False)():
+            self.reload()
+            self._notify("已刷新当前正式归档记录；正在采集的点尚未纳入。")
+            return
         self._run("刷新文件状态", lambda service, progress: service.refresh())
 
     def _full_check(self):
@@ -293,6 +305,7 @@ class ProjectDataWorkspace(QWidget):
         self._notify(f"完整文件校验发现 {len(issues)} 项需核查。可在项目总览查看受影响的文件。")
 
     def _add_experiment(self):
+        if self._structure_blocked(): return
         dialog = ImportTarget(self, self.experiment_rows, for_import=False)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -307,16 +320,26 @@ class ProjectDataWorkspace(QWidget):
             QMessageBox.information(self, "实验文件夹", "\n".join(warnings))
 
     def _import_files(self):
+        if self._structure_blocked(): return
         files, _ = get_open_file_names(self, "选择 SPE 文件", "", "SPE (*.spe *.SPE)")
         if files:
             self._import(files, folder_mode=False)
 
     def _import_folders(self):
+        if self._structure_blocked(): return
         folders = get_existing_directories(self, "选择包含 SPE 的一个或多个文件夹")
         if folders:
             self._import_batch_folders(folders, recursive=False)
 
     def _import_batch_folders(self, selected=None, *, recursive=True):
+        if self._structure_blocked(): return
+        scope=getattr(self,"structure_scope",None)
+        if scope: scope.structural_depth+=1
+        try: return self._batch_impl(selected,recursive=recursive)
+        finally:
+            if scope: scope.structural_depth-=1
+
+    def _batch_impl(self, selected=None, *, recursive=True):
         from threading import Event
         from PySide6.QtWidgets import QListWidget, QProgressDialog
         from gui.spectrum_analysis.analysis_worker import start_analysis_task
@@ -395,7 +418,7 @@ class ProjectDataWorkspace(QWidget):
                 nonlocal done
                 done += 1
                 progress(done, total, f"{done}/{total} · {message}")
-            with ProjectService._open_locked(root) as current:
+            with ProjectService.open_active(root) as current:
                 return run_batch(current.spectra, plan, shared, duplicates, same, file_progress, cancel=cancel, history=history)
 
         result, cancelled = run_stage("批量登记光谱…", import_work)
@@ -470,6 +493,7 @@ class ProjectDataWorkspace(QWidget):
         return rows[0]
 
     def _resolve_missing(self):
+        if self._structure_blocked(): return
         row = self._one()
         if row is None:
             return
@@ -508,6 +532,7 @@ class ProjectDataWorkspace(QWidget):
                   lambda path: self._notify(f"已导出 {len(ids)} 条光谱：{path}"))
 
     def reidentify(self,row):
+        if self._structure_blocked(): return
         key=row["id"]
         def confirm(info):
             if ask_yes_no(self,"重新识别数据类型",f'识别结果：{info["label"]}。'+("；".join(info["evidence"]) or "未找到专业分析证据。")+"\n仅更新这份工作簿的目录类别和摘要？"):
@@ -515,6 +540,7 @@ class ProjectDataWorkspace(QWidget):
         self._run("检查原工作簿",lambda s,_:s.reidentify(key),confirm)
 
     def _remove(self, *, windows=False):
+        if self._structure_blocked(): return
         from application.catalog_recycle import dependencies,move
         from gui.spectrum_analysis.analysis_worker import has_running_analysis_tasks
         workspace=self.window()
@@ -565,6 +591,7 @@ class ProjectDataWorkspace(QWidget):
         self._run(title, work, report)
 
     def _restore(self):
+        if self._structure_blocked(): return
         row = self._one()
         if row is None or row["status"] == "available":
             return
@@ -577,6 +604,7 @@ class ProjectDataWorkspace(QWidget):
         self._run("校验并恢复 SPE", lambda service, progress: service.restore(row["spectrum_id"], source))
 
     def _rebind(self):
+        if self._structure_blocked(): return
         key = self.explorer.experiment_key()
         if key is None:
             QMessageBox.information(self, "关联实验目录", "请选择一个实验类型。")
@@ -586,6 +614,7 @@ class ProjectDataWorkspace(QWidget):
             self._run("重新关联实验目录", lambda service, progress: service.rebind_experiment(key, folder))
 
     def _archive(self):
+        if self._structure_blocked(): return
         key = self.explorer.experiment_key()
         row = next((item for item in self.experiment_rows if item["experiment_type_id"] == key), None)
         if row is None:
@@ -604,16 +633,19 @@ class ProjectDataWorkspace(QWidget):
         if not ids or not self.explorer.compatibility()["process"][0]:
             QMessageBox.information(self, "项目 SPE", "请勾选要处理的可用光谱。")
             return
-        self._run("准备所选项目光谱", lambda service, progress: service.analysis_inputs(ids),
+        self._run("准备所选项目光谱", lambda service, progress: service.analysis_inputs(ids, refresh=False),
                   self._deliver_spectra)
 
     def _deliver_spectra(self, inputs):
         from gui.widgets.nir_confirmation import confirm_nir
+        if any(i.metadata.get("partial_acquisition_at_selection") for i in inputs):
+            self._notify("采集尚未结束；此次仅使用当前选定的已归档光谱，不含后续角度。")
         selection = confirm_nir(self, inputs, self.data.settings()["nir_wavelength_nm"])
         if selection is not None:
             self.spectra_requested.emit(inputs, selection)
 
     def _import_excel(self):
+        if self._structure_blocked(): return
         files, _ = get_open_file_names(self, "选择旧版 Excel 工作簿", "", "Excel (*.xlsx *.xlsm *.xls)")
         if not files:
             return
@@ -675,6 +707,7 @@ class ProjectDataWorkspace(QWidget):
             self._run("导入旧版 Excel", work, report)
 
     def assign_workbook(self, row):
+        if self._structure_blocked(): return
         from PySide6.QtWidgets import QListWidget, QListWidgetItem
         from gui.widgets.dialog_buttons import ChineseDialogButtonBox as QDialogButtonBox
 

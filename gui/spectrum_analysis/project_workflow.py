@@ -33,7 +33,7 @@ STATUS = {"new": "进行中", "running": "处理中", "succeeded": "已保存", 
           "partial": "部分完成", "failed": "失败", "aborted": "中断", "excluded": "已排除",
           "skipped": "已跳过", "queued": "待处理"}
 def _load_branch(root, branch_id, step=None, selected_version=None, progress=None):
-    with ProjectService._open_locked(root, recover_files=False) as data:
+    with ProjectService.open_active(root) as data:
         processing = data.processing
         branch = processing.branch(branch_id)
         selection = loads(branch["raw_selection_json"])
@@ -123,6 +123,12 @@ class ProjectWorkflow(QWidget):
 
         for page in (tab.background_page, tab.reference_page):
             button = QPushButton("添加项目背景谱" if page is tab.background_page else "选择项目参考谱")
+            if page is tab.reference_page:
+                style_primary_action_button(button)
+                page.reference_row.layout().addWidget(button)
+                button.setToolTip("从本项目任一批次选择一条参考谱（除数），不替换已勾选的样品。")
+                button.clicked.connect(partial(self.add_auxiliary, page))
+                continue
             from gui.widgets.button_styles import style_workflow_end_button
             style_workflow_end_button(button)
             from PySide6.QtWidgets import QGroupBox
@@ -891,7 +897,15 @@ class ProjectWorkflow(QWidget):
         from gui.project_manager.data_workspace import select_processing_spectra
         from .project_runs import load_workbook_spectrum, materialize_workbook_inputs
 
-        rows = select_processing_spectra(self, self.data, single=True)
+        stage = "raw"
+        if page is self.tab.reference_page:
+            stages = {processing_stage(r) for r in page.sample_list.checked_records()}
+            if stages == {"cosmic_time_normalized"}:
+                stage = "time_normalized"
+            elif len(stages) == 1 and stages <= {"time_normalized", "background_corrected", "smoothed", "cosmic_cleaned"}:
+                stage = next(iter(stages))
+        # An empty preferred_ids keeps other batches and historical branches visible.
+        rows = select_processing_spectra(self, self.data, single=True, preferred=stage)
         if len(rows) != 1:
             return
         selected = rows[0]

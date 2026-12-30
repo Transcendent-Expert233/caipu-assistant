@@ -163,7 +163,28 @@ class NumberedAcquisitionTab(QWidget):
         layout = self.scroll_content.layout()
         layout.insertWidget(layout.indexOf(self.preview_group) + 1, self.project_records)
 
+    def _lock_form(self, acquiring):
+        """Acquisition inputs lock as before; archived preview controls stay live."""
+        if self.project is None:
+            self.scroll_content.setEnabled(not acquiring)
+            return
+        if acquiring:
+            if getattr(self, "_locked_form", None) is not None:return
+            layout=self.scroll_content.layout()
+            self._locked_form=[]
+            for i in range(layout.count()):
+                widget=layout.itemAt(i).widget()
+                if widget is not None and widget is not self.project_records and widget.isEnabled():
+                    widget.setEnabled(False)
+                    self._locked_form.append(widget)
+        else:
+            for widget in getattr(self, "_locked_form", None) or []:widget.setEnabled(True)
+            self._locked_form=None
+
     project_mode = "numbered"
+    def _configure_request(self,request):pass
+    def _make_thread(self, request, plan):
+        return NumberedAcquisitionThread(self.lightfield_controller,request,parent=self,project_plan=plan)
 
     def _add_hardware_notice(self, layout):
         if self.project is None:
@@ -416,6 +437,10 @@ class NumberedAcquisitionTab(QWidget):
         self.start_button = QPushButton("开始采谱")
         style_primary_action_button(self.start_button)
         decorate(self.start_button, "record")
+        # Match the actual acquisition action row, not unrelated red exit buttons.
+        action_height = max(self.start_button.minimumHeight(), self.stop_button.minimumHeight())
+        self.start_button.setFixedHeight(action_height)
+        self.stop_button.setFixedHeight(action_height)
 
 
         self.progress_bar = QProgressBar()
@@ -429,27 +454,29 @@ class NumberedAcquisitionTab(QWidget):
     # 布局
     # ================================================================
 
+    def _add_acquisition_header(self, outer_layout, title_text, description):
+        title = QLabel(title_text)
+        theme.heading(title)
+        subtitle = QLabel(description)
+        subtitle.setWordWrap(True)
+        titles = QVBoxLayout()
+        titles.addWidget(title)
+        titles.addWidget(subtitle)
+        outer_layout.addLayout(titles)
+        add_left_aligned_action_row(
+            outer_layout, [self.start_button, self.stop_button], spacing=8, top_margin=0
+        )
+        self._add_hardware_notice(outer_layout)
+
+    page_title = "普通采谱"
+    page_description = "设置 LightField 采谱参数、双编号和文件名后执行一次采谱。"
+
     def _build_ui(self):
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(8, 8, 8, 8)
         outer_layout.setSpacing(8)
 
-        header_layout = QHBoxLayout()
-        title_layout = QVBoxLayout()
-        title = QLabel("普通采谱")
-        theme.heading(title)
-        subtitle = QLabel(
-            "设置 LightField 采谱参数、双编号和文件名后执行一次采谱。"
-        )
-        title_layout.addWidget(title)
-        title_layout.addWidget(subtitle)
-        header_layout.addLayout(title_layout)
-        outer_layout.addLayout(header_layout)
-        add_left_aligned_action_row(
-            outer_layout, [self.start_button, self.stop_button], spacing=8, top_margin=0
-        )
-
-        self._add_hardware_notice(outer_layout)
+        self._add_acquisition_header(outer_layout, self.page_title, self.page_description)
 
         status_layout = QHBoxLayout()
         status_layout.addWidget(self.connection_status)
@@ -2020,6 +2047,9 @@ class NumberedAcquisitionTab(QWidget):
             ),
         }
 
+    def _initial_target_name(self,experiment,round_number,suffix):
+        return build_numbered_base_name(experiment,round_number,suffix)
+
     def start_acquisition(self):
         # is_acquiring 综合 UI 与线程运行状态，确保一次采谱事务完整结束后再启动下一次。
         if self.is_acquiring:
@@ -2030,7 +2060,7 @@ class NumberedAcquisitionTab(QWidget):
             QMessageBox.warning(
                 self,
                 "其他采谱任务正在运行",
-                "电动波片架联动采谱正在运行，不能同时开始普通采谱。",
+                "其他硬件任务正在运行，不能同时开始采谱。",
             )
             return
 
@@ -2099,11 +2129,7 @@ class NumberedAcquisitionTab(QWidget):
         except (ValueError, OSError, RuntimeError) as exc:
             QMessageBox.warning(self, "无法计算采集编号", str(exc))
             return
-        base_name = build_numbered_base_name(
-            experiment_type,
-            round_number,
-            suffix,
-        )
+        base_name = self._initial_target_name(experiment_type,round_number,suffix)
 
         path_problems = validate_output_path(folder, base_name)
         if path_problems:
@@ -2162,14 +2188,10 @@ class NumberedAcquisitionTab(QWidget):
 
         plan = None
         try:
+            self._configure_request(request)
             if self.project is not None:
                 plan = self.project.prepare(folder, request, self.project_mode)
-            self.acquisition_thread = NumberedAcquisitionThread(
-                self.lightfield_controller,
-                request,
-                parent=self,
-                project_plan=plan,
-            )
+            self.acquisition_thread = self._make_thread(request,plan)
             if plan is not None:
                 self.acquisition_thread.project_record.connect(self.project_records.update_record)
             self.acquisition_thread.log_message.connect(self.log_panel.append)
@@ -2198,7 +2220,7 @@ class NumberedAcquisitionTab(QWidget):
 
     def _set_acquiring_state(self, acquiring):
         self._is_acquiring = bool(acquiring)
-        self.scroll_content.setEnabled(not acquiring)
+        self._lock_form(acquiring)
         self.progress_bar.setVisible(acquiring)
         self.stop_button.setEnabled(acquiring)
         self.start_button.setEnabled(
@@ -2215,7 +2237,9 @@ class NumberedAcquisitionTab(QWidget):
         message = str(result.get("message", ""))
         self.log_panel.append(message)
 
-        if status == "success":
+        if status == "success" and result.get("output_restored") is False:
+            QMessageBox.warning(self, "采谱已保存，手动保存设置待恢复", message)
+        elif status == "success":
             QMessageBox.information(self, "采谱完成", message)
         elif status == "aborted":
             QMessageBox.warning(

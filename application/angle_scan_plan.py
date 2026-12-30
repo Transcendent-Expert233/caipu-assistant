@@ -100,6 +100,9 @@ def plan_curves(records, angles, *, mode, identities, group_names, metric, label
     """Plan on already loaded lightweight peak metadata, never resolving files or sorting points."""
     if mode not in {"merge", "affiliation", "custom"}:
         raise ValueError("无法识别曲线生成方式。")
+    from processing.controller_identity import model,guard_curve
+    models_here={model(r.metadata) for r in records}
+    split=len(models_here & {"PRM1Z8","ELL14K"})>1
     plans, skipped = {}, []
     for i, (r, angle, identity, group) in enumerate(zip(records, angles, identities, group_names, strict=True)):
         try:
@@ -111,7 +114,7 @@ def plan_curves(records, angles, *, mode, identities, group_names, metric, label
             continue
         grouping = () if mode == "merge" else identity if mode == "affiliation" else group
         g=(peak_groups or {}).get(r.peak_key)
-        key = (("user:"+g["id"],None,None) if g else r.peak_key, basis_of(r), grouping, scale_key(r, i))
+        key = (("user:"+g["id"],None,None) if g else r.peak_key, basis_of(r), grouping, (scale_key(r, i), model(r.metadata)) if split else scale_key(r, i))
         plan = plans.setdefault(key, PlannedCurve(key))
         plan.rows.append(i)
         plan.angles.append(angle)
@@ -122,6 +125,10 @@ def plan_curves(records, angles, *, mode, identities, group_names, metric, label
         fallback = labels.get(next(iter(exps)), "") if len(exps) == 1 else ""
         g=(peak_groups or {}).get(members[0].peak_key)
         p.name = g["name"] if g else common_name(members, fallback)
+        if split:
+            p.name += " · "+model(members[0].metadata)
+            p.warnings.append("不同波片架机械角基准可能不同，已按来源分开")
+        p.warnings.extend(guard_curve(members))
         windows=list(dict.fromkeys(r.peak_key for r in members))
         if len(windows)>1:
             bounds=[sorted((k[1],k[2])) for k in windows if k[1] is not None and k[2] is not None]
@@ -156,7 +163,7 @@ def plan_curves(records, angles, *, mode, identities, group_names, metric, label
     counts = Counter(p.name for p in plans.values())
     for n,p in enumerate(plans.values(), 1):
         if counts[p.name]>1:
-            peak, basis, grouping, _ = p.key
+            peak, basis, grouping, *_ = p.key
             group=(peak_groups or {}).get(records[p.rows[0]].peak_key)
             descr = group["name"] if group else str(peak[0] or "Peak")
             if peak[1] is not None and peak[2] is not None:

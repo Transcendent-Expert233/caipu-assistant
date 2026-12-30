@@ -2,12 +2,12 @@
 
 import sys
 import time
-import gc
 from pathlib import Path
 import re
 import threading
 
 from utils.safety_checks import acquisition_watchdog_seconds
+from hardware.lightfield_release import HostWitness, pending_ipc_message, shutdown_pipe_ended
 
 
 class LightFieldController:
@@ -30,9 +30,19 @@ class LightFieldController:
         self.FrameCombinationMethod = None
         self.ShutterTimingMode = None
 
+        # An unresolved Dispose belongs to this Automation instance, not a GUI page.
+        self.pending_release_message = ""
+        self._host_witness = None
+        self._shutdown_pipe_detail = ""
+        self._dispose_error = ""
+        self._terminal_release_stage = ""
+        self._before_release_idle = False
+        self._retry_experiment = None
+        self.release_record = {}
         self._grating_raw_lookup = {}
 
         # 普通采谱状态。Stop 按钮会通过这些状态与采谱线程协同。
+        self._output_session = None
         self._state_lock = threading.RLock()
         self._acquisition_running = False
         self._stop_requested = False
@@ -85,6 +95,8 @@ class LightFieldController:
     def connect(self, lightfield_root):
         if self.is_connected:
             return True, "LightField 已经连接，无需重复连接"
+        if self.auto is not None or self.pending_release_message:
+            return False, "上次 LightField 释放未确认。请先重试「断开 LightField」；不要重新创建 Automation。"
 
         ok, message = self.validate_installation(lightfield_root)
         if not ok:
@@ -94,13 +106,11 @@ class LightFieldController:
         addin_views = root / "AddInViews"
 
         try:
-            import clr
+            from hardware.clr_diagnostics import load_bridge
+            clr = load_bridge()
         except Exception as exc:
-            return (
-                False,
-                "无法导入 pythonnet 的 clr 模块。请先运行：pip install pythonnet。"
-                f"原始错误：{type(exc).__name__}: {exc}"
-            )
+            from hardware.clr_diagnostics import explain
+            return False, explain(exc)
 
         try:
             root_str = str(root)
@@ -134,7 +144,9 @@ class LightFieldController:
             self.FrameCombinationMethod = FrameCombinationMethod
             self.ShutterTimingMode = ShutterTimingMode
 
+            before = HostWitness.before_connect()
             self.auto = Automation(True, List[String]())
+            self._host_witness = HostWitness.bind(before, root, self.auto)
             self.application = self.auto.LightFieldApplication
             self.experiment = self.application.Experiment
             self.root_path = root
@@ -143,8 +155,9 @@ class LightFieldController:
             return True, "LightField 连接成功"
 
         except Exception as exc:
-            self.disconnect()
-            return False, f"LightField 连接失败：{type(exc).__name__}: {exc}"
+            message = f"LightField 连接失败：{type(exc).__name__}: {exc}"
+            released, release_message = self.disconnect()
+            return False, message if released else message + "\n" + release_message
 
     @property
     def is_acquiring(self):
@@ -152,45 +165,189 @@ class LightFieldController:
             return bool(self._acquisition_running)
 
     def disconnect(self):
+        """Release this Automation on its owning thread; a no-op is not a receipt."""
+        witness = self._host_witness
+        was_attached = self.auto is not None
+        record = self.release_record = {
+            "stage": "preflight", "state": "blocked", "host": "unknown",
+            "idle_before_dispose": self._before_release_idle, "output": "no_lease",
+            "acquiring": self.is_acquiring, "identity": "未取得唯一、可核验的本次宿主句柄",
+        }
+        if witness is not None:
+            record["identity"] = ("已绑定创建时进程句柄，身份已核验"
+                                  if getattr(witness, "role_verified", False) is True
+                                  else "候选句柄在连接时绑定，角色尚未核验")
+            pid = getattr(witness, "pid", None)
+            record["pid"] = pid if type(pid) is int else None
+        def observe(timeout=0):
+            if witness is not None:
+                try:
+                    state = witness.status(timeout)
+                    record["host"] = state if state in ("running", "clean", "abnormal") else "unknown"
+                    code = getattr(witness, "exit_code", None)
+                    record["exit_code"] = code if type(code) is int else None
+                    note = getattr(witness, "observation", "")
+                    if isinstance(note, str):
+                        record["observation"] = note
+                    if getattr(witness, "role_verified", False) is True:
+                        record["identity"] = "已核验本次会话的原进程句柄"
+                except Exception as exc:
+                    record["observation"] = f"观察失败：{type(exc).__name__}"
+            return record["host"]
+
+        def held(state):
+            record["error"] = self._dispose_error
+            record["stage"] = self._terminal_release_stage or ("Shutdown/IPC" if self._shutdown_pipe_detail else "Automation.Dispose")
+            if state in ("clean", "abnormal"):
+                record["state"] = "exited_unconfirmed"
+                msg = ("本次 LightField 宿主异常退出" if state == "abnormal" else "本次 LightField 宿主已退出")
+                msg += "，但未能确认设备资源正常释放。请检查实验设备状态；本连接不可再用于采集。"
+            elif self._shutdown_pipe_detail:
+                msg = pending_ipc_message("LightField 关闭回复中断。", state)
+            else:
+                brief = self._dispose_error.splitlines()[0][:200]
+                msg = f"{brief}。未确认设备正常释放，请核查本次实例；请勿启动新采集。"
+            if self._terminal_release_stage.startswith("preflight"):
+                msg += " 未能确认采集空闲或保存设置已恢复；本次连接不可再用于采集，不能授权仅退出程序。"
+            self.pending_release_message = msg
+            return False, msg
+
         if self.is_acquiring:
             return False, "LightField 正在采谱，不能直接释放。请先按 STOP 并等待采谱停止。"
 
-        messages = []
+        def inactive(stage, message, error=None, *, disposed=False):
+            # An external/manual Run alone is not a failed connection. Only retire
+            # availability when the original process or the local SDK proves it is dead.
+            state = observe()
+            diagnostic = message
+            if error is not None:
+                import traceback
+                diagnostic += "\n" + "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            if not disposed:
+                try:
+                    disposed = getattr(self.auto, "IsDisposed", None) is True
+                except Exception:
+                    disposed = False
+            if disposed or state in ("clean", "abnormal"):
+                self.is_connected = False
+                self.experiment = self.application = self._retry_experiment = None
+                self._before_release_idle = record["idle_before_dispose"] = False
+                self._terminal_release_stage = stage
+                self._dispose_error = diagnostic
+                return held(state)
+            record.update(stage=stage, error=diagnostic)
+            return False, message
 
-        if self.auto is not None:
+        if self._output_session is not None:
+            record["output"] = "pending"
+        if self._terminal_release_stage:
+            return held(observe())
+        if was_attached and self.is_connected:
             try:
-                self.auto.Dispose()
-                messages.append("LightField Automation 已 Dispose")
+                already_disposed = getattr(self.auto, "IsDisposed", None) is True
+            except Exception:
+                already_disposed = False
+            if already_disposed:
+                return inactive("preflight_disposed", "LightField 代理在空闲核查前已失效，未获当前空闲回执。", disposed=True)
+        restored = ""
+        if self._output_session is not None:
+            record["output"] = "pending"
+            try:
+                restored = self.finish_output_session(self._output_session.task) + "；"
+                record["output"] = "restored"
             except Exception as exc:
-                return False, f"LightField Dispose 失败，请重试安全退出：{type(exc).__name__}: {exc}"
-
-        try:
-            import System
-            System.GC.Collect()
-            System.GC.WaitForPendingFinalizers()
-            System.GC.Collect()
-            messages.append(".NET GC 已执行")
-        except Exception:
-            pass
-
-        gc.collect()
-        time.sleep(0.5)
-
-        self.auto = None
-        self.application = None
-        self.experiment = None
+                return inactive("preflight_restore", f"尚未恢复 LightField 保存设置，不释放会话：{exc}", exc)
+        if self.is_connected:
+            try:
+                self.check_output_idle()
+            except Exception as exc:
+                return inactive("preflight_idle", f"无法安全断开 LightField，未释放当前会话：{exc}", exc)
+            self._before_release_idle = record["idle_before_dispose"] = True
+            self._retry_experiment = self.experiment
         self.is_connected = False
-        self.FrameCombinationMethod = None
-        self.ShutterTimingMode = None
+        self.experiment = self.application = None
+        self.CameraSettings = self.ExperimentSettings = self.SpectrometerSettings = None
+        self.FrameCombinationMethod = self.ShutterTimingMode = None
+        self._grating_raw_lookup.clear()
+        self.root_path = None
 
+        confirmed_exit = False
+        if was_attached:
+            if self._dispose_error:
+                state = observe()
+                if self._shutdown_pipe_detail:
+                    if state != "clean":
+                        return held(state)
+                    confirmed_exit = True
+                else:
+                    # The supplied SDK sets IsDisposed before remote shutdown. Only an
+                    # explicitly usable local proxy may retry a recoverable failure.
+                    if state in ("clean", "abnormal"):
+                        return held(state)
+                    try:
+                        usable = self.auto.IsDisposed is False
+                    except Exception:
+                        usable = False
+                    if not usable:
+                        return held(state)
+                    if self._retry_experiment is not None:
+                        from hardware.lightfield_output import require_idle
+                        try:
+                            require_idle(self._retry_experiment)
+                        except Exception as exc:
+                            record["stage"] = "retry_idle"
+                            return False, f"未能再次确认采集空闲，不重试释放：{exc}"
+            if not confirmed_exit:
+                try:
+                    if witness is not None:
+                        witness.before_dispose()
+                    if getattr(self.auto, "IsDisposed", None) is True:
+                        self._dispose_error = "LightField 代理在本次释放请求前已失效，未收到本次释放回执"
+                        return held(observe())
+                    self.auto.Dispose()
+                    # Closed can win after the last local IsDisposed read. A nominal
+                    # return cannot override contradictory evidence from the pinned handle.
+                    if observe(180) == "abnormal":
+                        self._terminal_release_stage = "sdk_return_conflicts_with_host_exit"
+                        self._dispose_error = "Dispose 已返回，但同一本次宿主以非零状态退出；不能认定已收到正常释放回执。"
+                        return held("abnormal")
+                except Exception as exc:
+                    self._dispose_error = f"LightField Automation.Dispose 未确认成功：{type(exc).__name__}: {exc}"
+                    stack = str(getattr(exc, "StackTrace", "") or "")
+                    if stack and stack not in self._dispose_error:
+                        self._dispose_error += "\n" + stack
+                    broken = shutdown_pipe_ended(exc)
+                    self._shutdown_pipe_detail = self._dispose_error if broken else ""
+                    state = observe(180 if broken else 0)
+                    confirmed_exit = broken and state == "clean"
+                    if not confirmed_exit:
+                        return held(state)
+            self.auto = None
+        if self._dispose_error:
+            record["error"] = self._dispose_error
+        if witness is not None:
+            witness.close()
+            self._host_witness = None
+        self._terminal_release_stage = self._shutdown_pipe_detail = self._dispose_error = self.pending_release_message = ""
+        self._retry_experiment = None
+        self._before_release_idle = False
         with self._state_lock:
-            self._acquisition_running = False
             self._stop_requested = False
+        record.update(state="released", stage="matched_exit_0" if confirmed_exit else
+                      "sdk_returned" if was_attached else "not_connected")
+        if confirmed_exit:
+            return True, restored + "LightField 关闭回复中断；已由 Windows 确认本次宿主正常退出，本地连接已释放。"
+        return True, restored + ("LightField Automation 已 Dispose" if was_attached else "LightField 当前未连接，无需释放")
 
-        if not messages:
-            return True, "LightField 当前未连接，无需释放"
-
-        return True, "；".join(messages)
+    def retire_exited_session(self, record):
+        if (record is not self.release_record or record.get("state") != "exited_unconfirmed" or
+                record.get("idle_before_dispose") is not True or
+                self.is_connected or self.is_acquiring or self._output_session is not None or
+                self._host_witness is None or self._host_witness.status() not in ("clean", "abnormal")):
+            raise RuntimeError("本次宿主退出证据已失效，不清理会话。")
+        self._host_witness.close()
+        self._host_witness = self.auto = self._retry_experiment = None
+        # Preserve the warning: retirement is never a new-connection authorization.
 
     def get_saved_experiments(self):
         if not self.is_connected or self.experiment is None:
@@ -211,6 +368,8 @@ class LightFieldController:
         if experiment_name == "":
             return False, "实验名为空，无法加载"
 
+        if self._output_session is not None:
+            return False, "LightField 保存设置待恢复；请先重试断开或采集以恢复原设置。"
         self._grating_raw_lookup.clear()
         try:
             self.experiment.Load(experiment_name)
@@ -468,6 +627,7 @@ class LightFieldController:
                 if not self.experiment.Exists(setting):
                     continue
 
+                self.check_output_idle()
                 self.experiment.SetValue(setting, value)
 
                 try:
@@ -490,57 +650,41 @@ class LightFieldController:
 
         return True, f"当前实验未提供 {label}，已跳过"
 
+    def begin_output_session(self, task):
+        from hardware.lightfield_output import OutputSession
+        if not self.is_connected or self.experiment is None:
+            raise RuntimeError("LightField 尚未连接。")
+        note = ""
+        if self._output_session is not None:
+            if not self._output_session.pending:
+                raise RuntimeError("前一任务尚未结束。")
+            note = self.finish_output_session(self._output_session.task)
+        self._output_session = OutputSession(self,task)
+        return " ".join(filter(None,(note,self._output_session.notice)))
+
+    def check_output_idle(self):
+        from hardware.lightfield_output import require_idle
+        require_idle(self.experiment)
+
+    def remember_output_stage(self, task, stage, created_parent):
+        if self._output_session is None or self._output_session.task != task:
+            raise RuntimeError("采集暂存授权已失效。")
+        self._output_session.remember_stage(stage,created_parent)
+
+    def finish_output_session(self, task):
+        session=self._output_session
+        if session is None or session.task != task:
+            raise RuntimeError("采集输出设置不属于本次任务。")
+        message=session.restore(self)
+        self._output_session=None
+        return message
+
     def _configure_output_file(self, directory, base_name):
-        from System import Boolean, String
+        if self._output_session is not None:
+            self._output_session.set(self,directory,base_name)
+            return True, ["已核对本次任务的暂存保存设置。"]
 
-        output_dir = Path(directory)
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        messages = []
-
-        ok, message = self._set_first_existing_setting(
-            self.ExperimentSettings,
-            ["FileNameGenerationDirectory"],
-            String(str(output_dir)),
-            "保存目录",
-            required=True,
-        )
-        messages.append(message)
-        if not ok:
-            return False, messages
-
-        ok, message = self._set_first_existing_setting(
-            self.ExperimentSettings,
-            [
-                "FileNameGenerationBaseFileName",
-                "FileNameGenerationFileName",
-            ],
-            String(str(base_name)),
-            "文件基础名",
-            required=True,
-        )
-        messages.append(message)
-        if not ok:
-            return False, messages
-
-        # 文件编号、日期和时间由本程序统一生成，LightField 使用提交的基础文件名。
-        optional_boolean_settings = [
-            ("FileNameGenerationAttachDate", False, "附加日期"),
-            ("FileNameGenerationAttachTime", False, "附加时间"),
-            ("FileNameGenerationAttachIncrement", False, "附加递增编号"),
-        ]
-
-        for setting_name, setting_value, label in optional_boolean_settings:
-            ok, message = self._set_first_existing_setting(
-                self.ExperimentSettings,
-                [setting_name],
-                Boolean(setting_value),
-                label,
-                required=False,
-            )
-            messages.append(message)
-
-        return True, messages
+        raise RuntimeError("尚未记录 LightField 输出设置，拒绝修改。")
 
     def _configure_shutter(self, shutter_mode):
         mode_key = str(shutter_mode).strip().lower().replace(" ", "")
@@ -649,8 +793,7 @@ class LightFieldController:
         if not self.is_connected or self.experiment is None:
             return False, ["LightField 尚未连接"]
 
-        if self._safe_bool_property(self.experiment, "IsRunning", False):
-            return False, ["LightField 当前正在采集，不能重复配置新采谱"]
+        self.check_output_idle()
 
         def log(message):
             if log_callback is not None:
@@ -692,7 +835,30 @@ class LightFieldController:
 
         return True, all_messages
 
-    def acquire_numbered_spectrum(self, request, log_callback=None):
+    def acquire_numbered_spectrum(self,request,log_callback=None):
+        # Legacy non-project workspace also snapshots once for a single capture.
+        standalone = (self._output_session is None or self._output_session.pending) and not request.get("project_output_task")
+        if not standalone:
+            return self._acquire_one(request,log_callback)
+        from uuid import uuid4
+        task=str(uuid4())
+        try:
+            note=self.begin_output_session(task)
+            if note and log_callback: log_callback(note)
+        except Exception as exc:
+            return {"status":"error","message":str(exc),"actual_file":""}
+        try:
+            result=self._acquire_one(request,log_callback)
+        finally:
+            try:
+                note=self.finish_output_session(task)
+            except Exception as exc:
+                note="手动保存设置尚未恢复，请核对并重试断开："+str(exc)
+            if log_callback: log_callback(note)
+        result["message"]+="；"+note
+        return result
+
+    def _acquire_one(self, request, log_callback=None):
         """
         配置并执行一次普通编号采谱。
 
@@ -732,10 +898,48 @@ class LightFieldController:
         def stop_pending():
             return self._stop_requested or (stop_event is not None and stop_event.is_set())
 
+        own_event_window = threading.Event()
+        unexpected_event = threading.Event()
         completed_event = None
         completed_handler = None
+        first_file_identity = []
+        event_lock=threading.Lock()
+        callback_closed = False
+        def assert_owned():
+            if unexpected_event.is_set():
+                raise RuntimeError("检测到额外的完成事件，原文件留待核查，不作为本次输出。")
+            if stop_pending():
+                raise InterruptedError("任务已请求停止，文件未认领。")
 
         try:
+            if self._output_session is not None and self._output_session.pending:
+                raise RuntimeError("上次任务的输出设置尚待恢复；请在 LightField 空闲后重试。")
+            if request.get("project_output_task") is not None and (self._output_session is None
+                    or self._output_session.task != request["project_output_task"] or self._output_session.pending):
+                raise RuntimeError("本次采集的输出授权已失效。")
+            self.check_output_idle()
+            from System.Threading import AutoResetEvent
+            completed_event = AutoResetEvent(False)
+            def on_experiment_completed(_sender, _event_args):
+                with event_lock:
+                    # Unsubscribe cannot recall an already dispatched .NET delegate.
+                    if callback_closed:
+                        return
+                    if not own_event_window.is_set():
+                        unexpected_event.set()
+                        return
+                    own_event_window.clear()
+                    if request.get("project_output_task"):
+                        # No SDK calls on the vendor callback thread. Record the
+                        # earliest observable inode if the writer already created it.
+                        try:
+                            st=expected_path.stat()
+                            first_file_identity.append((st.st_dev,st.st_ino))
+                        except OSError:
+                            pass  # The vendor may not have materialised the SPE yet.
+                    completed_event.Set()
+            completed_handler = on_experiment_completed
+            self.experiment.ExperimentCompleted += completed_handler
             ok, messages = self.configure_numbered_acquisition(
                 request,
                 log_callback=log_callback,
@@ -759,30 +963,19 @@ class LightFieldController:
                     "actual_file": "",
                 }
 
-            from System.Threading import AutoResetEvent
-
-            completed_event = AutoResetEvent(False)
-
-            def on_experiment_completed(_sender, _event_args):
-                try:
-                    completed_event.Set()
-                except Exception:
-                    pass
-
-            completed_handler = on_experiment_completed
-            self.experiment.ExperimentCompleted += completed_handler
-
-            if self._safe_bool_property(self.experiment, "IsRunning", False):
-                return {
-                    "status": "error",
-                    "message": "LightField 已经处于采集状态，拒绝重复发送 Acquire",
-                    "actual_file": "",
-                }
-
             log(f"开始采谱：{request['base_name']}.spe")
+            if self._output_session is not None:
+                self._output_session.confirm(self,expected_path.parent,request["base_name"])
+            self.check_output_idle()
+            if unexpected_event.is_set() or expected_path.exists():
+                raise RuntimeError("发现未归属的完成事件或已有输出文件；拒绝发送 Acquire。")
+            if stop_pending():
+                return {"status":"aborted","message":"采集启动前已停止","actual_file":""}
+            own_event_window.set()
             self.experiment.Acquire()
 
             acquire_sent_at = time.time()
+            wait_started = time.monotonic()
             watchdog_timeout = acquisition_watchdog_seconds(request)
             watchdog_deadline = acquire_sent_at + watchdog_timeout
             log(
@@ -802,22 +995,38 @@ class LightFieldController:
                         stopped = bool(stop_pending())
                     break
 
-                running_now = self._safe_bool_property(
-                    self.experiment,
-                    "IsRunning",
-                    False,
-                )
+                running_now = self.experiment.IsRunning
+                if not isinstance(running_now,bool):
+                    raise RuntimeError("无法确认 LightField 当前是否运行；不发送 STOP，不接收文件。")
                 seen_running = seen_running or running_now
 
                 with self._state_lock:
                     stopped = bool(stop_pending())
+
+                # IsRunning is a remote SDK read. A callback can arrive after the
+                # timed wait returns and before this read returns idle. Arbitrate
+                # with the callback itself, not two independent stale observations.
+                # Do not extend the ownership window once idle ends the attempt:
+                # a later global completion could belong to a new manual Run.
+                idle_terminal = (not running_now and
+                    (seen_running or (time.monotonic() - wait_started) > 5.0))
+                with event_lock:
+                    if completed_event.WaitOne(0):
+                        completed_by_event = True
+                    elif idle_terminal:
+                        callback_closed = True
+                        own_event_window.clear()
+                        ended_without_event = True
+                if completed_by_event or ended_without_event:
+                    stopped = bool(stop_pending())
+                    break
 
                 if not stopped and time.time() > watchdog_deadline:
                     timeout_message = (
                         "LightField 采谱超过预期安全等待时间，可能处于卡死/未结束状态。"
                         f"已等待约 {watchdog_timeout / 60.0:.1f} 分钟。"
                     )
-                    if running_now:
+                    if running_now and own_event_window.is_set():
                         stop_ok, stop_message = self._invoke_experiment_stop()
                         log(stop_message)
                         timeout_message += (
@@ -835,7 +1044,7 @@ class LightFieldController:
 
                 # STOP 的 .NET 调用由当前采谱线程执行，使 Automation 对象保持单线程访问。
                 # QThread 直接访问同一个 LightField Automation 对象。
-                if stopped and running_now and not stop_command_sent:
+                if stopped and running_now and own_event_window.is_set() and not stop_command_sent:
                     stop_ok, stop_message = self._invoke_experiment_stop()
                     log(stop_message)
                     stop_command_sent = True
@@ -844,13 +1053,6 @@ class LightFieldController:
 
                 if stopped and not running_now:
                     break
-
-                # 某些极短采谱可能在下一次轮询前已经结束；如果没有收到事件，
-                # 文件存在性作为完成状态的补充判据，为等待循环提供确定的退出条件。
-                if not stopped and not running_now:
-                    if seen_running or (time.time() - acquire_sent_at) > 5.0:
-                        ended_without_event = True
-                        break
 
             if stopped:
                 actual_file = self._find_recent_output_file(
@@ -879,16 +1081,23 @@ class LightFieldController:
             if completed_by_event:
                 log("已收到 LightField ExperimentCompleted 事件")
             elif ended_without_event:
-                log(
-                    "未收到 ExperimentCompleted 事件，但 LightField 已停止运行；"
-                    "将通过实际 SPE 文件判断本次采谱结果。"
-                )
-
-            actual_file = self._find_recent_output_file(
-                expected_path,
-                acquisition_started_at,
-                wait_seconds=15.0,
-            )
+                meta = request.get("metadata") or {}
+                point = ""
+                if meta.get("sequence_index") is not None:
+                    point = (f"第 {meta['sequence_index']}/{meta.get('sequence_total', '?')} 个点，"
+                             f"目标 {meta.get('target_logical_angle_deg', '?')}°；")
+                duration = time.monotonic() - wait_started
+                observed = "观察到运行后转为空闲" if seen_running else "未观察到运行状态"
+                return {"status":"error", "actual_file":"",
+                        "message": (f"未收到本次 ExperimentCompleted，未将文件登记为本次采集"
+                                    f"（{point}已等待 {duration:.1f} 秒；{observed}）。")}
+            self.check_output_idle()
+            if unexpected_event.is_set():
+                raise RuntimeError("发现无法归属的额外完成事件；不登记文件。")
+            if self._output_session is not None:
+                self._output_session.confirm(self,expected_path.parent,request["base_name"])
+            actual_file = self._find_recent_output_file(expected_path,acquisition_started_at,wait_seconds=15.0,
+                                                       exact=self._output_session is not None)
 
             if actual_file is None:
                 return {
@@ -900,11 +1109,34 @@ class LightFieldController:
                     "actual_file": "",
                 }
 
+            self.check_output_idle()
+            if unexpected_event.is_set():
+                raise RuntimeError("保存文件期间发生其他完成事件，暂不登记文件。")
+            if request.get("project_output_task"):
+                from uuid import uuid4
+                from hardware.lightfield_claim import fingerprint, claim
+                if list(expected_path.parent.glob("*.spe")) != [expected_path]:
+                    raise RuntimeError("暂存目录有多个 SPE，不能判定本次输出；待人工核查。")
+                before=fingerprint(actual_file)
+                if first_file_identity and before[0][:2] != first_file_identity[0]:
+                    raise RuntimeError("完成事件对应的 SPE 已被替换；原文件留待核查。")
+                self._output_session.confirm(self,expected_path.parent,request["base_name"])
+                assert_owned()
+                # Stop selecting capture.spe before committing its identity. Manual
+                # Run after this point uses a different basename, not the asset.
+                parked="manual-pending-"+uuid4().hex
+                self._output_session.set(self,expected_path.parent,parked,parking=True,guard=assert_owned)
+                self._output_session.confirm(self,expected_path.parent,parked,parking=True)
+                assert_owned()
+                actual_file=claim(actual_file,before,assert_owned)
             return {
                 "status": "success",
                 "message": f"采谱完成：{actual_file.name}",
-                "actual_file": str(actual_file),
+                "actual_file": str(actual_file), "lightfield_output_name":expected_path.name,
             }
+
+        except InterruptedError as exc:
+            return {"status":"aborted","message":str(exc),"actual_file":""}
 
         except Exception as exc:
             return {
@@ -914,6 +1146,10 @@ class LightFieldController:
             }
 
         finally:
+            # Synchronize with any handler still doing its read-only file stat
+            # before disposing its wait handle; do not call the SDK under this lock.
+            with event_lock:
+                callback_closed = True
             if completed_handler is not None:
                 try:
                     self.experiment.ExperimentCompleted -= completed_handler
@@ -935,6 +1171,7 @@ class LightFieldController:
         expected_path,
         acquisition_started_at,
         wait_seconds=10.0,
+        exact=False,
     ):
         expected_path = Path(expected_path)
         deadline = time.time() + float(wait_seconds)
@@ -943,6 +1180,8 @@ class LightFieldController:
             if expected_path.exists():
                 return expected_path
 
+            if exact:
+                time.sleep(.1); continue
             candidates = []
             try:
                 candidates = list(

@@ -7,6 +7,7 @@ from .widgets import local_time
 
 ACQUISITION_MODES = {
     "numbered": "普通采谱",
+    "esp301":"ESP301 电动位移台联动采谱",
     "waveplate": "PRM1Z8 电动波片架联动采谱",
     "legacy_import": "导入采集记录",
 }

@@ -1,4 +1,4 @@
-# Python 3.12 x64 source runtime. PySide6 Essentials includes the Qt Widgets used here.
+# Windows x64 source runtime. PySide6 Essentials includes the Qt Widgets used here.
 PySide6-Essentials>=6.8,<7
 numpy>=2.0,<3
 scipy>=1.14,<2

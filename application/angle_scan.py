@@ -36,6 +36,8 @@ def convert_angles(mechanical, settings):
 def scan_reference(records, angles, settings, metric, name):
     if not records or len(records) != len(angles):
         raise ProjectError("没有完整的角度扫描记录。")
+    from processing.controller_identity import guard_curve,fields
+    guard_curve(records,confirmed=settings.get("confirmed_controller_serials"),require_confirmation=True)
     sources = [deepcopy(record.metadata["analysis_source"]) for record in records]
     from application.angle_scan_plan import scale
     from processing.scan_basis import encode
@@ -47,7 +49,7 @@ def scan_reference(records, angles, settings, metric, name):
             "peak": list(records[0].peak_key),
             "metadata": [{key: record.metadata.get(key) for key in
                           ("experiment_type_number", "round_number", "actual_angle_deg", "target_angle_deg", "actual_angle_source")}
-                         | {"waveplate_type": record.waveplate_type, "source_file": record.source_file,
+                         | fields(record.metadata) | {"waveplate_type": record.waveplate_type, "source_file": record.source_file,
                             "name": record.display_name} for record in records]}
     return {"kind": "peak" if first.get("processing") else "workbook",
             "id": first.get("processing") or first["workbook"],
@@ -89,8 +91,13 @@ def _plot_field(label, unit, dim, english):
 def scan_dataset(data, reference, records=None):
     from application.project_plots import Dataset, Field, MECHANICAL
     scan = reference["scan"]
+    if scan.get("kind")=="position":
+        from .position_scan import dataset
+        return dataset(data,reference,records)
     if records is None:
         records = data.analysis.resolve_sources(scan["sources"], "peak")
+    from processing.controller_identity import fields, guard_curve, summary_fields
+    guard_curve(records,confirmed=scan["settings"].get("confirmed_controller_serials"),require_confirmation=True)
     expected=scan.get("original_peaks")
     if expected is None:expected=[scan["peak"]]*len(records)
     if (expected!=[list(r.peak_key) for r in records] or len(scan["sources"])!=len(records) or
@@ -131,6 +138,21 @@ def scan_dataset(data, reference, records=None):
     field = scan_value_field(metric, actual)
     angle = _plot_field(angle.label, angle.unit, angle.dimension,
                         "Mechanical Angle" if scan["settings"]["mode"] == "mechanical" else "Equivalent Analyzer Angle")
-    return Dataset(deepcopy(reference), scan["name"], {"angle": angle, "mechanical": MECHANICAL, "value": field},
+    source = deepcopy(reference)
+    source.update(summary_fields(records))
+    from processing.workbook_point_sources import aggregate
+    from processing.workbook_controllers import controller_cells
+    points=tuple({"point_index":index,
+                  "source_version":r.get("processing") or r.get("workbook"),
+                  "locator":deepcopy(r["locator"]), **controller_cells(item.metadata)}
+                 for index,(r,item) in enumerate(zip(scan["sources"],records,strict=True),1))
+    source.update(aggregate(points))
+    # Origin here is the verified project's actual records, not a workbook guess.
+    source["waveplate_controller_source"]="input_records"
+    metadata = source["scan"].get("metadata") or [{} for _ in records]
+    if len(metadata) != len(records):
+        metadata = [{} for _ in records]
+    source["scan"]["metadata"] = [{**m, **fields(r.metadata)} for m, r in zip(metadata, records)]
+    return Dataset(source, scan["name"], {"angle": angle, "mechanical": MECHANICAL, "value": field},
                    {"angle": converted, "mechanical": mechanical, "value": values}, ("angle", "value"),
-                   intensity_scale=encode(actual))
+                   intensity_scale=encode(actual), point_sources=points)

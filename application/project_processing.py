@@ -205,7 +205,7 @@ class ProjectProcessing:
     def raw_records(self, ids, confirmed_nir=None, *, manual_nir=None):
         return [load_spe_record(item.path, manual_nir if manual_nir is not None else confirmed_nir,
                                 manual_override=manual_nir is not None, registered=item)
-                for item in self.data.spectra.analysis_inputs(ids)]
+                for item in self.data.spectra.analysis_inputs(ids, refresh=False)]
 
     def reference(self, record):
         metadata = record.metadata
@@ -271,6 +271,10 @@ class ProjectProcessing:
         source = (managed_path(self.root, details["relative_source"]) if details["relative_source"]
                   else Path(details["display_name"]).name)
         metadata = details["metadata"]
+        from processing.controller_identity import needs_identity_projection, inherit_primary_identity
+        if row["spectrum_id"] and needs_identity_projection(metadata):
+            raw = self.data.spectra.records.spectrum(row["spectrum_id"])
+            inherit_primary_identity(metadata, self.data.spectra.project_metadata(raw))
         metadata["project_uuid"] = self.data.context.project_uuid
         metadata["project_result_id"] = version
         metadata["spe_path"] = str(source)
@@ -278,8 +282,19 @@ class ProjectProcessing:
         metadata["sidecar_json_path"] = str(managed_path(self.root, sidecar)) if sidecar else ""
         record = SpectrumRecord(source_path=Path(source), display_name=details["display_name"], metadata=metadata,
                                 conflicts=[MetadataConflict(**item) for item in details["conflicts"]], **arrays)
+        if row["spectrum_id"]:
+            raw=self.data.spectra.records.spectrum(row["spectrum_id"])
+            ident=self.data.spectra.project_experiment(raw)
+            record.project_experiment=ident
+            # Read-time projection leaves the archived NPZ, SQLite JSON and parameters untouched.
+            metadata.update(experiment_type_number=ident.number, experiment_type_name=ident.name,
+                            project_experiment_type_id=ident.experiment, source_experiment_type_number=ident.source_number,
+                            source_experiment_type_name=ident.source_name)
         extra = details["extra"]
         for peak in extra.get("rows", []):
+            if (peak.get("file") in {details["display_name"], Path(source).name, Path(source).stem}
+                    and (not peak.get("processing_stage") or peak["processing_stage"]==metadata.get("processing_stage"))):
+                inherit_primary_identity(peak, metadata)
             peak["source_file"] = str(source)
         return record, extra
 

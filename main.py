@@ -114,10 +114,10 @@ def main():
         window = MainWindow(config_manager)
     else:
         from gui.project_manager.window import ProjectWindow
+
         from utils.app_paths import app_config_path
         from utils.config_manager import ConfigManager
         from utils.tag_manager import TagManager
-
         # 程序可编辑配置与项目设置、本机设备配置分开；不迁移其他版本的文件。
         if not disk(app_config_path("app_config.json")).exists():
             ConfigManager()

@@ -87,7 +87,7 @@ from processing.axis_conversion import (
     ir_limits_to_display_limits,
     spectrum_display_axis,
 )
-from processing.excel_io import export_records_to_excel, load_records_from_excel
+from processing.excel_io import export_records_to_excel, load_spectrum_workbooks
 from processing.plot_export import export_record_plots
 from processing.plot_style import configure_matplotlib_chinese
 from processing.spectrum_smoothing import smooth_spectrum
@@ -99,22 +99,6 @@ _METHOD_LABELS = {
     "fft": "FFT 低通",
 }
 
-
-def _load_smoothing_excels(paths, progress=None):
-    loaded = []
-    errors = []
-    total = len(paths)
-    for index, value in enumerate(paths, start=1):
-        path = Path(value)
-        if progress:
-            progress(index - 1, total, f"正在后台读取 {path.name}（{index}/{total}）")
-        try:
-            loaded.extend(load_records_from_excel(path))
-        except Exception as exc:
-            errors.append(f"{path.name}: {type(exc).__name__}: {exc}")
-    if progress:
-        progress(total, total, "Excel 读取完成")
-    return loaded, errors
 
 
 def _smooth_records_task(records, method, parameters, optical_density=0.0, progress=None):
@@ -685,7 +669,7 @@ class SmoothingPage(QWidget):
 
         start_analysis_task(
             self,
-            _load_smoothing_excels,
+            load_spectrum_workbooks,
             list(paths),
             on_result=on_result,
             on_error=lambda message: QMessageBox.critical(self, "Excel 读取失败", message),

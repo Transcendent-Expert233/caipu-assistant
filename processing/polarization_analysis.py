@@ -23,7 +23,10 @@ import pandas as pd
 from processing.metadata_resolver import parse_filename_metadata
 
 
-PEAK_COLUMN_ALIASES = {
+from processing.controller_identity import FIELDS as CONTROLLER_FIELDS
+from processing.position_identity import FIELDS as POSITION_FIELDS
+CONTROLLER_FIELDS=(*CONTROLLER_FIELDS,*POSITION_FIELDS)
+PEAK_COLUMN_ALIASES = {**{k:(k,) for k in CONTROLLER_FIELDS},
     "peak_intensity_basis": ("peak_intensity_basis",),
     "target_normalization_seconds": ("target_normalization_seconds", "目标归一化时间（秒）"),
     "processing_stage": ("processing_stage", "处理阶段"),
@@ -57,6 +60,10 @@ PEAK_COLUMN_ALIASES = {
     "actual_angle_deg": ("actual_angle_deg", "实际角度"),
     "waveplate_type": ("waveplate_type", "波片类型"),
     "experiment_type_number": ("experiment_type_number", "实验类型编号"),
+    "background_type": ("background_type", "背景类型"),
+    "position_series_role": ("position_series_role",),
+    "experiment_type_name": ("experiment_type_name", "实验类型名称"),
+    "channel": ("channel", "偏振通道"),
     "round_number": ("round_number", "轮次编号", "round"),
     "polarization": ("polarization", "偏振组合"),
     "sample": ("sample", "样品"),
@@ -94,6 +101,7 @@ class PeakDatum:
     waveplate_type: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
     row_number: int = 0
+    project_experiment: object = None
 
     @property
     def source_key(self) -> tuple[str, str]:
@@ -301,7 +309,7 @@ def _peak_data_from_frame(path, sheet, frame, checkpoint=None):
             "target_angle_deg",
             "actual_angle_deg",
             "actual_angle_source",
-            "waveplate_type",
+            "waveplate_type", *CONTROLLER_FIELDS,
             "rotation_direction",
             "fixed_polarizer_angle_deg",
             "hwp_fast_axis_relative_deg",
@@ -315,7 +323,17 @@ def _peak_data_from_frame(path, sheet, frame, checkpoint=None):
             elif key in filename_metadata:
                 metadata[key] = filename_metadata[key]
 
-        actual = _as_float(metadata.get("actual_angle_deg"))
+        from .position_identity import geometry,series_fields
+        if geometry(metadata):
+            # An Excel blank is not evidence of a non-background measurement.
+            # A v1.2.8 authored role preserves explicit sample blanks.
+            for key in ("background_type","position_series_role","experiment_type_name","channel"):
+                col=columns.get(key);v=row.get(col) if col else None
+                if not pd.isna(v) and v not in (None,""):metadata[key]=v
+            sf=series_fields(metadata);metadata.update(sf)
+            if sf["position_series_role"] in ("sample","reference") and "background_type" not in metadata:
+                metadata["background_type"]=""
+        actual = None if geometry(metadata) else _as_float(metadata.get("actual_angle_deg"))
         target = _as_float(metadata.get("target_angle_deg"))
         mechanical_angle = actual if actual is not None else target
         metadata["mechanical_angle_used_source"] = (

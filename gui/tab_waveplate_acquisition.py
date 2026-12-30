@@ -65,6 +65,8 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
     """电动波片架联动采谱。"""
 
     project_mode = "waveplate"
+    model_name = "PRM1Z8"
+    driver_name = "Kinesis"
 
     def __init__(
         self,
@@ -80,6 +82,8 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.scan_thread = None
         self.kinesis_action_thread = None
         self.linked_stop_thread = None
+        self._ell_scan_stop_pending = False
+        self._ell_scan_result_seen = False
         self._last_position = None
         super().__init__(
             config_manager=config_manager,
@@ -112,13 +116,13 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         super()._create_widgets()
         self.start_button.setText("开始联动采谱")
 
-        self.kinesis_connection_status = DeviceStatusBadge("Kinesis")
+        self.kinesis_connection_status = DeviceStatusBadge(self.driver_name)
         self.waveplate_serial_label = QLabel("当前设备序列号：未读取")
         self.waveplate_position_label = QLabel("当前位置：未读取")
         self.scan_phase_label = QLabel("联动状态：空闲")
         self.scan_phase_label.setWordWrap(True)
 
-        self.home_button = QPushButton("执行归位")
+        self.home_button = QPushButton("执行homing")
         style_auxiliary_action_button(self.home_button)
 
         self.manual_move_angle_spin = NoWheelDoubleSpinBox()
@@ -127,7 +131,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.manual_move_angle_spin.setSingleStep(1.0)
         self.manual_move_angle_spin.setSuffix(" deg")
         self.manual_move_angle_spin.setFixedWidth(120)
-        self.manual_move_angle_spin.setToolTip("手动移动按 Kinesis 当前 Quickest 策略转到等效物理角；跨整圈的连续逻辑角由联动采谱在 Homing 后自动处理。")
+        self.manual_move_angle_spin.setToolTip("手动移动按 Kinesis 当前 Quickest 策略转到等效物理角；跨整圈的连续逻辑角由联动采谱在 homing 后自动处理。")
 
         self.manual_move_button = QPushButton("转动到指定角度")
         style_auxiliary_action_button(self.manual_move_button)
@@ -227,23 +231,10 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         outer_layout.setContentsMargins(8, 8, 8, 8)
         outer_layout.setSpacing(8)
 
-        header_layout = QHBoxLayout()
-        title_layout = QVBoxLayout()
-        title = QLabel("PRM1Z8 电动波片架联动采谱")
-        theme.heading(title)
-        subtitle = QLabel(
-            "需同时连接 LightField 和 Kinesis 波片旋转架。联动先执行 Homing，再逐角度采谱。"
+        self._add_acquisition_header(
+            outer_layout, f"{self.model_name} 电动波片架联动采谱",
+            f"需同时连接 LightField 和 {self.driver_name} 波片旋转架。联动先执行 homing，再逐角度采谱。",
         )
-        subtitle.setWordWrap(True)
-        title_layout.addWidget(title)
-        title_layout.addWidget(subtitle)
-        header_layout.addLayout(title_layout)
-        outer_layout.addLayout(header_layout)
-        add_left_aligned_action_row(
-            outer_layout, [self.start_button, self.stop_button], spacing=8, top_margin=0
-        )
-
-        self._add_hardware_notice(outer_layout)
 
         status_layout = QHBoxLayout()
         status_layout.addWidget(self.connection_status)
@@ -326,6 +317,8 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             "跨整圈扫描时，终止角可设为起始角 + 360°（如 150° → 510°）。"
             "程序保留连续逻辑角用于记录，并将设备目标映射到 0–360°；跨圈运动自动分段。"
         )
+        if self.project_mode == "waveplate_ell14":
+            multi_turn_note.setText("按圆周最短路径转动，+180° 优先；超过 180° 的逻辑步长不代表同方向实际转过该角度。")
         multi_turn_note.setWordWrap(True)
         theme.mark(multi_turn_note, "caipuText", "attention")
         angle_range_layout.addSpacing(18)
@@ -590,7 +583,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             angles = self.current_angles(strict=True)
             preview = ", ".join(format_angle_token(value) for value in angles)
             self.angle_sequence_preview.setText(
-                f"{preview}\n共 {len(angles)} 个角度；正式开始时会先执行一次 Homing。"
+                f"{preview}\n共 {len(angles)} 个角度；正式开始时会先执行一次 homing。"
             )
             theme.mark(self.angle_sequence_preview, "caipuText", "secondary")
         except Exception as exc:
@@ -660,14 +653,14 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             yield build_numbered_base_name(experiment_type, round_number + offset, suffix(angle))
 
     # ------------------------------------------------------------------
-    # 状态和 Homing
+    # 状态和 homing
     # ------------------------------------------------------------------
 
     def _refresh_connection_status(self):
         lf_connected = self._refresh_lightfield_badge()
         source = self.device_status_source
         kin_connected = self.kinesis_connection_status.refresh_from_controller(
-            self.kinesis_controller, source.kinesis_status if source is not None else None,
+            self.kinesis_controller, (source.ell_panel.badge if self.project_mode == "waveplate_ell14" else source.kinesis_status) if source is not None else None,
         )
         serial = (
             self.kinesis_controller.serial_number
@@ -737,7 +730,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             QMessageBox.warning(
                 self,
                 "其他采谱任务正在运行",
-                "普通编号采谱正在运行。请在本次采谱结束后再执行 Homing。",
+                "普通编号采谱正在运行。请在本次采谱结束后再执行 homing。",
             )
             return
         if not self._verify_kinesis_connection(show_dialog=True):
@@ -747,8 +740,8 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.manual_move_button.setEnabled(False)
         self.manual_move_angle_spin.setEnabled(False)
         self.start_button.setEnabled(False)
-        self.scan_phase_label.setText("联动状态：正在手动 Homing...")
-        self.log_panel.append("正在执行手动 Homing...")
+        self.scan_phase_label.setText("联动状态：正在手动 homing...")
+        self.log_panel.append("正在执行手动 homing...")
         self.kinesis_action_thread = KinesisActionThread(
             self.kinesis_controller,
             "home",
@@ -768,10 +761,10 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         if position is not None:
             self._update_position(float(position))
         self.scan_phase_label.setText(
-            "联动状态：Homing 完成" if ok else "联动状态：Homing 失败"
+            "联动状态：homing 完成" if ok else "联动状态：homing 失败"
         )
         if not ok:
-            QMessageBox.critical(self, "Homing 失败", message)
+            QMessageBox.critical(self, "homing 失败", message)
 
     def _start_manual_move(self):
         if self.is_acquiring:
@@ -865,14 +858,8 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
     def _missing_devices(self):
         return [name for name, controller in (
             ("LightField", self.lightfield_controller),
-            ("Kinesis 波片旋转架", self.kinesis_controller),
+            (getattr(self,"driver_name","Kinesis")+" 波片旋转架", self.kinesis_controller),
         ) if controller is None or not controller.is_connected]
-
-    def _project_setup_blocker(self):
-        missing = self._missing_devices()
-        if self.project is not None and missing:
-            return f"当前未连接：{'、'.join(missing)}。请前往「硬件与设备」完成连接。"
-        return super()._project_setup_blocker()
 
     def start_acquisition(self):
         if self.is_acquiring:
@@ -890,7 +877,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             items = "\n".join(f"• {name}" for name in missing)
             QMessageBox.warning(
                 self, "设备尚未全部连接",
-                "开始 PRM1Z8 联动采谱前，需要同时连接 LightField 和 Kinesis 波片旋转架。\n\n"
+                f"开始 {getattr(self,'model_name','PRM1Z8')} 联动采谱前，需要同时连接 LightField 和 {getattr(self,'driver_name','Kinesis')} 波片旋转架。\n\n"
                 f"当前未连接：\n{items}\n\n请前往「硬件与设备」页面完成连接后重试。",
             )
             return
@@ -1056,6 +1043,8 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
             self.scan_thread.result_ready.connect(self._on_scan_result)
             self.scan_thread.finished.connect(self._on_scan_thread_finished)
 
+            self._ell_scan_stop_pending = False
+            self._ell_scan_result_seen = False
             self.progress_bar.setRange(0, len(angles))
             self.progress_bar.setValue(0)
             self._set_acquiring_state(True)
@@ -1069,9 +1058,9 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
 
     def _set_acquiring_state(self, acquiring):
         self._is_acquiring = bool(acquiring)
-        self.scroll_content.setEnabled(not acquiring)
+        self._lock_form(acquiring)
         self.progress_bar.setVisible(acquiring)
-        self.stop_button.setEnabled(acquiring)
+        self.stop_button.setEnabled(acquiring and not self._ell_scan_stop_pending and not self._ell_scan_result_seen)
         kinesis_idle = not acquiring and self.kinesis_controller.is_connected
         self.home_button.setEnabled(kinesis_idle)
         self.manual_move_button.setEnabled(kinesis_idle)
@@ -1087,9 +1076,13 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.acquisition_state_changed.emit(bool(acquiring))
 
     def _on_scan_phase_changed(self, message):
+        if self._ell_scan_stop_pending or self._ell_scan_result_seen:
+            return
         self.scan_phase_label.setText(f"联动状态：{message}")
 
     def _on_scan_progress_changed(self, index, total, angle, round_number):
+        if self._ell_scan_stop_pending or self._ell_scan_result_seen:
+            return
         self.progress_bar.setRange(0, int(total))
         self.progress_bar.setValue(max(0, int(index) - 1))
         self.scan_phase_label.setText(
@@ -1098,7 +1091,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         )
 
     def _on_duplicate_requested(self, payload):
-        if self.scan_thread is None:
+        if self.scan_thread is None or self._ell_scan_stop_pending or self._ell_scan_result_seen:
             return
 
         folder = Path(payload["folder"])
@@ -1189,12 +1182,26 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
 
         self.log_panel.append(message)
         self.progress_bar.setValue(completed)
+        if self.project_mode == "waveplate_ell14":
+            self._ell_scan_stop_pending = False
+            self._ell_scan_result_seen = True
+            self.stop_button.setEnabled(False)
+            if getattr(self.kinesis_controller, "fault", None):
+                self.scan_phase_label.setText("联动状态：任务已结束；设备状态待核实，请检查供电及连接，在硬件页安全断开后再连接。")
+            elif status == "aborted":
+                self.scan_phase_label.setText(f"联动状态：任务已终止，已保存 {completed}/{total} 个角度。")
+            elif status == "success":
+                self.scan_phase_label.setText(f"联动状态：任务已完成，已保存 {completed}/{total} 个角度。")
+            else:
+                self.scan_phase_label.setText("联动状态：任务失败，请查看详细信息。")
         # 联动任务完整结束后再恢复采谱控件，保证一次操作对应一个完整任务周期。
 
         detail = (
             f"计划角度：{total}\n成功采集：{completed}\n失败：{failed}\n\n{message}"
         )
-        if status == "success":
+        if status == "success" and result.get("output_restored") is False:
+            QMessageBox.warning(self, "联动采谱已保存，手动保存设置待恢复",detail)
+        elif status == "success":
             QMessageBox.information(self, "联动采谱完成", detail)
         elif status == "aborted":
             QMessageBox.warning(self, "联动采谱已终止", detail)
@@ -1223,25 +1230,44 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         manual_motion = self.project is not None and self.kinesis_action_thread is not None
         if not self._is_acquiring and not manual_motion:
             return
+        active_scan = self.scan_thread
+        active_motion = self.kinesis_action_thread
+        if self._ell_scan_stop_pending or (active_scan is not None and self._ell_scan_result_seen):
+            return
 
         if not ask_yes_no(
             self,
             "终止手动波片运动" if manual_motion else "终止当前联动采谱",
-            ("确定要终止当前波片运动吗？" if manual_motion else
+            ("停止后续操作；已发出的 ELL14K 运动或 homing须等待完成，软件 STOP 不是物理急停。" if self.project_mode == "waveplate_ell14" else "确定要终止当前波片运动吗？" if manual_motion else
              "确定要终止当前联动采谱吗？\n"
              "程序将停止当前 LightField 采谱、停止波片架运动，并且不再执行后续角度。"),
             warning=True,
         ):
             return
 
+        if self.project_mode == "waveplate_ell14":
+            # The confirmation dialog runs a nested event loop. The task
+            # might have completed while it was open.
+            if active_scan is not None:
+                if self.scan_thread is not active_scan or self._ell_scan_result_seen:
+                    return
+                self._ell_scan_stop_pending = True
+            elif active_motion is None or active_motion is not self.kinesis_action_thread:
+                return
         if self.scan_thread is not None:
             self.scan_thread.request_stop()
+        if manual_motion and hasattr(self.kinesis_action_thread,"stop_event"):
+            self.kinesis_action_thread.stop_event.set()
 
         if self.linked_stop_thread is not None and self.linked_stop_thread.isRunning():
             return
 
         self.stop_button.setEnabled(False)
-        self.log_panel.append("正在同时停止 LightField 采谱和 Kinesis 运动...")
+        if self.project_mode == "waveplate_ell14":
+            self.scan_phase_label.setText("已请求停止，等待当前运动或采集安全结束")
+            self.log_panel.append(self.scan_phase_label.text())
+        else:
+            self.log_panel.append("正在同时停止 LightField 采谱和 Kinesis 运动...")
         self.linked_stop_thread = StopLinkedAcquisitionThread(
             self.lightfield_controller,
             self.kinesis_controller,
@@ -1255,7 +1281,7 @@ class WaveplateAcquisitionTab(NumberedAcquisitionTab):
         self.log_panel.append(message)
         if not ok:
             QMessageBox.critical(self, "STOP 未完全成功", message)
-            if self._is_acquiring:
+            if self._is_acquiring and not self._ell_scan_stop_pending and not self._ell_scan_result_seen:
                 self.stop_button.setEnabled(True)
 
     def _on_linked_stop_finished(self):

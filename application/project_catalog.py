@@ -141,6 +141,8 @@ def category_label(row):
     return CATALOG_KINDS.get(kind, str(kind or "未知类别"))
 
 
+from application.project_activity import structural, starting_capture
+
 class NamedProjectSettings:
     """Persistent plans and filters with independent identities for Save As."""
 
@@ -202,10 +204,19 @@ class ProjectCatalog:
         self._membership_cache = None
         self.sql.create_collation('CAIPU_NATURAL', compare_names)
         self.sql.create_function('caipu_acquired', 1, acquired_time, deterministic=True)
+        self.sql.create_function('caipu_path_key', 1, str.casefold, deterministic=True)
 
     @property
     def sql(self):
         return self.database.connection
+
+    def controller_models(self):
+        from .controller_catalog import projections
+        signature = (self.sql.total_changes, self.sql.execute("PRAGMA data_version").fetchone()[0])
+        cache = getattr(self, "_controller_cache", None)
+        if cache is None or cache[0] != signature:
+            self._controller_cache = (signature, projections(self.sql))
+        return self._controller_cache[1]
 
     def memberships(self):
         from application.catalog_affiliations import experiment_affiliations
@@ -222,7 +233,11 @@ class ProjectCatalog:
 
     def _decorate(self, rows, memberships):
         labels = {key: (i, label) for i, (key, label, _) in enumerate(self.experiments())}
+        from processing.controller_identity import LABELS
+        controllers=self.controller_models() if rows else {}
         for row in rows:
+            row["controller_model"]=controllers.get(row["id"],"unknown")
+            row["controller_text"]=LABELS.get(row["controller_model"],"来源未知")
             ids = memberships.get(row["id"], ())
             row["experiment_ids"] = sorted(ids)
             row["experiment"] = "、".join(label for _, label in sorted(labels[key] for key in ids if key in labels)) or "未归属"
@@ -231,6 +246,7 @@ class ProjectCatalog:
     def assign_workbook(self, identifier, experiment):
         return self.assign_workbook_affiliations(identifier, [experiment] if experiment else [])
 
+    @structural
     def assign_workbook_affiliations(self, identifier, experiments):
         keys = tuple(sorted(set(experiments)))
         with self.database.transaction() as sql:
@@ -258,11 +274,30 @@ class ProjectCatalog:
         rows = [dict(row) for row in self.sql.execute(
             f"SELECT {_SUMMARY} FROM project_catalog c WHERE NOT EXISTS(SELECT 1 FROM catalog_recycle h WHERE h.object_id=c.id) ORDER BY {SORT['title']}"
         )]
+        from infrastructure.project.spectrum_files import pending_publications
+        held=pending_publications(self.data.context.root)
+        rows=[r for r in rows if r["kind"]!="spectrum" or r["path"].casefold() not in held] if held else rows
         return self._decorate(rows, self.memberships())
 
     def query(self, filters=None, *, page=0, size=50):
+        # Count, SQL page and decorations must see the same WAL snapshot. Reuse
+        # an existing transaction without committing a caller's outstanding work.
+        if self.sql.in_transaction:
+            return self._query_snapshot(filters, page, size)
+        with self.database.transaction(write=False):
+            return self._query_snapshot(filters, page, size)
+
+    def _query_snapshot(self, filters, page, size):
+        # BEGIN DEFERRED does not pin a snapshot. Read a real table *before*
+        # sampling the in-process set: no later capture can enter this page.
+        self.sql.execute("SELECT singleton FROM project_info LIMIT 1").fetchone()
         filters = filters or {}
+        from infrastructure.project.spectrum_files import pending_publications
+        held=pending_publications(self.data.context.root)
         terms, args = ["NOT EXISTS(SELECT 1 FROM catalog_recycle h WHERE h.object_id=c.id)"], []
+        if held:
+            terms.append("(c.kind!='spectrum' OR caipu_path_key(coalesce(c.path,'')) NOT IN (SELECT value FROM json_each(?)))")
+            args.append(json.dumps(list(held)))
         memberships = self.memberships()
         if filters.get("experiment_id"):
             terms.append("c.id IN (SELECT value FROM json_each(?))")

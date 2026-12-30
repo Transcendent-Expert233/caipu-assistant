@@ -37,7 +37,7 @@ from gui.widgets.matplotlib_toolbar import SvgPreferredNavigationToolbar
 from processing.plot_style import configure_matplotlib_chinese
 
 from gui.widgets.message_boxes import ask_yes_no
-from processing.experiment_type import record_experiment_type_number
+from processing.experiment_type import record_experiment_type_number, experiment_selection_key, verified_experiment
 from gui.widgets.no_wheel_spinbox import (
     NoWheelComboBox,
     NoWheelDoubleSpinBox,
@@ -371,6 +371,12 @@ def confirm_clear_loaded_data(parent_widget, has_data, target_name="本页数据
 
     if not bool(has_data):
         return True
+    workflow = getattr(getattr(parent_widget, "session", None), "project_processing", None)
+    if workflow is not None:
+        scope = ("当前光谱处理工作区及后续步骤状态" if parent_widget is workflow.tab.import_page
+                 else f"{target_name}，并重置受影响的下游工作区状态")
+        return ask_yes_no(parent_widget, "确认清空", f"清空将重置{scope}，未保存的工作可能丢失。\n"
+                          "项目中的原始光谱、已保存的历史处理结果及来源关系将继续保留。是否继续？")
     return ask_yes_no(
         parent_widget,
         "确认清空",
@@ -1171,7 +1177,7 @@ class ExperimentTypeQuickSelector(QWidget):
         """根据当前记录生成可用的实验类型按钮。"""
 
         self._clear_buttons()
-        type_numbers = []
+        labels = {}
         unrecognized = 0
         usable_records = [
             record for record in (records or [])
@@ -1182,18 +1188,21 @@ class ExperimentTypeQuickSelector(QWidget):
             if number is None:
                 unrecognized += 1
             else:
-                type_numbers.append(int(number))
-        unique_types = sorted(set(type_numbers))
+                key=experiment_selection_key(record)
+                identity=verified_experiment(record)
+                labels[key]=(int(number), identity.name if identity else "")
+        unique_types=sorted(labels,key=lambda k:(labels[k],str(k)))
         self._filter_active = False
 
         for position, number in enumerate(unique_types):
-            button = QPushButton(f"实验类型{number:02d}")
+            n,name=labels[number]
+            button = QPushButton(f"实验类型{n:02d}"+(f" · {name}" if name else ""))
             button.setCheckable(True)
             button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             text_width = button.fontMetrics().horizontalAdvance(button.text())
             button.setFixedWidth(max(96, text_width + 28))
             button.setToolTip(
-                f"快速选择实验类型 {number:02d}。首次点击会只保留该类型；"
+                f"快速选择实验类型 {n:02d}。首次点击会只保留该类型；"
                 "随后可继续点击其他实验类型组成组合。"
             )
             button.toggled.connect(
@@ -1330,14 +1339,14 @@ class RecordListWidget(QTableWidget):
             self.itemChanged.emit(changed)
 
     def set_checked_experiment_types(self, type_numbers):
-        selected_types = {int(value) for value in (type_numbers or set())}
+        selected_types = set(type_numbers or ())
         previous = self.blockSignals(True)
         total = 0
         try:
             for row in range(self.rowCount()):
                 item = self.item(row, 0)
                 if item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
-                    checked = record_experiment_type_number(item.data(Qt.ItemDataRole.UserRole)) in selected_types
+                    checked = experiment_selection_key(item.data(Qt.ItemDataRole.UserRole)) in selected_types
                     item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
                     total += int(checked)
         finally:

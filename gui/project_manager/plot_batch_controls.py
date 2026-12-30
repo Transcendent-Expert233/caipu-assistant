@@ -13,7 +13,7 @@ from infrastructure.project.files import ProjectError
 def _reload_ir(root, refs, progress=None):
     """Resolve only explicitly approved raw spectra, preserving the pinned frame/mean."""
     loaded = []
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as project:
+    with ProjectService.open_active(root) as project:
         cache = {}
         for i, ref in enumerate(refs):
             if progress:

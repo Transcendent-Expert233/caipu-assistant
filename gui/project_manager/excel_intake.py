@@ -6,6 +6,9 @@ from infrastructure.project.files import sha256_file
 
 
 def confirm_workbook(parent, data, path, kind, description, *, digest=None):
+    if getattr(data,"structure_busy",lambda:False)():
+        QMessageBox.information(parent,"登记外部工作簿","采谱期间不能新增项目资料；可使用已登记数据。")
+        return None
     path = Path(path)
     digest = digest if digest is not None else sha256_file(path)
     same = next((row for row in data.spectra.workbooks() if row["sha256"] == digest), None)

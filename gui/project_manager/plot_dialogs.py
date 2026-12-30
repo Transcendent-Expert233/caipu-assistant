@@ -333,6 +333,12 @@ class PlotSettingsDialog(QDialog):
         self.legend_size = real(settings.get("legend_size") or settings["font_size"],5,72)
         self.legend_frame = check(settings.get("legend_frame",True))
         self.grid = check(settings["grid"])
+        self.polar_display = {}
+        if settings["kind"] == "polar":
+            for key,caption,default in (("polar_rings","显示同心圆网格",settings["grid"]),
+                                         ("polar_spokes","显示角向辐条网格",settings["grid"]),
+                                         ("polar_radial_values","显示径向刻度数值",True)):
+                self.polar_display[key] = (caption, check(settings.get(key, default)))
         self.minor_grid = check(settings["minor_grid"])
         self.minor_ticks = check(settings["minor_ticks"])
         self.tick_direction = choice([("in", "向内"), ("out", "向外"), ("inout", "两侧")], settings["tick_direction"])
@@ -342,13 +348,17 @@ class PlotSettingsDialog(QDialog):
                              ("图片 DPI", self.dpi), ("显示图例",self.legend_visible), ("图例位置", self.legend), ("图例列数", self.legend_columns), ("图例字号（pt）", self.legend_size), ("图例边框",self.legend_frame), ("主网格", self.grid),
                              ("次网格", self.minor_grid), ("次刻度", self.minor_ticks),
                              ("刻度方向", self.tick_direction), ("已确认同轴混合量纲", self.mixed)):
-            if not (fixed_kind and widget is self.kind):
+            if self.polar_display and widget is self.grid:
+                for caption, field in self.polar_display.values():
+                    form.addRow(caption, field)
+            elif not (fixed_kind and widget is self.kind):
                 form.addRow(text, widget)
         self.theta_zero = choice([("E", "右侧（东）"), ("N", "上方（北）"), ("W", "左侧（西）"), ("S", "下方（南）")], settings.get("theta_zero", "E"))
         if settings["kind"] == "polar":
             form.addRow("显示角度零点", self.theta_zero)
         tabs.addTab(general, "图形")
         self.axes = {}
+        self.range_modes = {}
         for key, name in (("x", "X 轴"), ("left", "左 Y 轴 / 径向"), ("right", "右 Y 轴")):
             if fixed_kind and settings["kind"] == "polar" and key == "right":
                 # No page means no Qt owner for its children. Do not construct
@@ -365,8 +375,16 @@ class PlotSettingsDialog(QDialog):
             if previous["limits"] is not None:
                 lower.setText(str(previous["limits"][0]))
                 upper.setText(str(previous["limits"][1]))
-            lower.setPlaceholderText("留空自动")
-            upper.setPlaceholderText("留空自动")
+            mode = choice([("auto", "自动"), ("manual", "手动")], "auto" if previous["limits"] is None else "manual")
+            self.range_modes[key] = mode
+            mode.setToolTip("自动按可见数据适应；直角坐标的纵轴只考虑当前 X 显示区间。")
+            def toggle_mode(*_, selector=mode, fields=(lower, upper)):
+                for field in fields:
+                    field.setEnabled(selector.currentData() == "manual")
+            mode.currentIndexChanged.connect(toggle_mode)
+            toggle_mode()
+            lower.setPlaceholderText("手动下限")
+            upper.setPlaceholderText("手动上限")
             major, minor = QLineEdit(), QLineEdit()
             for field, value in ((major, previous["major"]), (minor, previous["minor"])):
                 field.setPlaceholderText("留空自动")
@@ -380,7 +398,7 @@ class PlotSettingsDialog(QDialog):
             scale.currentIndexChanged.connect(update_spacing)
             update_spacing()
             for description, widget in (("标题（留空读取字段）", label), ("显示单位（留空读取字段）", unit),
-                                         ("刻度", scale), ("下限", lower), ("上限", upper),
+                                         ("刻度", scale), ("范围模式", mode), ("下限", lower), ("上限", upper),
                                          ("主刻度间距", major), ("次刻度间距", minor), ("反转方向", reverse)):
                 controls.addRow(description, widget)
             tabs.addTab(axis, ("角度轴" if key == "x" else "径向轴") if fixed_kind and settings["kind"] == "polar" else name)
@@ -409,7 +427,10 @@ class PlotSettingsDialog(QDialog):
     def value(self):
         axes = deepcopy(self.start["axes"])
         for key, (label, unit, scale, low, high, major, minor, reverse) in self.axes.items():
-            limits = (self._number(low), self._number(high))
+            manual = self.range_modes[key].currentData() == "manual"
+            limits = (self._number(low), self._number(high)) if manual else (None, None)
+            if manual and None in limits:
+                raise ValueError("手动范围需要同时填写有效的下限和上限。")
             if (limits[0] is None) != (limits[1] is None):
                 raise ValueError("手动范围需要同时填写下限和上限。")
             if limits[0] is not None and not limits[0] < limits[1]:
@@ -419,12 +440,12 @@ class PlotSettingsDialog(QDialog):
             primary, secondary = self._number(major), self._number(minor)
             if any(value is not None and value <= 0 for value in (primary, secondary)):
                 raise ValueError("刻度间距须大于零。")
-            axes[key] = {"label": label.text().strip(), "unit": unit.text().strip(), "scale": scale.currentData(),
+            axes[key] = {**axes[key], "label": label.text().strip(), "unit": unit.text().strip(), "scale": scale.currentData(),
                          "limits": limits if limits[0] is not None else None, "reverse": reverse.isChecked(),
                          "major": primary, "minor": secondary}
         if self.kind.currentData() == "polar" and axes["x"]["scale"] == "log":
             raise ValueError("极坐标角轴使用线性刻度。")
-        return {**self.start, "theta_zero": self.theta_zero.currentData(), "kind": self.kind.currentData(), "title": self.title.text().strip(),
+        return {**self.start, **{k:field.isChecked() for k,(_,field) in self.polar_display.items()}, "theta_zero": self.theta_zero.currentData(), "kind": self.kind.currentData(), "title": self.title.text().strip(),
                 "font": self.font.currentText().strip(), "font_size": self.font_size.value(),
                 "size": [self.width.value(), self.height.value()], "dpi": self.dpi.value(),
                 "legend": self.legend.currentData(), "legend_visible": self.legend_visible.isChecked(), "legend_columns": self.legend_columns.value(), "legend_size": self.legend_size.value(), "legend_frame": self.legend_frame.isChecked(), "grid": self.grid.isChecked(), "axes": axes,

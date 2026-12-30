@@ -38,6 +38,8 @@ MANIFEST_FIELDS = [
     "exposures_per_frame",
     "frame_combination",
     "frames_to_store",
+    "waveplate_controller_model", "waveplate_controller_backend", "waveplate_controller_source",
+    "actual_raw_angle_deg", "target_logical_angle_deg", "target_physical_angle_deg", "actual_physical_angle_deg",
     "waveplate_serial_number",
     "waveplate_type",
     "target_angle_deg",
@@ -49,6 +51,9 @@ MANIFEST_FIELDS = [
     "message",
 ]
 
+
+from processing.position_identity import FIELDS as POSITION_FIELDS
+MANIFEST_FIELDS.extend(POSITION_FIELDS)
 
 def utc_local_timestamp():
     return datetime.now().astimezone().isoformat(timespec="seconds")

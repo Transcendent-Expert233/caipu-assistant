@@ -86,7 +86,7 @@ from gui.spectrum_analysis.common_widgets import (
 from gui.widgets.log_panel import LogPanel
 from gui.widgets.no_wheel_spinbox import NoWheelComboBox, NoWheelDoubleSpinBox
 from utils.output_paths import unique_timestamped_output_dir
-from processing.experiment_type import record_experiment_type_number
+from processing.experiment_type import experiment_selection_key, record_experiment_type_number
 from processing.polarization_tasks import (
     calculate_handedness,
     draw_ellipse,
@@ -2534,7 +2534,7 @@ class EllipticalPolarizationTab(QWidget):
         """只勾选属于指定实验类型的 QWP 数据。"""
 
         self._invalidate_handedness_for_settings()
-        selected_types = {int(value) for value in (type_numbers or set())}
+        selected_types = set(type_numbers or ())
         previous = self.qwp_table.blockSignals(True)
         selected_count = 0
         try:
@@ -2543,7 +2543,7 @@ class EllipticalPolarizationTab(QWidget):
                 if item is None:
                     continue
                 datum = item.data(Qt.ItemDataRole.UserRole)
-                checked = record_experiment_type_number(datum) in selected_types
+                checked = experiment_selection_key(datum) in selected_types
                 item.setCheckState(
                     Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
                 )

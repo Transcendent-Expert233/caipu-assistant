@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from processing.position_identity import FIELDS as POSITION_FIELDS
 from utils.windows_paths import disk
 from contextlib import contextmanager
 import json
@@ -87,7 +88,9 @@ SUMMARY_COLUMNS = [
     "ir_center_wavenumber_cm",
     "target_angle_deg",
     "actual_angle_deg",
-    "waveplate_type",
+    *POSITION_FIELDS,
+    "waveplate_type", "waveplate_controller_model", "waveplate_controller_backend", "waveplate_serial_number",
+    "waveplate_controller_source","actual_raw_angle_deg","actual_physical_angle_deg","target_logical_angle_deg","target_physical_angle_deg",
     "nir_wavelength_nm",
     "nir_wavelength_source",
     "nir_wavelength_spe_nm",
@@ -263,11 +266,22 @@ def load_records_from_excel(path, *, include_workbook_locator=False, strict=Fals
                 ).to_numpy(float)
 
                 metadata = _parse_metadata_json(row.get("metadata_json", ""))
+                from processing.position_identity import FIELDS as PF,scalar as coordinate
+                conflict=False
                 for column in SUMMARY_COLUMNS[3:]:
                     value = row.get(column, "")
                     if value in (None, "") or (
                         isinstance(value, float) and np.isnan(value)
                     ):
+                        continue
+                    if column in PF and metadata.get(column) not in (None,""):
+                        old=metadata[column]
+                        if column=="position_targets_mm":
+                            try:value=json.loads(value) if isinstance(value,str) else value
+                            except ValueError:conflict=True;continue
+                        numeric_field=column in ("position_axis","position_point","position_count") or column.endswith(("_mm","_s"))
+                        same=(old==value if isinstance(old,(list,dict)) else coordinate(old)==coordinate(value) if numeric_field else str(old)==str(value))
+                        if not same:conflict=True
                         continue
                     normalization_key = _NORMALIZATION_SUMMARY_KEYS.get(column)
                     if normalization_key and normalization_key in metadata:
@@ -279,6 +293,7 @@ def load_records_from_excel(path, *, include_workbook_locator=False, strict=Fals
                             else value
                         )
 
+                if conflict:metadata.update(linked_device_model="unknown",linked_device_source="conflict")
                 if strict:
                     if ir_axis.size < 2 or not (np.isfinite(ir_axis) & np.isfinite(intensity)).all():
                         continue
@@ -339,3 +354,20 @@ def load_records_from_excel(path, *, include_workbook_locator=False, strict=Fals
             record.final_spectrum = y
             records.append(record)
         return records
+
+
+def load_spectrum_workbooks(paths, progress=None):
+    loaded = []
+    errors = []
+    total = len(paths)
+    for index, value in enumerate(paths, start=1):
+        path = Path(value)
+        if progress:
+            progress(index - 1, total, f"正在后台读取 {path.name}（{index}/{total}）")
+        try:
+            loaded.extend(load_records_from_excel(path))
+        except Exception as exc:
+            errors.append(f"{path.name}: {type(exc).__name__}: {exc}")
+    if progress:
+        progress(total, total, "Excel 读取完成")
+    return loaded, errors

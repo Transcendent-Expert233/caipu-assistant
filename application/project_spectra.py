@@ -15,17 +15,19 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from infrastructure.project.files import ProjectError, file_info, managed_path, require_file, sha256_file, sync_directory
 from infrastructure.project.lease import rename_without_replacement
 from infrastructure.project.spectrum_files import (
-    CommittedCleanupPending, FileEntry, REMOVED_DIR, SpectrumFileBatch, WORKBOOK_DIR,
+    CommittedCleanupPending, FileEntry, REMOVED_DIR, SpectrumFileBatch, WORKBOOK_DIR, capture_publication, pending_publications,
 )
 from infrastructure.project.spectrum_repository import SpectrumRepository, log
 from infrastructure.project.transfers import report_nothing
 from processing.metadata_resolver import (
-    index_manifest_rows, parse_filename_metadata, resolve_import_display_name, resolve_metadata,
+    index_manifest_rows, merge_manifest_rows, parse_filename_metadata, resolve_import_display_name, resolve_metadata,
 )
 from processing.spe_reader import SpeReadError, SpeReader, load_sidecar_json
 from processing.spectrum_importer import RegisteredSpe
 from utils.acquisition_naming import resolve_experiment_folder
 
+
+from application.project_activity import structural, starting_capture
 
 class RestoreConflict(ProjectError):
     """An occupied restore destination, eligible for explicit renaming."""
@@ -148,17 +150,34 @@ class ProjectSpectra:
         )} for item in self.records.experiments()]
 
     def rows(self):
-        return self.records.spectra()
+        rows=self.records.spectra()
+        held=pending_publications(self.root)
+        return [row for row in rows if row["relative_path"].casefold() not in held] if held else rows
+
+    def project_metadata(self,row):
+        from processing.controller_identity import from_task, needs_identity_projection
+        data=self.records.metadata(row["spectrum_id"]); meta=dict(data.get("resolved",{}))
+        if needs_identity_projection(meta):
+            side=data.get("json") or {}
+            matched,_ = resolve_metadata(data.get("spe",{}),side,data.get("manifest",{}),data.get("filename",{}),None,current_spe_path=Path(row["original_filename"]))
+            from processing.controller_identity import FIELDS
+            meta.update({k:v for k,v in matched.items() if k in FIELDS or k=="controller_script_version"})
+            if (matched.get("waveplate_controller_source","").startswith("legacy_caipu_")
+                    and matched.get("actual_angle_source") == "unavailable"):
+                # Preserve the old writer's missing-readback semantics on project reopen as on fresh import.
+                meta.update(actual_angle_deg=None, actual_physical_angle_deg=None, actual_angle_source="unavailable")
+        return from_task(meta,row["acquisition_mode"])
 
     def rows_with_details(self, spectrum_id):
         return {"record": self.records.spectrum(spectrum_id),
-                "metadata": self.records.metadata(spectrum_id),
+                "metadata": {**self.records.metadata(spectrum_id),"resolved":self.project_metadata(self.records.spectrum(spectrum_id))},
                 "conflicts": self.records.conflicts(spectrum_id)}
 
     def set_note(self, spectrum_id, text):
         self.records.spectrum(spectrum_id)
         self.records.edit_note(spectrum_id, text)
 
+    @structural
     def add_experiment(self, number, custom_name, *, accept_shared_number=False, register=False):
         if type(number) is not int or number <= 0:
             raise ProjectError("实验类型编号须为正整数。")
@@ -185,6 +204,7 @@ class ProjectSpectra:
             raise
         return experiment, warnings
 
+    @structural
     def set_archived(self, experiment_id, archived):
         self.records.experiment(experiment_id)
         self.records.set_archived(experiment_id, archived)
@@ -198,6 +218,7 @@ class ProjectSpectra:
             raise ProjectError("实验文件夹不可用，请先重新关联。")
         return experiment, folder
 
+    @structural
     def rebind_experiment(self, experiment_id, candidate):
         experiment = self.records.experiment(experiment_id)
         old = self.root / experiment["folder_relpath"]
@@ -272,6 +293,18 @@ class ProjectSpectra:
             self._target(row["experiment_type_id"])
         return row
 
+    def occupied_acquisition_names(self, folder):
+        """One read-only snapshot for checking all planned point filenames."""
+        relative=Path(folder).relative_to(self.root).as_posix()
+        path=managed_path(self.root,relative)
+        extensions={".spe",".json",".jso"}
+        stems={f.stem.casefold() for f in children(path) if f.suffix.casefold() in extensions} if disk(path).is_dir() else set()
+        prefix=relative.casefold()+"/"
+        for (key,) in self.records.sql.execute("SELECT path_key FROM data_assets WHERE availability_status<>'user_removed' AND substr(path_key,1,?)=?", (len(prefix),prefix)):
+            child=key[len(prefix):]
+            if "/" not in child and Path(child).suffix in extensions:stems.add(Path(child).stem)
+        return stems
+
     def acquisition_name_occupied(self, folder, base_name):
         path = Path(folder)
         relative = path.relative_to(self.root).as_posix()
@@ -295,15 +328,16 @@ class ProjectSpectra:
         def completed(sql, spectrum_id):
             self.records.finish_attempt_in(sql, attempt_id, "completed", "SPE 校验登记完成", spectrum_id)
 
-        with SpectrumFileBatch(self.root, self.database) as batch:
+        with capture_publication(self.root,identity.relative_to(self.root).as_posix()), SpectrumFileBatch(self.root, self.database) as batch:
             return self._register_one(
                 batch, stage_spe, folder, final_name, stage_json, [], SpeReader(),
                 experiment, task_id, source_type="acquired", actual_round=round_number,
                 identity=identity, retire=True, on_registered=completed,
             )[0]
 
+    @starting_capture
     def begin_acquisition(self, experiment_id, parameters, *, mode):
-        if mode not in {"numbered", "waveplate"}:
+        if mode not in {"numbered", "waveplate", "waveplate_ell14","esp301"}:
             raise ProjectError("未知的采集模式。")
         self._target(experiment_id)
         with self.database.transaction() as sql:
@@ -335,6 +369,7 @@ class ProjectSpectra:
                 source_type="acquired", actual_round=actual_round, adopt=True,
             )
 
+    @structural
     def import_spe(self, experiment_id, paths, *, duplicates="skip", same_name="skip", progress=report_nothing, cancelled=None):
         if duplicates not in {"skip", "copy"} or same_name not in {"skip", "rename", "cancel"}:
             raise ProjectError("未知的重复文件处理方式。")
@@ -411,6 +446,7 @@ class ProjectSpectra:
                     entity_id=experiment_id, level="WARNING" if failures or pending else "INFO")
         return outcomes
 
+    @structural
     def discard_empty_batch_experiment(self, experiment_id):
         """Remove only a newly created, still empty target from a batch import."""
         _, folder = self._target(experiment_id)
@@ -487,7 +523,7 @@ class ProjectSpectra:
             batch.phase = "解析配套 JSON"
             side_json = _json_values(load_sidecar_json(identity, sidecar_path=side_read, on_error=(lambda exc: notes.append(problem("读取配套 JSON（按原策略继续）", sidecar, exc))) if notes is not None else None))
             sidecar_state = "available" if side_json else "empty_or_invalid"
-        row = _json_values(manifest[-1]) if manifest else {}
+        row = _json_values(merge_manifest_rows(manifest))
         batch.phase = "解析来源元数据与身份"
         filename = parse_filename_metadata(identity, explicit_only=True)
         resolved, differences = resolve_metadata(spe, side_json, row, filename, None, current_spe_path=identity)
@@ -601,6 +637,7 @@ class ProjectSpectra:
             experiment, folder, ignoring=Path(row["relative_path"]).name.casefold(),
         ))
 
+    @structural
     def mark_missing(self, spectrum_id, reason):
         self.refresh()
         row = self.records.spectrum(spectrum_id)
@@ -622,6 +659,7 @@ class ProjectSpectra:
             raise ProjectError("整个实验文件夹不可用，请先核查目录位置。")
         return self._remove(row, external=True)
 
+    @structural
     def remove_spectrum(self, spectrum_id):
         self.refresh()
         row = self.records.spectrum(spectrum_id)
@@ -712,6 +750,7 @@ class ProjectSpectra:
                ORDER BY r.removed_at DESC, s.display_filename"""
         )]
 
+    @structural
     def recycle_to_windows(self, spectrum_id, *, retained=False):
         import shutil
         from application.project_lifecycle import _send_project_to_trash
@@ -770,6 +809,7 @@ class ProjectSpectra:
         row = self.records.spectrum(spectrum_id)
         return self.records.kept_copy(row["raw_asset_id"]) is not None
 
+    @structural
     def restore(self, spectrum_id, source=None, *, rename_on_conflict=False):
         self.refresh()
         row = self.records.spectrum(spectrum_id)
@@ -834,16 +874,34 @@ class ProjectSpectra:
             batch.commit(update)
         self.refresh()
 
-    def analysis_inputs(self, spectrum_ids, *, refresh=True):
+    def project_experiment(self, row, metadata=None):
+        from processing.experiment_type import ProjectExperiment
+        metadata=self.project_metadata(row) if metadata is None else metadata
+        # A retained origin is descriptive, never an executable file reference.
+        directory=str(Path(row["source_path"]).parent).casefold() if row["import_method"]=="legacy_import" and row["source_path"] else ""
+        return ProjectExperiment(self.data.context.project_uuid,row["experiment_type_id"],
+            row["experiment_number"],row["experiment_name"],metadata.get("experiment_type_number"),
+            str(metadata.get("experiment_type_name") or ""),row["original_filename"],directory,row["round_number"])
+
+    def analysis_inputs(self, spectrum_ids, *, refresh=False):
         if refresh:
             self.refresh()
         items = []
         for spectrum_id in dict.fromkeys(spectrum_ids):
             row = self.records.spectrum(spectrum_id)
-            if row["status"] != "available":
-                raise ProjectError(f"当前原始光谱不可用：{row['display_filename']}")
-            metadata = self.records.metadata(spectrum_id).get("resolved", {})
+            if row["status"] != "available" or row["relative_path"].casefold() in pending_publications(self.root):
+                raise ProjectError(f"当前原始光谱未完成归档或不可用：{row['display_filename']}")
+            source = require_file(managed_path(self.root, row["relative_path"]))
+            if sha256_file(source) != row["sha256"]:
+                raise ProjectError(f"当前原始谱内容已变化，请检查：{row['display_filename']}")
+            metadata = self.project_metadata(row)
+            identity=self.project_experiment(row,metadata)
+            if row["sidecar_path"] and row["sidecar_status"]=="available":
+                side=self.records.asset(row["sidecar_asset_id"])
+                if sha256_file(require_file(managed_path(self.root,row["sidecar_path"])))!=side["sha256"]:
+                    raise ProjectError(f"配套 JSON 内容已变化，请检查：{row['display_filename']}")
             metadata.update({
+                "partial_acquisition_at_selection": row["task_status"] == "running",
                 "source_experiment_type_number": metadata.get("experiment_type_number"),
                 "source_experiment_type_name": metadata.get("experiment_type_name"),
                 "experiment_type_number": row["experiment_number"],
@@ -856,9 +914,10 @@ class ProjectSpectra:
             })
             items.append(RegisteredSpe(managed_path(self.root, row["relative_path"]), spectrum_id,
                                        row["display_filename"], metadata,
-                                       tuple(self.records.conflicts(spectrum_id))))
+                                       tuple(self.records.conflicts(spectrum_id)),identity))
         return items
 
+    @structural
     def import_workbook(self, source, *, kind="spectra", coordinate_mode=None, default_nir=None,
                         expected_sha256=None, historical=False, checkpoint=None):
         source = require_file(external(source))
@@ -889,7 +948,7 @@ class ProjectSpectra:
                 if kind == "spectra":
                     from processing.excel_io import load_records_from_excel
                     records = load_records_from_excel(staged, logical_source=source, include_workbook_locator=True, strict=True)
-                    summary = [{"name": record.display_name, "points": record.point_count,
+                    summary = [{"name": record.display_name,"waveplate_controller_model": record.metadata.get("waveplate_controller_model","unknown"), "points": record.point_count,
                                 "sheet": record.metadata["project_excel_sheet"],
                                 "x_column": record.metadata["project_excel_x_column"],
                                 "y_column": record.metadata["project_excel_y_column"],
@@ -898,20 +957,23 @@ class ProjectSpectra:
                                for record in records]
                 elif kind == "peak":
                     from processing.polarization_analysis import load_peak_results_excel
-                    summary = [{"name": record.display_name} for record in load_peak_results_excel(staged, checkpoint=checkpoint, logical_source=source)]
+                    summary = [{"name": record.display_name,"waveplate_controller_model":record.metadata.get("waveplate_controller_model","unknown")} for record in load_peak_results_excel(staged, checkpoint=checkpoint, logical_source=source)]
                 elif kind == "chi2":
                     from processing.nonlinear_fit import load_chi2_workbook
                     nir_default = float(default_nir if default_nir is not None else self.data.settings()["nir_wavelength_nm"])
                     parameters.update(coordinate_mode=coordinate_mode, default_nir_wavelength_nm=nir_default)
-                    summary = [{"name": record.channel} for record in load_chi2_workbook(
+                    from processing.workbook_controllers import controller_cells
+                    summary = [{"name": record.channel, **controller_cells(record.metadata)} for record in load_chi2_workbook(
                         staged, logical_source=source, coordinate_mode=coordinate_mode, default_nir_wavelength_nm=nir_default,
                     )]
                 elif kind in {"historical_fit", "historical_polarization"}:
                     if info["kind"] != kind:
                         raise ProjectError("实际数据行与所选历史专业结果类别不符。")
-                    summary=[{"name":sheet} for sheet in info["sheets"] if sheet!="说明"]
+                    from processing.workbook_controllers import workbook_summary
+                    summary = workbook_summary(staged, info, checkpoint)
                 elif kind == "plot":
-                    summary = [{"name":sheet} for sheet in info["sheets"] if sheet!="说明"]
+                    from processing.workbook_controllers import workbook_summary
+                    summary = workbook_summary(staged, info, checkpoint)
                 elif kind == "chi2_reference":
                     from processing.nonlinear_fit import read_two_column_numeric_excel
                     coordinates, _, sheet = read_two_column_numeric_excel(staged)
@@ -942,6 +1004,7 @@ class ProjectSpectra:
                     pass
             return batch.commit(lambda sql: self.records.add_workbook(sql, asset, source, kind, summary, parameters))
 
+    @structural
     def reidentify(self, key, *, commit=False):
         from processing.workbook_profile import profile
         path, old, options=self.workbook_selection(key)
@@ -954,16 +1017,21 @@ class ProjectSpectra:
                 # Validate with the same reader and preserve backwards decoding of selected sheets.
                 if new=="peak":
                     from processing.polarization_analysis import load_peak_results_excel
-                    summary=[{"name":r.display_name} for r in load_peak_results_excel(path)]
+                    from processing.workbook_controllers import controller_cells
+                    summary=[{"name":r.display_name,**controller_cells(r.metadata)} for r in load_peak_results_excel(path)]
                 elif new=="spectra":
                     from processing.excel_io import load_records_from_excel
-                    summary=[{"name":r.display_name,"points":r.point_count,"sheet":r.metadata["project_excel_sheet"],
+                    from processing.workbook_controllers import controller_cells
+                    summary=[{"name":r.display_name,**controller_cells(r.metadata),"points":r.point_count,"sheet":r.metadata["project_excel_sheet"],
                               "x_column":r.metadata["project_excel_x_column"],"y_column":r.metadata["project_excel_y_column"],
                               "processing_stage":r.metadata.get("processing_stage","")} for r in load_records_from_excel(path,include_workbook_locator=True,strict=True)]
                 else:
                     from processing.nonlinear_fit import load_chi2_workbook
-                    summary=[{"name":r.channel} for r in load_chi2_workbook(path)]
-            elif new!=old:summary=[{"name":sheet} for sheet in report["sheets"] if sheet!="说明"]
+                    from processing.workbook_controllers import controller_cells
+                    summary=[{"name":r.channel,**controller_cells(r.metadata)} for r in load_chi2_workbook(path)]
+            elif new in {"plot","historical_fit","historical_polarization"}:
+                from processing.workbook_controllers import workbook_summary
+                summary = workbook_summary(path, report)
             else:summary=None
             options=dict(options,workbook_profile=report)
             if new.startswith("historical_"): options["historical"]=True

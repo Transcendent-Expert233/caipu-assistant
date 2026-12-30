@@ -86,7 +86,7 @@ from gui.widgets.no_wheel_spinbox import (
     NoWheelSpinBox,
 )
 from utils.output_paths import unique_timestamped_output_dir
-from processing.experiment_type import record_experiment_type_number
+from processing.experiment_type import experiment_selection_key, record_experiment_type_number
 from processing.axis_conversion import (
     display_range_to_ir_range,
     ir_limits_to_display_limits,
@@ -172,7 +172,7 @@ def _detached_record(record):
         metadata=dict(record.metadata),
         conflicts=list(record.conflicts),
         error=str(record.error or ""),
-        selected=bool(record.selected),
+        selected=bool(record.selected), project_experiment=getattr(record,"project_experiment",None),
     )
     copied.cosmic_masks = (
         None if record.cosmic_masks is None else np.asarray(record.cosmic_masks, dtype=bool).copy()
@@ -1405,13 +1405,13 @@ class ImportCosmicPage(QWidget):
         self._update_action_states()
 
     def _set_checked_experiment_types(self, type_numbers):
-        selected_types = {int(value) for value in (type_numbers or set())}
+        selected_types = set(type_numbers or ())
         self.file_table.blockSignals(True)
         try:
             for row, record in enumerate(self.session.imported_records):
                 state = bool(
                     record.is_valid
-                    and record_experiment_type_number(record) in selected_types
+                    and experiment_selection_key(record) in selected_types
                 )
                 item = self.file_table.item(row, 0)
                 if item is not None:

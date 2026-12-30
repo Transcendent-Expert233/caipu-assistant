@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QMessageBox
 
 
 def _read_plot(root, requests, settings, progress=None):
-    with ProjectService._open_locked(root, recover_files=False, refresh_spectra=False) as data:
+    with ProjectService.open_active(root) as data:
         return result_plot(data, requests, **settings)
 
 

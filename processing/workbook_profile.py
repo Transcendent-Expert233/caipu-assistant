@@ -19,17 +19,55 @@ NON_CURVES={key(n) for n in (
     "程序信息","设置","参数设置","配置说明","辅助线与标注",
 )}
 def metadata_sheet(name):
-    return key(name) in NON_CURVES
+    return key(name) in NON_CURVES or str(name).startswith(("角度来源_", "设备来源_", "位移来源_"))
 
 def numeric(v):
     if isinstance(v,bool):return False
     try:return isfinite(float(v))
     except (TypeError,ValueError):return False
 
+class BinarySheet:
+    def __init__(self, sheet):
+        self.sheet = sheet
+        self.title = sheet.name
+
+    @property
+    def values(self):
+        for i in range(self.sheet.nrows):
+            yield tuple(None if cell.ctype in (0, 3, 5, 6) else bool(cell.value) if cell.ctype == 4 else cell.value
+                        for cell in self.sheet.row(i))
+
+
+class BinaryWorkbook:
+    def __init__(self, book):
+        self.book = book
+        self.sheetnames = book.sheet_names()
+
+    def __getitem__(self, name):
+        return BinarySheet(self.book.sheet_by_name(name))
+
+    def __iter__(self):
+        return (self[name] for name in self.sheetnames)
+
+
 @contextmanager
 def opened(path):
     # Use a stream rather than a logical Windows path. Never execute workbook code.
     with disk(path).open('rb') as stream, workbook_content_errors():
+        if Path(path).suffix.casefold() == ".xls":
+            try:
+                import xlrd
+            except ImportError as exc:
+                raise ImportError("读取旧版 .xls 需要可用的 xlrd 依赖。") from exc
+            try:
+                binary = xlrd.open_workbook(file_contents=stream.read(), on_demand=True)
+            except xlrd.XLRDError as exc:
+                raise WorkbookFormatError(f"旧版 Excel 工作簿无法读取：{exc}") from exc
+            try:
+                yield BinaryWorkbook(binary)
+            finally:
+                binary.release_resources()
+            return
         book=load_workbook(stream,read_only=True,data_only=True,keep_links=False)
         try:yield book
         finally:book.close()

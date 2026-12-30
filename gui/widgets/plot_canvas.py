@@ -69,7 +69,18 @@ class FigureCanvasQTAgg(QtCanvas):
         self.figure.set_layout_engine("tight")
         self.figure.set_layout_engine("none")
         try:
-            self.figure.subplots_adjust(left=.17, right=.96, bottom=.25, top=.91)
+            top = .91
+            if self.fit_plot_legend:
+                # In this transient tiny viewport the normal layout engine is
+                # suspended. Reserve the real outside polar key's height too;
+                # font shrinking alone doesn't move its anchor inside the canvas.
+                renderer = self.get_renderer()
+                for ax in self.figure.axes:
+                    legend = ax.get_legend()
+                    if legend is not None and hasattr(legend, "_caipu_polar_labels"):
+                        fraction = legend.get_window_extent(renderer).height / max(1, self.figure.bbox.height)
+                        top = min(top, max(.44, .85 - fraction))
+            self.figure.subplots_adjust(left=.17, right=.96, bottom=.31 if self.fit_plot_legend else .25, top=top)
             return super().draw()
         finally:
             self.figure.set_layout_engine(engine)
